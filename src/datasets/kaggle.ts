@@ -75,7 +75,27 @@ export type KaggleDownloadResult = {
 const KAGGLE_API_BASE = "https://www.kaggle.com/api/v1";
 
 function apiBase(options: KaggleFetchOptions): string {
-  return (options.apiBaseUrl ?? KAGGLE_API_BASE).replace(/\/+$/, "");
+  const base = (options.apiBaseUrl ?? KAGGLE_API_BASE).replace(/\/+$/, "");
+  if (options.apiBaseUrl !== undefined) {
+    let parsed: URL;
+    try {
+      parsed = new URL(base);
+    } catch {
+      throw new InvalidParameterError(
+        `apiBaseUrl must be a valid http or https URL; received "${options.apiBaseUrl}"`,
+        "apiBaseUrl",
+        options.apiBaseUrl
+      );
+    }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      throw new InvalidParameterError(
+        `apiBaseUrl must use http or https protocol; received "${parsed.protocol}"`,
+        "apiBaseUrl",
+        options.apiBaseUrl
+      );
+    }
+  }
+  return base;
 }
 
 function requestInit(creds: KaggleCredentials, options: KaggleFetchOptions): RequestInit {
@@ -319,9 +339,14 @@ export async function fetchKaggleDataset(
   if (options.file !== undefined && typeof options.file !== "string") {
     throw new InvalidParameterError("file must be a string", "file", options.file);
   }
-  if (options.file === "." || options.file === "..") {
+  if (
+    options.file === "." ||
+    options.file === ".." ||
+    (options.file !== undefined &&
+      (options.file.includes("\0") || options.file.split(/[/\\]/).some((seg) => seg === "..")))
+  ) {
     throw new InvalidParameterError(
-      `file must be a file name, not a path segment; received "${options.file}"`,
+      `file must be a valid file name without path traversal; received "${options.file}"`,
       "file",
       options.file
     );

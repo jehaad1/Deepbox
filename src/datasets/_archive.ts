@@ -112,14 +112,20 @@ export function extractTarFiles(tarData: Uint8Array): { name: string; data: Uint
       pendingName = undefined;
     }
 
-    // File size (octal, bytes 124-135)
+    // File size (octal, bytes 124-135). Reject negative or non-octal values so a
+    // malformed header cannot rewind `offset` and stall the reader.
     let sizeStr = "";
     for (let i = 124; i < 136; i++) {
       const ch = tarData[offset + i] ?? 0;
-      if (ch === 0 || ch === 32) break;
+      if (ch === 0) break;
+      if (ch === 32) {
+        if (sizeStr.length > 0) break;
+        continue;
+      }
       sizeStr += String.fromCharCode(ch);
     }
-    const fileSize = parseInt(sizeStr, 8) || 0;
+    const fileSize = /^[0-7]+$/.test(sizeStr) ? parseInt(sizeStr, 8) : 0;
+    if (!Number.isSafeInteger(fileSize) || fileSize < 0) break;
 
     // Type flag (byte 156)
     const typeFlag = tarData[offset + 156] ?? 0;

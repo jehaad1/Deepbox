@@ -1210,8 +1210,23 @@ const ENCODING_NAMES: Record<number, string> = {
 
 // ─── Decompression ───────────────────────────────────────────────────────────
 
+/** Cap on any single decompressed Parquet page (guards against decompression bombs). */
+const MAX_PARQUET_PAGE_BYTES = 256 * 1024 * 1024;
+
+function assertValidUncompressedLength(expectedLength: number, what: string): void {
+  if (!Number.isSafeInteger(expectedLength) || expectedLength < 0) {
+    throw new DataValidationError(`readParquet: invalid uncompressed size in ${what}`);
+  }
+  if (expectedLength > MAX_PARQUET_PAGE_BYTES) {
+    throw new DataValidationError(
+      `readParquet: uncompressed page size ${expectedLength} in ${what} exceeds the ${MAX_PARQUET_PAGE_BYTES}-byte limit`
+    );
+  }
+}
+
 /** Decode a raw Snappy block (the format Parquet uses for SNAPPY pages). */
 function snappyDecompress(src: Uint8Array, expectedLength: number, what: string): Uint8Array {
+  assertValidUncompressedLength(expectedLength, what);
   let pos = 0;
   let length = 0;
   let shift = 0;
@@ -1278,6 +1293,7 @@ function snappyDecompress(src: Uint8Array, expectedLength: number, what: string)
 }
 
 function gunzip(src: Uint8Array, expectedLength: number, what: string): Uint8Array {
+  assertValidUncompressedLength(expectedLength, what);
   const proc = (
     globalThis as {
       process?: { getBuiltinModule?: (id: string) => unknown };

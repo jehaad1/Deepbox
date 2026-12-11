@@ -64,16 +64,24 @@ function jsonReplacer(_key: string, value: unknown): unknown {
   return value;
 }
 
+/** Maximum length of a serialized BigInt decimal literal (guards against CPU DoS). */
+const MAX_BIGINT_DIGITS = 1024;
+const BIGINT_DECIMAL_RE = /^[+-]?\d+$/;
+
 function jsonReviver(_key: string, value: unknown): unknown {
-  if (value !== null && typeof value === "object") {
-    if ("__bigint" in value) {
-      const bi = (value as Record<string, unknown>)["__bigint"];
+  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+    const rec = value as Record<string, unknown>;
+    if (Object.hasOwn(rec, "__bigint") && Object.keys(rec).length === 1) {
+      const bi = rec["__bigint"];
       if (typeof bi === "string") {
+        if (bi.length > MAX_BIGINT_DIGITS || !BIGINT_DECIMAL_RE.test(bi)) {
+          throw new DataValidationError("Invalid serialized payload: malformed __bigint tag");
+        }
         return BigInt(bi);
       }
     }
-    if ("__number" in value) {
-      switch ((value as Record<string, unknown>)["__number"]) {
+    if (Object.hasOwn(rec, "__number") && Object.keys(rec).length === 1) {
+      switch (rec["__number"]) {
         case "NaN":
           return Number.NaN;
         case "Infinity":
@@ -90,6 +98,14 @@ function jsonReviver(_key: string, value: unknown): unknown {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function assertSafeRecordKeys(rec: Record<string, unknown>, where: string): void {
+  if (Object.hasOwn(rec, "__proto__")) {
+    throw new DataValidationError(
+      `Invalid serialized payload: ${where} must not contain '__proto__'`
+    );
+  }
 }
 
 function validateTensorRecord(rec: unknown, where: string): void {
@@ -111,8 +127,27 @@ function validateTensorRecord(rec: unknown, where: string): void {
   }
   // Complex data may be stored as interleaved pairs, so only real dtypes are length-checked.
   if (dtype !== "complex64" && dtype !== "complex128") {
+    const dims = shape as number[];
     let size = 1;
-    for (const d of shape as number[]) size *= d;
+    let hasZero = false;
+    for (const d of dims) {
+      if (d === 0) {
+        hasZero = true;
+        break;
+      }
+    }
+    if (hasZero) {
+      size = 0;
+    } else {
+      for (const d of dims) {
+        if (d > Math.floor(Number.MAX_SAFE_INTEGER / size)) {
+          throw new DataValidationError(
+            `Invalid serialized payload: ${where}.shape product exceeds safe integer range`
+          );
+        }
+        size *= d;
+      }
+    }
     if (rec["data"].length !== size) {
       throw new DataValidationError(
         `Invalid serialized payload: ${where}.data has ${rec["data"].length} elements but shape [${shape.join(", ")}] holds ${size}`
@@ -136,6 +171,7 @@ function validatePayload(obj: unknown): asserts obj is SerializedPayload {
           `Invalid serialized payload: ModuleState.${group} must be an object`
         );
       }
+      assertSafeRecordKeys(entries, `ModuleState.${group}`);
       for (const [name, entry] of Object.entries(entries)) {
         validateTensorRecord(entry, `${group}['${name}']`);
       }
@@ -151,6 +187,8 @@ function validatePayload(obj: unknown): asserts obj is SerializedPayload {
         "Invalid serialized payload: Estimator.params and Estimator.state must be objects"
       );
     }
+    assertSafeRecordKeys(obj["params"], "Estimator.params");
+    assertSafeRecordKeys(obj["state"], "Estimator.state");
   } else {
     throw new DataValidationError(`Invalid serialized payload: unknown __type '${String(typ)}'`);
   }

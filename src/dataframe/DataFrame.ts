@@ -6442,6 +6442,13 @@ export class DataFrame {
 
     let row = 0;
     let pos = 0;
+    let depth = 0;
+    const MAX_EXPR_DEPTH = 128;
+    const enterDepth = (): void => {
+      if (++depth > MAX_EXPR_DEPTH) {
+        fail("expression exceeds maximum nesting depth");
+      }
+    };
     const fail = (message: string): never => {
       throw new InvalidParameterError(`eval: ${message} in expression '${expr}'`, "expr", expr);
     };
@@ -6477,8 +6484,10 @@ export class DataFrame {
     };
     const parseNot = (): Node => {
       if (peekWord("not") || peekOp("!")) {
+        enterDepth();
         pos++;
         const inner = parseNot();
+        depth--;
         return () => !truthy(inner());
       }
       return parseComparison();
@@ -6537,8 +6546,10 @@ export class DataFrame {
     const parseUnary = (): Node => {
       const op = peekOp("-", "+");
       if (op !== undefined) {
+        enterDepth();
         pos++;
         const inner = parseUnary();
+        depth--;
         return op === "-" ? () => -num(inner()) : () => num(inner());
       }
       return parsePower();
@@ -6546,9 +6557,11 @@ export class DataFrame {
     const parsePower = (): Node => {
       const base = parseAtom();
       if (peekOp("**")) {
+        enterDepth();
         pos++;
         // The exponent may carry its own sign: 2 ** -1.
         const exponent = parseUnary();
+        depth--;
         return () => num(base()) ** num(exponent());
       }
       return base;
@@ -6559,7 +6572,9 @@ export class DataFrame {
       pos++;
       if (t.kind === "op") {
         if (t.text !== "(") return fail(`unexpected '${t.text}'`);
+        enterDepth();
         const inner = parseOr();
+        depth--;
         if (peek() !== ")") return fail("missing closing parenthesis");
         pos++;
         return inner;

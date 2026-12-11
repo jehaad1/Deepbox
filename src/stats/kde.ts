@@ -74,6 +74,11 @@ export class GaussianKDE {
     if (data.length === 0) {
       throw new InvalidParameterError("data must contain at least one element", "data");
     }
+    for (let i = 0; i < data.length; i++) {
+      if (!Number.isFinite(data[i])) {
+        throw new InvalidParameterError("data must contain only finite values", "data", data[i]);
+      }
+    }
     if (!Number.isFinite(bandwidth) || bandwidth <= 0) {
       throw new InvalidParameterError(
         "bandwidth must be positive and finite",
