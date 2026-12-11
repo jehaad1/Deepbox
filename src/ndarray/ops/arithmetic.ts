@@ -23,6 +23,13 @@ import {
   InvalidParameterError,
   type Shape,
 } from "../../core";
+import {
+  simdBinaryF32,
+  simdBinaryF64,
+  simdClipF32,
+  simdUnaryF32,
+  simdUnaryF64,
+} from "../../core/backend/cpu_simd";
 import { isFloatDType, toFloatDType } from "../../core/utils/dtype_utils";
 import type { NumericTypedArray } from "../../core/utils/typed_array_access";
 import { isContiguous } from "../tensor/strides";
@@ -453,13 +460,25 @@ function addCore(a0: Tensor, b0: Tensor): Tensor {
   if (fp) {
     const Ctor = dtypeToTypedArrayCtor(a.dtype);
     const out = new Ctor(fp.size);
-    const { aArr, bArr } = fp;
+    const { aArr, bArr, size } = fp;
     if (isBool) {
-      for (let i = 0; i < fp.size; i++) {
+      for (let i = 0; i < size; i++) {
         out[i] = (aArr[i] as number) !== 0 || (bArr[i] as number) !== 0 ? 1 : 0;
       }
+    } else if (
+      size >= 2048 &&
+      ((aArr instanceof Float32Array &&
+        bArr instanceof Float32Array &&
+        out instanceof Float32Array &&
+        simdBinaryF32("add", aArr, bArr, out)) ||
+        (aArr instanceof Float64Array &&
+          bArr instanceof Float64Array &&
+          out instanceof Float64Array &&
+          simdBinaryF64("add", aArr, bArr, out)))
+    ) {
+      // Handled by WASM SIMD
     } else {
-      for (let i = 0; i < fp.size; i++) {
+      for (let i = 0; i < size; i++) {
         out[i] = (aArr[i] as number) + (bArr[i] as number);
       }
     }
@@ -561,9 +580,23 @@ function subCore(a0: Tensor, b0: Tensor): Tensor {
   if (fp) {
     const Ctor = dtypeToTypedArrayCtor(a.dtype);
     const out = new Ctor(fp.size);
-    const { aArr, bArr } = fp;
-    for (let i = 0; i < fp.size; i++) {
-      out[i] = (aArr[i] as number) - (bArr[i] as number);
+    const { aArr, bArr, size } = fp;
+    if (
+      size >= 2048 &&
+      ((aArr instanceof Float32Array &&
+        bArr instanceof Float32Array &&
+        out instanceof Float32Array &&
+        simdBinaryF32("sub", aArr, bArr, out)) ||
+        (aArr instanceof Float64Array &&
+          bArr instanceof Float64Array &&
+          out instanceof Float64Array &&
+          simdBinaryF64("sub", aArr, bArr, out)))
+    ) {
+      // Handled by WASM SIMD
+    } else {
+      for (let i = 0; i < size; i++) {
+        out[i] = (aArr[i] as number) - (bArr[i] as number);
+      }
     }
     return Tensor.fromTypedArray({
       data: out,
@@ -649,13 +682,25 @@ function mulCore(a0: Tensor, b0: Tensor): Tensor {
   if (fp) {
     const Ctor = dtypeToTypedArrayCtor(a.dtype);
     const out = new Ctor(fp.size);
-    const { aArr, bArr } = fp;
+    const { aArr, bArr, size } = fp;
     if (int32) {
-      for (let i = 0; i < fp.size; i++) {
+      for (let i = 0; i < size; i++) {
         out[i] = Math.imul(aArr[i] as number, bArr[i] as number);
       }
+    } else if (
+      size >= 2048 &&
+      ((aArr instanceof Float32Array &&
+        bArr instanceof Float32Array &&
+        out instanceof Float32Array &&
+        simdBinaryF32("mul", aArr, bArr, out)) ||
+        (aArr instanceof Float64Array &&
+          bArr instanceof Float64Array &&
+          out instanceof Float64Array &&
+          simdBinaryF64("mul", aArr, bArr, out)))
+    ) {
+      // Handled by WASM SIMD
     } else {
-      for (let i = 0; i < fp.size; i++) {
+      for (let i = 0; i < size; i++) {
         out[i] = (aArr[i] as number) * (bArr[i] as number);
       }
     }
@@ -749,9 +794,23 @@ function divCore(a0: Tensor, b0: Tensor): Tensor {
   if (fp && outDtype === a.dtype) {
     const Ctor = dtypeToTypedArrayCtor(outDtype);
     const out = new Ctor(fp.size);
-    const { aArr, bArr } = fp;
-    for (let i = 0; i < fp.size; i++) {
-      out[i] = (aArr[i] as number) / (bArr[i] as number);
+    const { aArr, bArr, size } = fp;
+    if (
+      size >= 1024 &&
+      ((aArr instanceof Float32Array &&
+        bArr instanceof Float32Array &&
+        out instanceof Float32Array &&
+        simdBinaryF32("div", aArr, bArr, out)) ||
+        (aArr instanceof Float64Array &&
+          bArr instanceof Float64Array &&
+          out instanceof Float64Array &&
+          simdBinaryF64("div", aArr, bArr, out)))
+    ) {
+      // Handled by WASM SIMD
+    } else {
+      for (let i = 0; i < size; i++) {
+        out[i] = (aArr[i] as number) / (bArr[i] as number);
+      }
     }
     return Tensor.fromTypedArray({
       data: out,
@@ -1197,8 +1256,21 @@ export function neg(t: Tensor): Tensor {
     }
   } else if (!isBigIntArray(out)) {
     const src = readNumbers(t, "neg");
-    for (let i = 0; i < t.size; i++) {
-      out[i] = -(src[i] as number);
+    const n = t.size;
+    if (
+      n >= 2048 &&
+      ((src instanceof Float32Array &&
+        out instanceof Float32Array &&
+        simdUnaryF32("neg", src, out)) ||
+        (src instanceof Float64Array &&
+          out instanceof Float64Array &&
+          simdUnaryF64("neg", src, out)))
+    ) {
+      // Handled by WASM SIMD
+    } else {
+      for (let i = 0; i < n; i++) {
+        out[i] = -(src[i] as number);
+      }
     }
   }
 
@@ -1251,8 +1323,21 @@ export function abs(t: Tensor): Tensor {
     }
   } else if (!isBigIntArray(out)) {
     const src = readNumbers(t, "abs");
-    for (let i = 0; i < t.size; i++) {
-      out[i] = Math.abs(src[i] as number);
+    const n = t.size;
+    if (
+      n >= 2048 &&
+      ((src instanceof Float32Array &&
+        out instanceof Float32Array &&
+        simdUnaryF32("abs", src, out)) ||
+        (src instanceof Float64Array &&
+          out instanceof Float64Array &&
+          simdUnaryF64("abs", src, out)))
+    ) {
+      // Handled by WASM SIMD
+    } else {
+      for (let i = 0; i < n; i++) {
+        out[i] = Math.abs(src[i] as number);
+      }
     }
   }
 
@@ -1351,10 +1436,20 @@ function reciprocalCore(t: Tensor): Tensor {
 
   const outDtype = outDtypeForTrueDiv(t.dtype);
   const Ctor = dtypeToTypedArrayCtor(outDtype);
-  const out = new Ctor(t.size) as NumberTypedArray;
+  const n = t.size;
+  const out = new Ctor(n) as NumberTypedArray;
   const src = readNumbers(t, "reciprocal");
-  for (let i = 0; i < t.size; i++) {
-    out[i] = 1 / (src[i] as number);
+  if (
+    n >= 1024 &&
+    src instanceof Float32Array &&
+    out instanceof Float32Array &&
+    simdUnaryF32("recip", src, out)
+  ) {
+    // Handled by WASM SIMD
+  } else {
+    for (let i = 0; i < n; i++) {
+      out[i] = 1 / (src[i] as number);
+    }
   }
 
   return Tensor.fromTypedArray({
@@ -1404,8 +1499,22 @@ export function maximum(a0: Tensor, b0: Tensor): Tensor {
     const Ctor = dtypeToTypedArrayCtor(a.dtype);
     const fpOut = new Ctor(fp.size);
     const { aArr, bArr, size } = fp;
-    for (let i = 0; i < size; i++) {
-      fpOut[i] = Math.max(aArr[i] as number, bArr[i] as number);
+    if (
+      size >= 1024 &&
+      ((aArr instanceof Float32Array &&
+        bArr instanceof Float32Array &&
+        fpOut instanceof Float32Array &&
+        simdBinaryF32("max", aArr, bArr, fpOut)) ||
+        (aArr instanceof Float64Array &&
+          bArr instanceof Float64Array &&
+          fpOut instanceof Float64Array &&
+          simdBinaryF64("max", aArr, bArr, fpOut)))
+    ) {
+      // Handled by WASM SIMD
+    } else {
+      for (let i = 0; i < size; i++) {
+        fpOut[i] = Math.max(aArr[i] as number, bArr[i] as number);
+      }
     }
     return Tensor.fromTypedArray({
       data: fpOut,
@@ -1459,8 +1568,22 @@ export function minimum(a0: Tensor, b0: Tensor): Tensor {
     const Ctor = dtypeToTypedArrayCtor(a.dtype);
     const fpOut = new Ctor(fp.size);
     const { aArr, bArr, size } = fp;
-    for (let i = 0; i < size; i++) {
-      fpOut[i] = Math.min(aArr[i] as number, bArr[i] as number);
+    if (
+      size >= 1024 &&
+      ((aArr instanceof Float32Array &&
+        bArr instanceof Float32Array &&
+        fpOut instanceof Float32Array &&
+        simdBinaryF32("min", aArr, bArr, fpOut)) ||
+        (aArr instanceof Float64Array &&
+          bArr instanceof Float64Array &&
+          fpOut instanceof Float64Array &&
+          simdBinaryF64("min", aArr, bArr, fpOut)))
+    ) {
+      // Handled by WASM SIMD
+    } else {
+      for (let i = 0; i < size; i++) {
+        fpOut[i] = Math.min(aArr[i] as number, bArr[i] as number);
+      }
     }
     return Tensor.fromTypedArray({
       data: fpOut,
@@ -1570,6 +1693,16 @@ function clipCore(t: Tensor, min?: number, max?: number): Tensor {
     // data-dependent branches); NaN passes through both.
     const l = lo ?? Number.NEGATIVE_INFINITY;
     const h = hi ?? Number.POSITIVE_INFINITY;
+    if (
+      size >= 1024 &&
+      src instanceof Float32Array &&
+      out instanceof Float32Array &&
+      (lo === undefined || Number.isNaN(lo) || Math.abs(lo) <= 3.4e38) &&
+      (hi === undefined || Number.isNaN(hi) || Math.abs(hi) <= 3.4e38) &&
+      simdClipF32(src, out, l, h)
+    ) {
+      return Tensor.fromTypedArray({ data: out, shape: t.shape, dtype: t.dtype, device: t.device });
+    }
     for (let i = 0; i < size; i++) {
       out[i] = Math.min(Math.max(src[i] as number, l), h);
     }

@@ -10,6 +10,7 @@
  */
 
 import { DTypeError, type Shape } from "../../core";
+import { simdSinCosF32, simdUnaryF32 } from "../../core/backend/cpu_simd";
 import { promoteTypes, toFloatDType } from "../../core/utils/dtype_utils";
 import { Tensor } from "../tensor/Tensor";
 import {
@@ -54,6 +55,14 @@ export function sin(t: Tensor): Tensor {
   const n = t.size;
   const dtype = toFloatDType(t.dtype);
   const out = allocFloat(dtype, n);
+  if (
+    n >= 128 &&
+    src instanceof Float32Array &&
+    out instanceof Float32Array &&
+    simdSinCosF32(src, out, false)
+  ) {
+    return floatResult(out, t.shape, dtype, t.device);
+  }
   for (let i = 0; i < n; i++) {
     out[i] = Math.sin(src[i] as number);
   }
@@ -87,6 +96,14 @@ export function cos(t: Tensor): Tensor {
   const n = t.size;
   const dtype = toFloatDType(t.dtype);
   const out = allocFloat(dtype, n);
+  if (
+    n >= 128 &&
+    src instanceof Float32Array &&
+    out instanceof Float32Array &&
+    simdSinCosF32(src, out, true)
+  ) {
+    return floatResult(out, t.shape, dtype, t.device);
+  }
   for (let i = 0; i < n; i++) {
     out[i] = Math.cos(src[i] as number);
   }
@@ -406,6 +423,14 @@ export function tanh(t: Tensor): Tensor {
   const n = t.size;
   const dtype = toFloatDType(t.dtype);
   const out = allocFloat(dtype, n);
+  if (
+    n >= 128 &&
+    src instanceof Float32Array &&
+    out instanceof Float32Array &&
+    simdUnaryF32("tanh", src, out)
+  ) {
+    return floatResult(out, t.shape, dtype, t.device);
+  }
   for (let i = 0; i < n; i++) {
     out[i] = Math.tanh(src[i] as number);
   }

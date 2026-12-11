@@ -27,6 +27,12 @@ import {
   normalizeAxes,
   normalizeAxis,
 } from "../../core";
+import {
+  simdMaxF32,
+  simdMinF32,
+  simdSumF32,
+  simdSumSqCenteredF32,
+} from "../../core/backend/cpu_simd";
 import { toFloatDType } from "../../core/utils/dtype_utils";
 import type { NumericTypedArray } from "../../core/utils/typed_array_access";
 import { roundToBFloat16, roundToFloat16 } from "../tensor/float16";
@@ -319,32 +325,48 @@ function pairwiseSqRange(src: ArrayLike<number>, lo: number, n: number, center: 
     return res;
   }
   if (n <= PAIRWISE_BLOCK) {
-    const sq = (k: number): number => {
-      const d = (src[k] as number) - center;
-      return d * d;
-    };
-    let r0 = sq(lo);
-    let r1 = sq(lo + 1);
-    let r2 = sq(lo + 2);
-    let r3 = sq(lo + 3);
-    let r4 = sq(lo + 4);
-    let r5 = sq(lo + 5);
-    let r6 = sq(lo + 6);
-    let r7 = sq(lo + 7);
+    let d = (src[lo] as number) - center;
+    let r0 = d * d;
+    d = (src[lo + 1] as number) - center;
+    let r1 = d * d;
+    d = (src[lo + 2] as number) - center;
+    let r2 = d * d;
+    d = (src[lo + 3] as number) - center;
+    let r3 = d * d;
+    d = (src[lo + 4] as number) - center;
+    let r4 = d * d;
+    d = (src[lo + 5] as number) - center;
+    let r5 = d * d;
+    d = (src[lo + 6] as number) - center;
+    let r6 = d * d;
+    d = (src[lo + 7] as number) - center;
+    let r7 = d * d;
     let i = 8;
-    for (; i < n - (n % 8); i += 8) {
+    const lim = n - (n % 8);
+    for (; i < lim; i += 8) {
       const k = lo + i;
-      r0 += sq(k);
-      r1 += sq(k + 1);
-      r2 += sq(k + 2);
-      r3 += sq(k + 3);
-      r4 += sq(k + 4);
-      r5 += sq(k + 5);
-      r6 += sq(k + 6);
-      r7 += sq(k + 7);
+      d = (src[k] as number) - center;
+      r0 += d * d;
+      d = (src[k + 1] as number) - center;
+      r1 += d * d;
+      d = (src[k + 2] as number) - center;
+      r2 += d * d;
+      d = (src[k + 3] as number) - center;
+      r3 += d * d;
+      d = (src[k + 4] as number) - center;
+      r4 += d * d;
+      d = (src[k + 5] as number) - center;
+      r5 += d * d;
+      d = (src[k + 6] as number) - center;
+      r6 += d * d;
+      d = (src[k + 7] as number) - center;
+      r7 += d * d;
     }
     let res = r0 + r1 + (r2 + r3) + (r4 + r5 + (r6 + r7));
-    for (; i < n; i++) res += sq(lo + i);
+    for (; i < n; i++) {
+      d = (src[lo + i] as number) - center;
+      res += d * d;
+    }
     return res;
   }
   let n2 = n >>> 1;
@@ -423,7 +445,10 @@ function sumImpl(t: Tensor, axis: AxisArg | undefined, keepdims: boolean): Tenso
       return scalarTensor(acc, "int64", t.ndim, keepdims, t.device);
     }
     const src = readNumbers(t, "sum");
-    const acc = pairwiseSum(src, 0, src.length);
+    const acc =
+      src.length >= 512 && src instanceof Float32Array
+        ? (simdSumF32(src) ?? pairwiseSum(src, 0, src.length))
+        : pairwiseSum(src, 0, src.length);
     if (outDtype === "int32" && (acc > INT32_MAX || acc < INT32_MIN)) {
       throw new DataValidationError("int32 sum overflow");
     }
@@ -519,13 +544,11 @@ function meanImpl(t: Tensor, axis: AxisArg | undefined, keepdims: boolean): Tens
       return scalarTensor(Number.NaN, outDtype, t.ndim, keepdims, t.device);
     }
     const src = readNumbers(t, "mean", false);
-    return scalarTensor(
-      pairwiseSum(src, 0, src.length) / t.size,
-      outDtype,
-      t.ndim,
-      keepdims,
-      t.device
-    );
+    const total =
+      src.length >= 512 && src instanceof Float32Array
+        ? (simdSumF32(src) ?? pairwiseSum(src, 0, src.length))
+        : pairwiseSum(src, 0, src.length);
+    return scalarTensor(total / t.size, outDtype, t.ndim, keepdims, t.device);
   }
 
   const { plan, data } = planWithView(t, axes, keepdims, "mean");
@@ -748,6 +771,16 @@ function varianceKernel(
     }
     const src = readNumbers(t, name, false);
     const n = src.length;
+    if (n >= 512 && src instanceof Float32Array) {
+      const s = simdSumF32(src);
+      if (s !== null) {
+        const meanValue = s / n;
+        const ss = simdSumSqCenteredF32(src, meanValue);
+        if (ss !== null) {
+          return scalarTensor(finish(ss / (n - ddof)), outDtype, t.ndim, keepdims, t.device);
+        }
+      }
+    }
     const meanValue = pairwiseSum(src, 0, n) / n;
     const sumSquaredDev = pairwiseSumSq(src, 0, n, meanValue);
     return scalarTensor(finish(sumSquaredDev / (n - ddof)), outDtype, t.ndim, keepdims, t.device);
@@ -850,6 +883,12 @@ function extremum(
     }
     const src = readNumbers(t, name);
     const n = src.length;
+    if (n >= 512 && src instanceof Float32Array) {
+      const simdRes = isMin ? simdMinF32(src) : simdMaxF32(src);
+      if (simdRes !== null) {
+        return scalarTensor(simdRes, dtype, t.ndim, keepdims, t.device);
+      }
+    }
     // Two independent lanes keep the scalar min/max off a single dependency chain.
     let m0 = src[0] as number;
     let m1 = n > 1 ? (src[1] as number) : m0;
@@ -1337,6 +1376,53 @@ function diffOnceImpl(input: Tensor, ax: number): Tensor {
         });
   }
 
+  // Contiguous last-axis fast path for float32/float64 (avoids planReduction + div/mod)
+  if (
+    ax === input.ndim - 1 &&
+    (outDtype === "float32" || outDtype === "float64") &&
+    isContiguous(input.shape, input.strides)
+  ) {
+    const raw = input.data;
+    if (raw instanceof Float32Array && outDtype === "float32") {
+      const out = new Float32Array(outSize);
+      const outer = outSize / outLen;
+      let inOff = input.offset;
+      let outOff = 0;
+      for (let r = 0; r < outer; r++) {
+        for (let k = 0; k < outLen; k++) {
+          out[outOff + k] = (raw[inOff + k + 1] as number) - (raw[inOff + k] as number);
+        }
+        inOff += len;
+        outOff += outLen;
+      }
+      return Tensor.fromTypedArray({
+        data: out,
+        shape: outShape,
+        dtype: "float32",
+        device: input.device,
+      });
+    }
+    if (raw instanceof Float64Array && outDtype === "float64") {
+      const out = new Float64Array(outSize);
+      const outer = outSize / outLen;
+      let inOff = input.offset;
+      let outOff = 0;
+      for (let r = 0; r < outer; r++) {
+        for (let k = 0; k < outLen; k++) {
+          out[outOff + k] = (raw[inOff + k + 1] as number) - (raw[inOff + k] as number);
+        }
+        inOff += len;
+        outOff += outLen;
+      }
+      return Tensor.fromTypedArray({
+        data: out,
+        shape: outShape,
+        dtype: "float64",
+        device: input.device,
+      });
+    }
+  }
+
   const plan = planReduction(input.shape, input.strides, input.offset, [ax], false);
   const bases = plan.bases;
   let inner = 1;
@@ -1482,12 +1568,49 @@ function truthReduction(
 
   if (axes === null) {
     const src = readNumbers(t, name, false);
+    const n = src.length;
     let result = !isAny;
-    for (let i = 0; i < src.length; i++) {
-      const isZero = src[i] === 0;
-      if (isZero === stopWhenZero) {
-        result = isAny;
-        break;
+    if (t.dtype === "bool" && src instanceof Uint8Array) {
+      result = isAny ? src.indexOf(1) !== -1 : src.indexOf(0) === -1;
+    } else if (src instanceof Float32Array) {
+      if (isAny) {
+        for (let i = 0; i < n; i++) {
+          if (src[i] !== 0) {
+            result = true;
+            break;
+          }
+        }
+      } else {
+        for (let i = 0; i < n; i++) {
+          if (src[i] === 0) {
+            result = false;
+            break;
+          }
+        }
+      }
+    } else if (src instanceof Float64Array) {
+      if (isAny) {
+        for (let i = 0; i < n; i++) {
+          if (src[i] !== 0) {
+            result = true;
+            break;
+          }
+        }
+      } else {
+        for (let i = 0; i < n; i++) {
+          if (src[i] === 0) {
+            result = false;
+            break;
+          }
+        }
+      }
+    } else {
+      for (let i = 0; i < n; i++) {
+        const isZero = src[i] === 0;
+        if (isZero === stopWhenZero) {
+          result = isAny;
+          break;
+        }
       }
     }
     return scalarTensor(result ? 1 : 0, "bool", t.ndim, keepdims, t.device);

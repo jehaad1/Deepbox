@@ -1,4 +1,5 @@
 import { DataValidationError, InvalidParameterError, ShapeError } from "../../core";
+import { simdCholeskyF64 } from "../../core/backend/cpu_simd";
 import type { Tensor } from "../../ndarray";
 import { fromDenseMatrix2D, getDim, toDenseMatrix2D } from "../_internal";
 
@@ -119,36 +120,51 @@ export function cholesky(a: Tensor, options: CholeskyOptions = {}): Tensor {
   // Allocate output matrix L (initialized to zeros)
   const L = new Float64Array(n * n);
 
+  let usedSimd = false;
+  if (n >= 16) {
+    const failRow = simdCholeskyF64(A, L, n);
+    if (failRow !== null) {
+      if (failRow >= 0) {
+        throw new DataValidationError(
+          `Matrix is not positive definite (leading minor of order ${failRow + 1} is not positive)`
+        );
+      }
+      usedSimd = true;
+    }
+  }
+
   // Cholesky-Banachiewicz algorithm
   // Computes L row by row from top to bottom
-  for (let i = 0; i < n; i++) {
-    const iRow = i * n;
-    // Process elements in row i up to and including diagonal
-    for (let j = 0; j < i; j++) {
-      // Off-diagonal element: L[i,j] = (A[i,j] - sum(L[i,k]*L[j,k] for k < j)) / L[j,j]
-      const jRow = j * n;
-      let sum = 0;
-      for (let k = 0; k < j; k++) {
-        sum += (L[iRow + k] as number) * (L[jRow + k] as number);
+  if (!usedSimd) {
+    for (let i = 0; i < n; i++) {
+      const iRow = i * n;
+      // Process elements in row i up to and including diagonal
+      for (let j = 0; j < i; j++) {
+        // Off-diagonal element: L[i,j] = (A[i,j] - sum(L[i,k]*L[j,k] for k < j)) / L[j,j]
+        const jRow = j * n;
+        let sum = 0;
+        for (let k = 0; k < j; k++) {
+          sum += (L[iRow + k] as number) * (L[jRow + k] as number);
+        }
+        // L[j,j] > 0 here: every earlier diagonal pivot passed the check below.
+        L[iRow + j] = ((A[iRow + j] as number) - sum) / (L[jRow + j] as number);
       }
-      // L[j,j] > 0 here: every earlier diagonal pivot passed the check below.
-      L[iRow + j] = ((A[iRow + j] as number) - sum) / (L[jRow + j] as number);
-    }
 
-    // Diagonal element: L[i,i] = sqrt(A[i,i] - sum(L[i,k]² for k < i))
-    let sum = 0;
-    for (let k = 0; k < i; k++) {
-      const Lik = L[iRow + k] as number;
-      sum += Lik * Lik;
+      // Diagonal element: L[i,i] = sqrt(A[i,i] - sum(L[i,k]² for k < i))
+      let sum = 0;
+      for (let k = 0; k < i; k++) {
+        const Lik = L[iRow + k] as number;
+        sum += Lik * Lik;
+      }
+      const val = (A[iRow + i] as number) - sum;
+      // Also rejects NaN, which would indicate overflow in the sums above.
+      if (!(val > 0)) {
+        throw new DataValidationError(
+          `Matrix is not positive definite (leading minor of order ${i + 1} is not positive)`
+        );
+      }
+      L[iRow + i] = Math.sqrt(val);
     }
-    const val = (A[iRow + i] as number) - sum;
-    // Also rejects NaN, which would indicate overflow in the sums above.
-    if (!(val > 0)) {
-      throw new DataValidationError(
-        `Matrix is not positive definite (leading minor of order ${i + 1} is not positive)`
-      );
-    }
-    L[iRow + i] = Math.sqrt(val);
   }
 
   if (upper) {

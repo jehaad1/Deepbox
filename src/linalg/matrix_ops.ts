@@ -15,6 +15,7 @@ import {
   InvalidParameterError,
   ShapeError,
 } from "../core";
+import { simdGemmF64NN, simdLuFactorSolveF64 } from "../core/backend/cpu_simd";
 import { resolveLosslessDType } from "../core/utils/dtype_utils";
 import { type Tensor, Tensor as TensorClass, tensor } from "../ndarray";
 import { fromDenseMatrix2D, luFactorSquare, luSolveInPlace, toDenseVector1D } from "./_internal";
@@ -81,6 +82,9 @@ function identityDense(n: number): Float64Array {
 /** C = A * B for n x n matrices. Each C[i,j] sums over k in ascending order. */
 function matMulDense(a: Float64Array, b: Float64Array, n: number): Float64Array {
   const c = new Float64Array(n * n);
+  if (n >= 16 && simdGemmF64NN(a, 0, b, 0, c, 0, n, n, n)) {
+    return c;
+  }
   for (let i = 0; i < n; i++) {
     const iRow = i * n;
     for (let k = 0; k < n; k++) {
@@ -434,28 +438,59 @@ function expmDense(a: Float64Array, m: number): Float64Array {
   const B = new Float64Array(a.length);
   for (let i = 0; i < a.length; i++) B[i] = (a[i] as number) * invScale;
 
-  // Degree-6 Padé: N = sum c_k B^k, D = sum (-1)^k c_k B^k; expm ≈ D^{-1} N.
-  // Coefficients c_k = (2q-k)! q! / ((2q)! k! (q-k)!) for q = 6.
-  const cPade = [1, 0.5, 5 / 44, 1 / 66, 1 / 792, 1 / 15840, 1 / 665280];
+  // Degree-6 Padé via Paterson-Stockmeyer (3 matrix multiplies instead of 6):
+  //   V = c0*I + c2*B2 + c4*B4 + c6*B6,  U = B * (c1*I + c3*B2 + c5*B4)
+  //   N = V + U,  D = V - U,  expm ≈ D^{-1} N.
+  const c0 = 1;
+  const c1 = 0.5;
+  const c2 = 5 / 44;
+  const c3 = 1 / 66;
+  const c4 = 1 / 792;
+  const c5 = 1 / 15840;
+  const c6 = 1 / 665280;
 
-  const N = new Float64Array(a.length);
-  const D = new Float64Array(a.length);
-  let power = identityDense(m);
-  for (let k = 0; k <= 6; k++) {
-    if (k > 0) power = matMulDense(power, B, m);
-    const ck = cPade[k] as number;
-    const sign = k % 2 === 0 ? 1 : -1;
-    for (let i = 0; i < a.length; i++) {
-      const term = ck * (power[i] as number);
-      N[i] = (N[i] as number) + term;
-      D[i] = (D[i] as number) + sign * term;
-    }
+  const nn = a.length;
+  const B2 = matMulDense(B, B, m);
+  const B4 = matMulDense(B2, B2, m);
+  const B6 = matMulDense(B4, B2, m);
+
+  const Uinner = new Float64Array(nn);
+  const V = new Float64Array(nn);
+  for (let i = 0; i < nn; i++) {
+    const b2 = B2[i] as number;
+    const b4 = B4[i] as number;
+    const b6 = B6[i] as number;
+    Uinner[i] = c3 * b2 + c5 * b4;
+    V[i] = c2 * b2 + c4 * b4 + c6 * b6;
+  }
+  for (let i = 0; i < m; i++) {
+    const dIdx = i * m + i;
+    Uinner[dIdx] = (Uinner[dIdx] as number) + c1;
+    V[dIdx] = (V[dIdx] as number) + c0;
+  }
+  const U = matMulDense(B, Uinner, m);
+  const N = new Float64Array(nn);
+  const D = new Float64Array(nn);
+  for (let i = 0; i < nn; i++) {
+    const vi = V[i] as number;
+    const ui = U[i] as number;
+    N[i] = vi + ui;
+    D[i] = vi - ui;
   }
 
   // R = D^{-1} N, solved with one LU factorization of D.
-  const { lu, piv } = luFactorSquare(D, m);
-  luSolveInPlace(lu, piv, m, N, m);
   let R: Float64Array = N;
+  if (m >= 16) {
+    const sign = simdLuFactorSolveF64(D, N, N, m, m);
+    if (sign === 0) throw new DataValidationError("Matrix is singular");
+    if (sign === null) {
+      const { lu, piv } = luFactorSquare(D, m);
+      luSolveInPlace(lu, piv, m, N, m);
+    }
+  } else {
+    const { lu, piv } = luFactorSquare(D, m);
+    luSolveInPlace(lu, piv, m, N, m);
+  }
 
   for (let i = 0; i < s; i++) R = matMulDense(R, R, m);
   return R;
@@ -833,7 +868,7 @@ function constructorResult(data: Float64Array, rows: number, cols: number): Tens
   }
   if (dtype === "float32") {
     return TensorClass.fromTypedArray({
-      data: Float32Array.from(data),
+      data: new Float32Array(data),
       shape: [rows, cols],
       dtype,
       device: getDevice(),
@@ -900,6 +935,22 @@ export function toeplitz(c: number[], r?: number[]): Tensor {
   // Row i is the window buf[n-1-i .. n-1-i+m) of the combined sequence
   // [reversed c[1..], row], so each row is one memcpy instead of a
   // per-element diagonal branch. The diagonal always comes from c[0].
+  const defaultDtype = getDtype();
+  if (defaultDtype === "float32") {
+    const buf = new Float32Array(n - 1 + m);
+    for (let i = 1; i < n; i++) buf[n - 1 - i] = c[i] ?? 0;
+    for (let j = 0; j < m; j++) buf[n - 1 + j] = (j === 0 ? c[0] : row[j]) ?? 0;
+    const out = new Float32Array(n * m);
+    for (let i = 0; i < n; i++) {
+      out.set(buf.subarray(n - 1 - i, n - 1 - i + m), i * m);
+    }
+    return TensorClass.fromTypedArray({
+      data: out,
+      shape: [n, m],
+      dtype: "float32",
+      device: getDevice(),
+    });
+  }
   const buf = new Float64Array(n - 1 + m);
   for (let i = 1; i < n; i++) buf[n - 1 - i] = c[i] ?? 0;
   for (let j = 0; j < m; j++) buf[n - 1 + j] = (j === 0 ? c[0] : row[j]) ?? 0;

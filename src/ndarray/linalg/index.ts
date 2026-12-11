@@ -10,6 +10,14 @@ import {
   getBigIntElement,
   type Shape,
 } from "../../core";
+import {
+  simdGemmF32NN,
+  simdGemmF32NT,
+  simdGemmF32TN,
+  simdGemmF64NN,
+  simdGemmF64NT,
+  simdGemmF64TN,
+} from "../../core/backend/cpu_simd";
 import { roundHalfResult } from "../ops/_internal";
 import { dispatchDot } from "../ops/device_dispatch";
 import { transpose as tensorTranspose } from "../tensor/shape";
@@ -459,10 +467,16 @@ function contractKernel(a: Tensor, b: Tensor, op: ContractionOp): Tensor {
       ) {
         throw new DTypeError(`${op} requires non-int64 dtype`);
       }
-      // Scratch buffers are shared across all batch elements.
-      const r0 = new Float64Array(n);
-      const r1 = new Float64Array(n);
+      // Scratch buffers are allocated lazily only when JS kernels run.
+      let r0: Float64Array | null = null;
+      let r1: Float64Array | null = null;
       const rowAcc32 = outDtype === "int32" ? new Int32Array(n) : null;
+      const aContig = (m === 1 || aSM === k) && (k === 1 || aSK === 1);
+      const aTransp = (k === 1 || aSK === m) && (m === 1 || aSM === 1);
+      const bContig = (k === 1 || bSK === n) && (n === 1 || bSN === 1);
+      const bTransp = (n === 1 || bSN === k) && (k === 1 || bSK === 1);
+      const ops = m * k * n;
+
       for (let bi = 0; bi < batchSize; bi++) {
         const aBase = aOffsets ? (aOffsets[bi] as number) : a.offset;
         const bBase = bOffsets ? (bOffsets[bi] as number) : b.offset;
@@ -500,21 +514,62 @@ function contractKernel(a: Tensor, b: Tensor, op: ContractionOp): Tensor {
             n,
             rowAcc32 as Int32Array
           );
+        } else if (
+          aData instanceof Float32Array &&
+          bData instanceof Float32Array &&
+          result instanceof Float32Array &&
+          ops >= 1024 &&
+          ((aContig &&
+            bContig &&
+            n > 1 &&
+            simdGemmF32NN(aData, aBase, bData, bBase, result, oBase, m, k, n)) ||
+            (aContig &&
+              bTransp &&
+              simdGemmF32NT(aData, aBase, bData, bBase, result, oBase, m, k, n)) ||
+            (aTransp &&
+              bContig &&
+              n > 1 &&
+              simdGemmF32TN(aData, aBase, bData, bBase, result, oBase, m, k, n)))
+        ) {
+          // Handled by WASM SIMD GEMM kernel
+        } else if (
+          aData instanceof Float64Array &&
+          bData instanceof Float64Array &&
+          result instanceof Float64Array &&
+          ops >= 2048 &&
+          ((aContig &&
+            bContig &&
+            n > 1 &&
+            simdGemmF64NN(aData, aBase, bData, bBase, result, oBase, m, k, n)) ||
+            (aContig &&
+              bTransp &&
+              simdGemmF64NT(aData, aBase, bData, bBase, result, oBase, m, k, n)) ||
+            (aTransp &&
+              bContig &&
+              n > 1 &&
+              simdGemmF64TN(aData, aBase, bData, bBase, result, oBase, m, k, n)))
+        ) {
+          // Handled by WASM SIMD GEMM kernel
         } else if (n === 1) {
           gemv(aData, aBase, aSM, aSK, bData, bBase, bSK, result, oBase, m, k);
         } else if (aData instanceof Float64Array && bData instanceof Float64Array) {
+          if (r0 === null) r0 = new Float64Array(n);
           if (aSK === 1 && bSN === 1) {
+            if (r1 === null) r1 = new Float64Array(n);
             gemmBlocked(aData, aBase, aSM, bData, bBase, bSK, result, oBase, m, k, n, r0, r1);
           } else {
             gemmF64(aData, aBase, aSM, aSK, bData, bBase, bSK, bSN, result, oBase, m, k, n, r0);
           }
         } else if (aData instanceof Float32Array && bData instanceof Float32Array) {
+          if (r0 === null) r0 = new Float64Array(n);
           if (aSK === 1 && bSN === 1) {
+            if (r1 === null) r1 = new Float64Array(n);
             gemmBlocked(aData, aBase, aSM, bData, bBase, bSK, result, oBase, m, k, n, r0, r1);
           } else {
             gemmF32(aData, aBase, aSM, aSK, bData, bBase, bSK, bSN, result, oBase, m, k, n, r0);
           }
         } else {
+          if (r0 === null) r0 = new Float64Array(n);
           gemmGeneric(aData, aBase, aSM, aSK, bData, bBase, bSK, bSN, result, oBase, m, k, n, r0);
         }
       }

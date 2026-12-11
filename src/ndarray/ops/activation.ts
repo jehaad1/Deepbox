@@ -13,6 +13,7 @@
  */
 
 import { type Axis, DTypeError, InvalidParameterError, normalizeAxis } from "../../core";
+import { simdClipF32, simdUnaryF32 } from "../../core/backend/cpu_simd";
 import { toFloatDType } from "../../core/utils/dtype_utils";
 import { isContiguous } from "../tensor/strides";
 import { computeStrides, Tensor } from "../tensor/Tensor";
@@ -212,6 +213,28 @@ function reluKernel(t: Tensor, name: string, hi: number): Tensor {
   const dtype = toFloatDType(t.dtype);
   const out = allocFloat(dtype, n);
   const src = readNumbers(t, name);
+  if (n >= 1024 && src instanceof Float32Array && out instanceof Float32Array) {
+    if (hi === Number.POSITIVE_INFINITY && simdUnaryF32("relu", src, out)) {
+      return floatResult(out, t.shape, dtype, t.device);
+    }
+    if (Number.isFinite(hi) && simdClipF32(src, out, 0, hi)) {
+      return floatResult(out, t.shape, dtype, t.device);
+    }
+  }
+  if (src instanceof Float32Array && out instanceof Float32Array) {
+    if (hi === Number.POSITIVE_INFINITY) {
+      for (let i = 0; i < n; i++) {
+        const x = src[i] as number;
+        out[i] = x > 0 ? x : Number.isNaN(x) ? x : 0;
+      }
+    } else {
+      for (let i = 0; i < n; i++) {
+        const x = src[i] as number;
+        out[i] = Number.isNaN(x) ? x : x < 0 ? 0 : x > hi ? hi : x;
+      }
+    }
+    return floatResult(out, t.shape, dtype, t.device);
+  }
   for (let i = 0; i < n; i++) out[i] = Math.min(Math.max(src[i] as number, 0), hi);
   return floatResult(out, t.shape, dtype, t.device);
 }
@@ -250,9 +273,18 @@ export function sigmoid(t: Tensor): Tensor {
   }
 
   const dtype = toFloatDType(t.dtype);
-  const out = allocFloat(dtype, t.size);
+  const n = t.size;
+  const out = allocFloat(dtype, n);
   const src = readNumbers(t, "sigmoid");
-  for (let i = 0; i < t.size; i++) {
+  if (
+    n >= 128 &&
+    src instanceof Float32Array &&
+    out instanceof Float32Array &&
+    simdUnaryF32("sigmoid", src, out)
+  ) {
+    return floatResult(out, t.shape, dtype, t.device);
+  }
+  for (let i = 0; i < n; i++) {
     out[i] = sigmoidScalar(src[i] as number);
   }
 

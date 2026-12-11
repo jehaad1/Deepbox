@@ -10,6 +10,7 @@ import {
   InvalidParameterError,
   ShapeError,
 } from "../core";
+import { simdLuFactorF64, simdLuSolveF64 } from "../core/backend/cpu_simd";
 import { Tensor } from "../ndarray";
 
 /** Smallest positive normal float64 (2^-1022). Below it, 1/x can overflow. */
@@ -166,9 +167,35 @@ export function toDenseMatrix2D(
 
   if (m.isRowMajorContiguous) {
     const start = m.offset;
-    const end = start + rows * cols;
+    const len = rows * cols;
+    const raw = m.tensor.data;
+    if (raw instanceof Float64Array) {
+      if (allowNonFinite) {
+        out.set(start === 0 && raw.length === len ? raw : raw.subarray(start, start + len));
+      } else {
+        for (let i = 0; i < len; i++) {
+          const val = raw[start + i] as number;
+          if (!Number.isFinite(val)) throw new DataValidationError(nonFiniteMessage(context));
+          out[i] = val;
+        }
+      }
+      return { rows, cols, data: out };
+    }
+    if (raw instanceof Float32Array) {
+      if (allowNonFinite) {
+        for (let i = 0; i < len; i++) out[i] = raw[start + i] as number;
+      } else {
+        for (let i = 0; i < len; i++) {
+          const val = raw[start + i] as number;
+          if (!Number.isFinite(val)) throw new DataValidationError(nonFiniteMessage(context));
+          out[i] = val;
+        }
+      }
+      return { rows, cols, data: out };
+    }
+    const end = start + len;
     for (let i = 0, j = start; j < end; i++, j++) {
-      const val = Number(m.tensor.data[j]);
+      const val = Number(raw[j]);
       if (!allowNonFinite && !Number.isFinite(val)) {
         throw new DataValidationError(nonFiniteMessage(context));
       }
@@ -326,6 +353,24 @@ export function luFactorSquare(
   const lu = new Float64Array(a);
   // Initialize permutation vector to identity
   const piv = new Int32Array(n);
+
+  if (n >= 16) {
+    const sign = simdLuFactorF64(lu, piv, n);
+    if (sign !== null) {
+      if (sign === 0) {
+        throw new DataValidationError("Matrix is singular");
+      }
+      for (let i = 0; i < n; i++) {
+        if (!Number.isFinite(lu[i * n + i] as number)) {
+          throw new DataValidationError(
+            "Matrix contains non-finite values or overflowed during LU factorization"
+          );
+        }
+      }
+      return { lu, piv, pivSign: sign };
+    }
+  }
+
   for (let i = 0; i < n; i++) piv[i] = i;
 
   // Track sign of permutation for determinant calculation
@@ -429,6 +474,15 @@ export function luSolveInPlace(
       `luSolveInPlace: expected lu length ${n * n}, piv length ${n} and b length ${n * nrhs}, ` +
         `got ${lu.length}, ${piv.length} and ${b.length}`
     );
+  }
+
+  if (n >= 16 && nrhs >= 2) {
+    for (let i = 0; i < n; i++) {
+      if (lu[i * n + i] === 0) throw new DataValidationError("Matrix is singular");
+    }
+    if (simdLuSolveF64(lu, piv, b, b, n, nrhs)) {
+      return;
+    }
   }
 
   // Step 1: Apply row permutation to RHS

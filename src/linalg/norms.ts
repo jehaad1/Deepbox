@@ -7,6 +7,7 @@ import {
   normalizeAxis,
   ShapeError,
 } from "../core";
+import { simdSumSqF64 } from "../core/backend/cpu_simd";
 import { type Tensor, tensor } from "../ndarray";
 import { isContiguous } from "../ndarray/tensor/strides";
 import {
@@ -76,9 +77,27 @@ function vectorNormStrided(
   }
   if (order === 2) {
     let sum = 0;
-    for (let k = 0; k < len; k++) {
-      const v = Number(data[base + k * stride]);
-      sum += v * v;
+    if (stride === 1 && data instanceof Float64Array) {
+      const sub = base === 0 && data.length === len ? data : data.subarray(base, base + len);
+      const simdSum = len >= 512 ? simdSumSqF64(sub) : null;
+      if (simdSum !== null) {
+        sum = simdSum;
+      } else {
+        for (let k = 0; k < len; k++) {
+          const v = sub[k] as number;
+          sum += v * v;
+        }
+      }
+    } else if (stride === 1 && data instanceof Float32Array) {
+      for (let k = 0; k < len; k++) {
+        const v = data[base + k] as number;
+        sum += v * v;
+      }
+    } else {
+      for (let k = 0; k < len; k++) {
+        const v = Number(data[base + k * stride]);
+        sum += v * v;
+      }
     }
     if (Number.isNaN(sum)) return Number.NaN;
     if (sum >= SUMSQ_LOW && sum <= Number.MAX_VALUE) return Math.sqrt(sum);

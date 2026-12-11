@@ -82,19 +82,29 @@ function scaleToSafeRange(A: Float64Array): number {
 }
 
 /**
- * Householder tridiagonalization of a symmetric matrix (EISPACK tred2).
+ * Householder tridiagonalization of a symmetric matrix (row-major EISPACK tred2).
  *
- * Reduces the symmetric matrix in `z` (row-major n×n, overwritten with the
- * accumulated orthogonal transform) to tridiagonal form with diagonal `d`
- * and off-diagonal `e` (e[0] unused). Costs about 4n³/3 flops.
+ * Reduces the symmetric matrix in `z` (row-major n×n) to tridiagonal form with
+ * diagonal `d` and off-diagonal `e` (e[0] unused). All O(n^3) inner loops run
+ * with unit-stride row-major access. When `accumulate` is false (eigenvalues
+ * only), the O(n^3) orthogonal transform accumulation is skipped completely.
  */
-function tred2(n: number, z: Float64Array, d: Float64Array, e: Float64Array): void {
+function tred2(
+  n: number,
+  z: Float64Array,
+  d: Float64Array,
+  e: Float64Array,
+  accumulate = true
+): void {
+  const lastRow = (n - 1) * n;
   for (let i = 0; i < n; i++) {
-    d[i] = z[(n - 1) * n + i] as number;
+    d[i] = z[lastRow + i] as number;
   }
 
   for (let i = n - 1; i > 0; i--) {
     const l = i - 1;
+    const iRow = i * n;
+    const lRow = l * n;
     let h = 0;
     let scale = 0;
     if (l > 0) {
@@ -102,9 +112,8 @@ function tred2(n: number, z: Float64Array, d: Float64Array, e: Float64Array): vo
       if (scale === 0) {
         e[i] = d[l] as number;
         for (let j = 0; j <= l; j++) {
-          d[j] = z[l * n + j] as number;
-          z[i * n + j] = 0;
-          z[j * n + i] = 0;
+          d[j] = z[lRow + j] as number;
+          if (accumulate) z[iRow + j] = 0;
         }
       } else {
         const invScale = 1 / scale;
@@ -113,24 +122,27 @@ function tred2(n: number, z: Float64Array, d: Float64Array, e: Float64Array): vo
           d[k] = v;
           h += v * v;
         }
-        let f = d[l] as number;
-        let g = f >= 0 ? -Math.sqrt(h) : Math.sqrt(h);
-        e[i] = scale * g;
-        h -= f * g;
-        d[l] = f - g;
-        for (let j = 0; j <= l; j++) e[j] = 0;
+        const f0 = d[l] as number;
+        const g0 = f0 >= 0 ? -Math.sqrt(h) : Math.sqrt(h);
+        e[i] = scale * g0;
+        h -= f0 * g0;
+        d[l] = f0 - g0;
 
-        for (let j = 0; j <= l; j++) {
-          f = d[j] as number;
-          z[j * n + i] = f;
-          g = (e[j] as number) + (z[j * n + j] as number) * f;
-          for (let k = j + 1; k <= l; k++) {
-            g += (z[k * n + j] as number) * (d[k] as number);
-            e[k] = (e[k] as number) + (z[k * n + j] as number) * f;
+        // Compute e[0..l] = A_sub @ d using unit-stride row-major reads of lower triangle
+        for (let j = 0; j <= l; j++) e[j] = 0;
+        for (let k = 0; k <= l; k++) {
+          const dk = d[k] as number;
+          const kRow = k * n;
+          let sum = 0;
+          for (let j = 0; j < k; j++) {
+            const zkj = z[kRow + j] as number;
+            sum += zkj * (d[j] as number);
+            e[j] = (e[j] as number) + zkj * dk;
           }
-          e[j] = g;
+          e[k] = sum + (z[kRow + k] as number) * dk;
         }
-        f = 0;
+
+        let f = 0;
         const invH = 1 / h;
         for (let j = 0; j <= l; j++) {
           const ej = (e[j] as number) * invH;
@@ -141,52 +153,80 @@ function tred2(n: number, z: Float64Array, d: Float64Array, e: Float64Array): vo
         for (let j = 0; j <= l; j++) {
           e[j] = (e[j] as number) - hh * (d[j] as number);
         }
-        for (let j = 0; j <= l; j++) {
-          f = d[j] as number;
-          g = e[j] as number;
-          for (let k = j; k <= l; k++) {
-            z[k * n + j] = (z[k * n + j] as number) - f * (e[k] as number) - g * (d[k] as number);
+
+        // Symmetric rank-2 update of lower triangle in unit-stride row-major order
+        for (let k = 0; k <= l; k++) {
+          const fk = d[k] as number;
+          const gk = e[k] as number;
+          const kRow = k * n;
+          for (let j = 0; j <= k; j++) {
+            z[kRow + j] = (z[kRow + j] as number) - fk * (e[j] as number) - gk * (d[j] as number);
           }
-          d[j] = z[l * n + j] as number;
-          z[i * n + j] = 0;
         }
+        if (accumulate) {
+          // Store Householder vector in row i for unit-stride Q accumulation below
+          for (let j = 0; j <= l; j++) z[iRow + j] = d[j] as number;
+        }
+        for (let j = 0; j <= l; j++) d[j] = z[lRow + j] as number;
       }
     } else {
       e[i] = d[l] as number;
       for (let j = 0; j <= l; j++) {
-        d[j] = z[l * n + j] as number;
-        z[i * n + j] = 0;
-        z[j * n + i] = 0;
+        d[j] = z[lRow + j] as number;
+        if (accumulate) z[iRow + j] = 0;
       }
       h = 0;
     }
     d[i] = h;
   }
 
-  // Accumulate transformations.
+  if (!accumulate) {
+    for (let j = 0; j < n; j++) d[j] = z[j * n + j] as number;
+    e[0] = 0;
+    return;
+  }
+
+  // Save true tridiagonal diagonal and Householder norms before building Q in z.
+  const diag = new Float64Array(n);
+  const hBuf = new Float64Array(n);
+  for (let j = 0; j < n; j++) {
+    diag[j] = z[j * n + j] as number;
+    hBuf[j] = d[j] as number;
+  }
+  const gBuf = new Float64Array(n);
+  z[0] = 1;
+
+  // Accumulate orthogonal Q in unit-stride row-major order.
   for (let i = 1; i < n; i++) {
     const l = i - 1;
-    z[(n - 1) * n + l] = z[l * n + l] as number;
-    z[l * n + l] = 1;
-    const h = d[i] as number;
+    const iRow = i * n;
+    const h = hBuf[i] as number;
     if (h !== 0) {
+      gBuf.fill(0, 0, i);
+      for (let k = 0; k <= l; k++) {
+        const uk = z[iRow + k] as number;
+        const kRow = k * n;
+        for (let j = 0; j <= l; j++) {
+          gBuf[j] = (gBuf[j] as number) + uk * (z[kRow + j] as number);
+        }
+      }
       const invH = 1 / h;
-      for (let k = 0; k <= l; k++) d[k] = (z[k * n + i] as number) * invH;
-      for (let j = 0; j <= l; j++) {
-        let g = 0;
-        for (let k = 0; k <= l; k++) g += (z[k * n + i] as number) * (z[k * n + j] as number);
-        for (let k = 0; k <= l; k++) {
-          z[k * n + j] = (z[k * n + j] as number) - g * (d[k] as number);
+      for (let k = 0; k <= l; k++) {
+        const dk = (z[iRow + k] as number) * invH;
+        const kRow = k * n;
+        for (let j = 0; j <= l; j++) {
+          z[kRow + j] = (z[kRow + j] as number) - dk * (gBuf[j] as number);
         }
       }
     }
-    for (let k = 0; k <= l; k++) z[k * n + i] = 0;
+    for (let j = 0; j <= l; j++) {
+      z[iRow + j] = 0;
+      z[j * n + i] = 0;
+    }
+    z[iRow + i] = 1;
   }
-  for (let j = 0; j < n; j++) {
-    d[j] = z[(n - 1) * n + j] as number;
-    z[(n - 1) * n + j] = 0;
-  }
-  z[(n - 1) * n + (n - 1)] = 1;
+
+  for (let j = 0; j < n; j++) d[j] = diag[j] as number;
   e[0] = 0;
 }
 
@@ -330,7 +370,7 @@ function symmetricEigenvalues(a: Float64Array, n: number, context: string): Floa
     return d;
   }
   const factor = scaleToSafeRange(A);
-  tred2(n, A, d, e);
+  tred2(n, A, d, e, false);
   tql2(n, d, e, null, context);
   if (factor !== 1) for (let i = 0; i < n; i++) d[i] = (d[i] as number) * factor;
   d.sort();

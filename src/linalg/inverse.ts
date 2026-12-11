@@ -1,4 +1,5 @@
-import { DeepboxError, InvalidParameterError, ShapeError } from "../core";
+import { DataValidationError, DeepboxError, InvalidParameterError, ShapeError } from "../core";
+import { simdLuFactorSolveF64 } from "../core/backend/cpu_simd";
 import type { Tensor } from "../ndarray";
 import {
   fromDenseMatrix2D,
@@ -67,11 +68,18 @@ export function inv(a: Tensor): Tensor {
   }
 
   const { data: A } = toDenseMatrix2D(a, "inv()");
-  const { lu, piv } = luFactorSquare(A, n);
-
   const rhs = new Float64Array(n * n);
   for (let i = 0; i < n; i++) rhs[i * n + i] = 1;
 
+  if (n >= 16) {
+    const sign = simdLuFactorSolveF64(A, rhs, rhs, n, n);
+    if (sign !== null) {
+      if (sign === 0) throw new DataValidationError("Matrix is singular");
+      return fromDenseMatrix2D(n, n, rhs);
+    }
+  }
+
+  const { lu, piv } = luFactorSquare(A, n);
   luSolveInPlace(lu, piv, n, rhs, n);
   return fromDenseMatrix2D(n, n, rhs);
 }

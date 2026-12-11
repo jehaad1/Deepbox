@@ -18,6 +18,7 @@
  */
 
 import { DeviceError, DTypeError, InvalidParameterError } from "../../core";
+import { simdUnaryF32, simdUnaryF64 } from "../../core/backend/cpu_simd";
 import type { UnaryKernelOp } from "../../core/backend/kernels";
 import { toFloatDType } from "../../core/utils/dtype_utils";
 import { isContiguous } from "../tensor/strides";
@@ -134,6 +135,14 @@ export function exp(t: Tensor): Tensor {
   const n = t.size;
   const dtype = toFloatDType(t.dtype);
   const out = allocFloat(dtype, n);
+  if (
+    n >= 128 &&
+    src instanceof Float32Array &&
+    out instanceof Float32Array &&
+    simdUnaryF32("exp", src, out)
+  ) {
+    return floatResult(out, t.shape, dtype, t.device);
+  }
   for (let i = 0; i < n; i++) {
     const x = src[i] as number;
     out[i] = Math.exp(x);
@@ -167,6 +176,14 @@ export function log(t: Tensor): Tensor {
   const n = t.size;
   const dtype = toFloatDType(t.dtype);
   const out = allocFloat(dtype, n);
+  if (
+    n >= 128 &&
+    src instanceof Float32Array &&
+    out instanceof Float32Array &&
+    simdUnaryF32("log", src, out)
+  ) {
+    return floatResult(out, t.shape, dtype, t.device);
+  }
   for (let i = 0; i < n; i++) out[i] = Math.log(src[i] as number);
   return floatResult(out, t.shape, dtype, t.device);
 }
@@ -195,6 +212,17 @@ export function sqrt(t: Tensor): Tensor {
   const n = t.size;
   const dtype = toFloatDType(t.dtype);
   const out = allocFloat(dtype, n);
+  if (
+    n >= 1024 &&
+    ((src instanceof Float32Array &&
+      out instanceof Float32Array &&
+      simdUnaryF32("sqrt", src, out)) ||
+      (src instanceof Float64Array &&
+        out instanceof Float64Array &&
+        simdUnaryF64("sqrt", src, out)))
+  ) {
+    return floatResult(out, t.shape, dtype, t.device);
+  }
   for (let i = 0; i < n; i++) {
     const x = src[i] as number;
     out[i] = Math.sqrt(x);
@@ -254,6 +282,14 @@ export function square(t: Tensor): Tensor {
   const src = readNumbers(t, "square");
   const dtype = toFloatDType(t.dtype);
   const out = allocFloat(dtype, n);
+  if (
+    n >= 1024 &&
+    src instanceof Float32Array &&
+    out instanceof Float32Array &&
+    simdUnaryF32("square", src, out)
+  ) {
+    return floatResult(out, t.shape, dtype, t.device);
+  }
   for (let i = 0; i < n; i++) {
     const x = src[i] as number;
     out[i] = x * x;
@@ -282,6 +318,14 @@ export function rsqrt(t: Tensor): Tensor {
   const n = t.size;
   const dtype = toFloatDType(t.dtype);
   const out = allocFloat(dtype, n);
+  if (
+    n >= 512 &&
+    src instanceof Float32Array &&
+    out instanceof Float32Array &&
+    simdUnaryF32("rsqrt", src, out)
+  ) {
+    return floatResult(out, t.shape, dtype, t.device);
+  }
   for (let i = 0; i < n; i++) {
     const x = src[i] as number;
     out[i] = 1 / Math.sqrt(x);
@@ -436,6 +480,17 @@ export function floor(t: Tensor): Tensor {
   const n = t.size;
   const dtype = toFloatDType(t.dtype);
   const out = allocFloat(dtype, n);
+  if (
+    n >= 512 &&
+    ((src instanceof Float32Array &&
+      out instanceof Float32Array &&
+      simdUnaryF32("floor", src, out)) ||
+      (src instanceof Float64Array &&
+        out instanceof Float64Array &&
+        simdUnaryF64("floor", src, out)))
+  ) {
+    return floatResult(out, t.shape, dtype, t.device);
+  }
   for (let i = 0; i < n; i++) {
     const x = src[i] as number;
     out[i] = Math.floor(x);
@@ -460,6 +515,17 @@ export function ceil(t: Tensor): Tensor {
   const n = t.size;
   const dtype = toFloatDType(t.dtype);
   const out = allocFloat(dtype, n);
+  if (
+    n >= 512 &&
+    ((src instanceof Float32Array &&
+      out instanceof Float32Array &&
+      simdUnaryF32("ceil", src, out)) ||
+      (src instanceof Float64Array &&
+        out instanceof Float64Array &&
+        simdUnaryF64("ceil", src, out)))
+  ) {
+    return floatResult(out, t.shape, dtype, t.device);
+  }
   for (let i = 0; i < n; i++) {
     const x = src[i] as number;
     out[i] = Math.ceil(x);
@@ -543,6 +609,17 @@ export function round(t: Tensor, decimals = 0): Tensor {
   const scaleUp = decimals >= 0;
   const factor = 10 ** Math.abs(decimals);
   if (decimals === 0) {
+    if (
+      n >= 128 &&
+      ((src instanceof Float32Array &&
+        out instanceof Float32Array &&
+        simdUnaryF32("round", src, out)) ||
+        (src instanceof Float64Array &&
+          out instanceof Float64Array &&
+          simdUnaryF64("round", src, out)))
+    ) {
+      return floatResult(out, t.shape, dtype, t.device);
+    }
     for (let i = 0; i < n; i++) out[i] = roundHalfToEven(src[i] as number);
   } else {
     for (let i = 0; i < n; i++) out[i] = roundToDecimals(src[i] as number, factor, scaleUp);
@@ -567,6 +644,17 @@ export function trunc(t: Tensor): Tensor {
   const n = t.size;
   const dtype = toFloatDType(t.dtype);
   const out = allocFloat(dtype, n);
+  if (
+    n >= 512 &&
+    ((src instanceof Float32Array &&
+      out instanceof Float32Array &&
+      simdUnaryF32("trunc", src, out)) ||
+      (src instanceof Float64Array &&
+        out instanceof Float64Array &&
+        simdUnaryF64("trunc", src, out)))
+  ) {
+    return floatResult(out, t.shape, dtype, t.device);
+  }
   for (let i = 0; i < n; i++) {
     const x = src[i] as number;
     out[i] = Math.trunc(x);

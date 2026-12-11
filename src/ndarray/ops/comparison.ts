@@ -18,6 +18,7 @@ import {
   InvalidParameterError,
   type Shape,
 } from "../../core";
+import { simdClassifyF32 } from "../../core/backend/cpu_simd";
 import type { NumericTypedArray } from "../../core/utils/typed_array_access";
 import { isContiguous } from "../tensor/strides";
 import { computeStrides, isBigIntArray, Tensor } from "../tensor/Tensor";
@@ -206,6 +207,38 @@ function runComparison(a: Tensor, b: Tensor, op: CompareOp): Tensor {
     const aArr = readNumericContiguous(a) as NumericTypedArray;
     const bArr = readNumericContiguous(b) as NumericTypedArray;
     const n = outSize;
+    if (aArr instanceof Float32Array && bArr instanceof Float32Array) {
+      if (op === "eq") {
+        for (let i = 0; i < n; i++) out[i] = (aArr[i] as number) === (bArr[i] as number) ? 1 : 0;
+      } else if (op === "neq") {
+        for (let i = 0; i < n; i++) out[i] = (aArr[i] as number) !== (bArr[i] as number) ? 1 : 0;
+      } else if (op === "gt") {
+        for (let i = 0; i < n; i++) out[i] = (aArr[i] as number) > (bArr[i] as number) ? 1 : 0;
+      } else if (op === "ge") {
+        for (let i = 0; i < n; i++) out[i] = (aArr[i] as number) >= (bArr[i] as number) ? 1 : 0;
+      } else if (op === "lt") {
+        for (let i = 0; i < n; i++) out[i] = (aArr[i] as number) < (bArr[i] as number) ? 1 : 0;
+      } else {
+        for (let i = 0; i < n; i++) out[i] = (aArr[i] as number) <= (bArr[i] as number) ? 1 : 0;
+      }
+      return result;
+    }
+    if (aArr instanceof Float64Array && bArr instanceof Float64Array) {
+      if (op === "eq") {
+        for (let i = 0; i < n; i++) out[i] = (aArr[i] as number) === (bArr[i] as number) ? 1 : 0;
+      } else if (op === "neq") {
+        for (let i = 0; i < n; i++) out[i] = (aArr[i] as number) !== (bArr[i] as number) ? 1 : 0;
+      } else if (op === "gt") {
+        for (let i = 0; i < n; i++) out[i] = (aArr[i] as number) > (bArr[i] as number) ? 1 : 0;
+      } else if (op === "ge") {
+        for (let i = 0; i < n; i++) out[i] = (aArr[i] as number) >= (bArr[i] as number) ? 1 : 0;
+      } else if (op === "lt") {
+        for (let i = 0; i < n; i++) out[i] = (aArr[i] as number) < (bArr[i] as number) ? 1 : 0;
+      } else {
+        for (let i = 0; i < n; i++) out[i] = (aArr[i] as number) <= (bArr[i] as number) ? 1 : 0;
+      }
+      return result;
+    }
     switch (op) {
       case "eq":
         for (let i = 0; i < n; i++) out[i] = (aArr[i] as number) === (bArr[i] as number) ? 1 : 0;
@@ -677,25 +710,62 @@ function isFloatingDType(dtype: Tensor["dtype"]): boolean {
  * Shared implementation of isnan/isinf/isfinite. Integer and bool tensors
  * never hold NaN or infinity, so they are answered without scanning.
  */
-function classifyFloats(
-  t: Tensor,
-  name: string,
-  predicate: (v: number) => boolean,
-  nonFloatResult: 0 | 1
-): Tensor {
+function classifyFloats(t: Tensor, name: string, mode: 0 | 1 | 2, nonFloatResult: 0 | 1): Tensor {
   if (t.dtype === "string") {
     throw new DTypeError(`${name} for string dtype is not supported`);
   }
 
   requireNumericData(t.data, name);
-  const out = new Uint8Array(t.size);
+  const n = t.size;
+  const out = new Uint8Array(n);
 
   if (!isFloatingDType(t.dtype)) {
-    out.fill(nonFloatResult);
+    if (nonFloatResult !== 0) out.fill(nonFloatResult);
   } else {
     const src = readNumericContiguous(t) as NumericTypedArray;
-    for (let i = 0; i < t.size; i++) {
-      out[i] = predicate(src[i] as number) ? 1 : 0;
+    if (n >= 256 && src instanceof Float32Array && simdClassifyF32(src, out, mode)) {
+      // Handled by WASM SIMD classify kernel
+    } else if (src instanceof Float32Array) {
+      if (mode === 0) {
+        for (let i = 0; i < n; i++) {
+          out[i] = Number.isNaN(src[i] as number) ? 1 : 0;
+        }
+      } else if (mode === 1) {
+        for (let i = 0; i < n; i++) {
+          const x = src[i] as number;
+          out[i] = x === Infinity || x === -Infinity ? 1 : 0;
+        }
+      } else {
+        for (let i = 0; i < n; i++) {
+          out[i] = Number.isFinite(src[i] as number) ? 1 : 0;
+        }
+      }
+    } else if (src instanceof Float64Array) {
+      if (mode === 0) {
+        for (let i = 0; i < n; i++) {
+          out[i] = Number.isNaN(src[i] as number) ? 1 : 0;
+        }
+      } else if (mode === 1) {
+        for (let i = 0; i < n; i++) {
+          const x = src[i] as number;
+          out[i] = x === Infinity || x === -Infinity ? 1 : 0;
+        }
+      } else {
+        for (let i = 0; i < n; i++) {
+          out[i] = Number.isFinite(src[i] as number) ? 1 : 0;
+        }
+      }
+    } else {
+      if (mode === 0) {
+        for (let i = 0; i < n; i++) out[i] = Number.isNaN(src[i] as number) ? 1 : 0;
+      } else if (mode === 1) {
+        for (let i = 0; i < n; i++) {
+          const x = src[i] as number;
+          out[i] = x === Infinity || x === -Infinity ? 1 : 0;
+        }
+      } else {
+        for (let i = 0; i < n; i++) out[i] = Number.isFinite(src[i] as number) ? 1 : 0;
+      }
     }
   }
 
@@ -718,7 +788,7 @@ function classifyFloats(
  * @throws {DTypeError} For `string` tensors
  */
 export function isnan(t: Tensor): Tensor {
-  return classifyFloats(t, "isnan", Number.isNaN, 0);
+  return classifyFloats(t, "isnan", 0, 0);
 }
 
 /**
@@ -732,7 +802,7 @@ export function isnan(t: Tensor): Tensor {
  * @throws {DTypeError} For `string` tensors
  */
 export function isinf(t: Tensor): Tensor {
-  return classifyFloats(t, "isinf", (v) => v === Infinity || v === -Infinity, 0);
+  return classifyFloats(t, "isinf", 1, 0);
 }
 
 /**
@@ -746,5 +816,5 @@ export function isinf(t: Tensor): Tensor {
  * @throws {DTypeError} For `string` tensors
  */
 export function isfinite(t: Tensor): Tensor {
-  return classifyFloats(t, "isfinite", Number.isFinite, 1);
+  return classifyFloats(t, "isfinite", 2, 1);
 }

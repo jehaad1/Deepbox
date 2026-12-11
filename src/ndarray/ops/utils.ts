@@ -554,6 +554,33 @@ export function where(condition: Tensor, x: Tensor, y: Tensor): Tensor {
     const xo = x.offset;
     const yo = y.offset;
     if (
+      condData instanceof Uint8Array &&
+      xData instanceof Float32Array &&
+      yData instanceof Float32Array &&
+      outData instanceof Float32Array
+    ) {
+      for (let i = 0; i < outSize; i++) {
+        outData[i] = condData[co + i] !== 0 ? (xData[xo + i] as number) : (yData[yo + i] as number);
+      }
+    } else if (
+      condData instanceof Uint8Array &&
+      xData instanceof Float64Array &&
+      yData instanceof Float64Array &&
+      outData instanceof Float64Array
+    ) {
+      for (let i = 0; i < outSize; i++) {
+        outData[i] = condData[co + i] !== 0 ? (xData[xo + i] as number) : (yData[yo + i] as number);
+      }
+    } else if (
+      condData instanceof Float32Array &&
+      xData instanceof Float32Array &&
+      yData instanceof Float32Array &&
+      outData instanceof Float32Array
+    ) {
+      for (let i = 0; i < outSize; i++) {
+        outData[i] = condData[co + i] !== 0 ? (xData[xo + i] as number) : (yData[yo + i] as number);
+      }
+    } else if (
       condData instanceof Float64Array &&
       xData instanceof Float64Array &&
       yData instanceof Float64Array &&
@@ -1101,6 +1128,87 @@ export function flip(t: Tensor, axes?: Axis | readonly Axis[]): Tensor {
   const Ctor = dtypeToTypedArrayCtor(dtype);
   const outData = new Ctor(t.size);
   const data = requireNumericData(t.data, "flip");
+
+  // Fast paths for contiguous single-axis flips (flip 1-D, flipud / axis 0, fliplr / last axis)
+  if (t.size > 0 && flipAxes.length === 1 && isContiguous(t.shape, t.strides)) {
+    const ax = flipAxes[0] as number;
+    const off = t.offset;
+    const dim = t.shape[ax] as number;
+    if (
+      ax === 0 &&
+      ndim > 1 &&
+      !(data instanceof BigInt64Array) &&
+      !(outData instanceof BigInt64Array)
+    ) {
+      // flipud / axis-0 flip: copy whole contiguous rows in reverse via native TypedArray.set
+      const rowSize = t.size / dim;
+      for (let r = 0; r < dim; r++) {
+        const srcRow = off + (dim - 1 - r) * rowSize;
+        outData.set(data.subarray(srcRow, srcRow + rowSize), r * rowSize);
+      }
+      return Tensor.fromTypedArray({
+        data: outData,
+        shape: [...t.shape],
+        dtype,
+        device: t.device,
+      });
+    }
+    if (ax === ndim - 1) {
+      const outer = t.size / dim;
+      if (data instanceof Float32Array && outData instanceof Float32Array) {
+        for (let r = 0; r < outer; r++) {
+          const dstBase = r * dim;
+          const srcEnd = off + dstBase + dim - 1;
+          for (let j = 0; j < dim; j++) outData[dstBase + j] = data[srcEnd - j] as number;
+        }
+        return Tensor.fromTypedArray({
+          data: outData,
+          shape: [...t.shape],
+          dtype,
+          device: t.device,
+        });
+      }
+      if (data instanceof Float64Array && outData instanceof Float64Array) {
+        for (let r = 0; r < outer; r++) {
+          const dstBase = r * dim;
+          const srcEnd = off + dstBase + dim - 1;
+          for (let j = 0; j < dim; j++) outData[dstBase + j] = data[srcEnd - j] as number;
+        }
+        return Tensor.fromTypedArray({
+          data: outData,
+          shape: [...t.shape],
+          dtype,
+          device: t.device,
+        });
+      }
+      if (data instanceof Int32Array && outData instanceof Int32Array) {
+        for (let r = 0; r < outer; r++) {
+          const dstBase = r * dim;
+          const srcEnd = off + dstBase + dim - 1;
+          for (let j = 0; j < dim; j++) outData[dstBase + j] = data[srcEnd - j] as number;
+        }
+        return Tensor.fromTypedArray({
+          data: outData,
+          shape: [...t.shape],
+          dtype,
+          device: t.device,
+        });
+      }
+      if (data instanceof Uint8Array && outData instanceof Uint8Array) {
+        for (let r = 0; r < outer; r++) {
+          const dstBase = r * dim;
+          const srcEnd = off + dstBase + dim - 1;
+          for (let j = 0; j < dim; j++) outData[dstBase + j] = data[srcEnd - j] as number;
+        }
+        return Tensor.fromTypedArray({
+          data: outData,
+          shape: [...t.shape],
+          dtype,
+          device: t.device,
+        });
+      }
+    }
+  }
 
   // Flipping an axis walks it backwards: start at its last element and use a
   // negated stride. Works for any strided source without per-element indexing.
@@ -1806,13 +1914,33 @@ function nanSumCompensated(a: ArrayLike<number>, n: number): number {
   let sum = 0;
   let comp = 0;
   let count = 0;
-  for (let i = 0; i < n; i++) {
-    const v = a[i] as number;
-    if (Number.isNaN(v)) continue;
-    count++;
-    const next = sum + v;
-    comp += Math.abs(sum) >= Math.abs(v) ? sum - next + v : v - next + sum;
-    sum = next;
+  if (a instanceof Float32Array) {
+    // Float32 values are exact in float64 with 29 guard bits: accumulate in 64-element blocks
+    // and apply Neumaier compensation once per block for both speed and full accuracy.
+    let i = 0;
+    while (i < n) {
+      const end = i + 64 < n ? i + 64 : n;
+      let block = 0;
+      for (; i < end; i++) {
+        const v = a[i] as number;
+        if (!Number.isNaN(v)) {
+          block += v;
+          count++;
+        }
+      }
+      const next = sum + block;
+      comp += Math.abs(sum) >= Math.abs(block) ? sum - next + block : block - next + sum;
+      sum = next;
+    }
+  } else {
+    for (let i = 0; i < n; i++) {
+      const v = a[i] as number;
+      if (Number.isNaN(v)) continue;
+      count++;
+      const next = sum + v;
+      comp += Math.abs(sum) >= Math.abs(v) ? sum - next + v : v - next + sum;
+      sum = next;
+    }
   }
   lastNanCount = count;
   // Once the sum is infinite or NaN the compensation term is meaningless.
@@ -1973,18 +2101,52 @@ export function nanstd(
 }
 
 function nanExtreme(vals: ArrayLike<number>, n: number, isMax: boolean): number {
-  let m = isMax ? -Infinity : Infinity;
-  let seen = false;
-  for (let i = 0; i < n; i++) {
-    const v = vals[i] as number;
+  let i = 0;
+  let m = Number.NaN;
+  while (i < n) {
+    const v = vals[i++] as number;
     if (!Number.isNaN(v)) {
-      seen = true;
-      if (isMax ? v > m : v < m) m = v;
+      m = v;
+      break;
     }
   }
-  // Track "any non-NaN seen" separately: a slice of all +Infinity must return
-  // Infinity, not NaN.
-  return seen ? m : Number.NaN;
+  if (Number.isNaN(m)) return Number.NaN;
+  if (vals instanceof Float32Array) {
+    if (isMax) {
+      for (; i < n; i++) {
+        const v = vals[i] as number;
+        if (v > m) m = v;
+      }
+    } else {
+      for (; i < n; i++) {
+        const v = vals[i] as number;
+        if (v < m) m = v;
+      }
+    }
+  } else if (vals instanceof Float64Array) {
+    if (isMax) {
+      for (; i < n; i++) {
+        const v = vals[i] as number;
+        if (v > m) m = v;
+      }
+    } else {
+      for (; i < n; i++) {
+        const v = vals[i] as number;
+        if (v < m) m = v;
+      }
+    }
+  } else if (isMax) {
+    for (; i < n; i++) {
+      const v = vals[i] as number;
+      if (v > m) m = v;
+    }
+  } else {
+    for (; i < n; i++) {
+      const v = vals[i] as number;
+      if (v < m) m = v;
+    }
+  }
+  return m;
 }
 
 /**

@@ -1,4 +1,5 @@
 import { DataValidationError, ShapeError } from "../../core";
+import { simdLuFactorSolveF64 } from "../../core/backend/cpu_simd";
 import type { Tensor } from "../../ndarray";
 import {
   fromDenseMatrix2D,
@@ -71,17 +72,31 @@ export function solve(a: Tensor, b: Tensor): Tensor {
   }
 
   const { data: A } = toDenseMatrix2D(a, "solve()");
-  const { lu, piv } = luFactorSquare(A, n);
 
   if (b.ndim === 1) {
-    // toDenseVector1D returns a fresh copy, so it can be solved in place.
     const rhs = toDenseVector1D(b, "solve()");
+    if (n >= 16) {
+      const sign = simdLuFactorSolveF64(A, rhs, rhs, n, 1);
+      if (sign !== null) {
+        if (sign === 0) throw new DataValidationError("Matrix is singular");
+        return fromDenseVector1D(rhs);
+      }
+    }
+    const { lu, piv } = luFactorSquare(A, n);
     luSolveInPlace(lu, piv, n, rhs, 1);
     return fromDenseVector1D(rhs);
   }
 
   const nrhs = getDim(b, 1, "solve()");
   const { data: B } = toDenseMatrix2D(b, "solve()");
+  if (n >= 16) {
+    const sign = simdLuFactorSolveF64(A, B, B, n, nrhs);
+    if (sign !== null) {
+      if (sign === 0) throw new DataValidationError("Matrix is singular");
+      return fromDenseMatrix2D(n, nrhs, B);
+    }
+  }
+  const { lu, piv } = luFactorSquare(A, n);
   luSolveInPlace(lu, piv, n, B, nrhs);
   return fromDenseMatrix2D(n, nrhs, B);
 }

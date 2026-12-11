@@ -1,4 +1,5 @@
 import { ShapeError } from "../../core";
+import { simdLuFactorF64 } from "../../core/backend/cpu_simd";
 import type { Tensor } from "../../ndarray";
 import { fromDenseMatrix2D, getDim, toDenseMatrix2D } from "../_internal";
 
@@ -66,47 +67,59 @@ export function lu(a: Tensor): [Tensor, Tensor, Tensor] {
   const Ufull = new Float64Array(A0);
 
   const piv = new Int32Array(m);
-  for (let i = 0; i < m; i++) piv[i] = i;
-
-  for (let col = 0; col < k; col++) {
-    // Find pivot row
-    let maxRow = col;
-    let maxVal = Math.abs(Ufull[col * n + col] as number);
-    for (let i = col + 1; i < m; i++) {
-      const v = Math.abs(Ufull[i * n + col] as number);
-      if (v > maxVal) {
-        maxVal = v;
-        maxRow = i;
-      }
+  let factored = false;
+  if (m === n && n >= 16) {
+    const sign = simdLuFactorF64(Ufull, piv, n);
+    if (sign !== null && sign !== 0) {
+      factored = true;
+    } else if (sign === 0) {
+      // Rank-deficient matrix: restore and use the zero-pivot-tolerant JS path.
+      Ufull.set(A0);
     }
+  }
+  if (!factored) {
+    for (let i = 0; i < m; i++) piv[i] = i;
 
-    // A zero pivot means the whole column below the diagonal is zero too
-    // (rank-deficient input): there is nothing to eliminate, and the multipliers
-    // for this column are zero.
-    if (maxVal === 0) continue;
+    for (let col = 0; col < k; col++) {
+      // Find pivot row
+      let maxRow = col;
+      let maxVal = Math.abs(Ufull[col * n + col] as number);
+      for (let i = col + 1; i < m; i++) {
+        const v = Math.abs(Ufull[i * n + col] as number);
+        if (v > maxVal) {
+          maxVal = v;
+          maxRow = i;
+        }
+      }
 
-    if (maxRow !== col) {
+      // A zero pivot means the whole column below the diagonal is zero too
+      // (rank-deficient input): there is nothing to eliminate, and the multipliers
+      // for this column are zero.
+      if (maxVal === 0) continue;
+
+      if (maxRow !== col) {
+        const cRow = col * n;
+        const mRow = maxRow * n;
+        for (let j = 0; j < n; j++) {
+          const tmp = Ufull[cRow + j] as number;
+          Ufull[cRow + j] = Ufull[mRow + j] as number;
+          Ufull[mRow + j] = tmp;
+        }
+        const tp = piv[col] as number;
+        piv[col] = piv[maxRow] as number;
+        piv[maxRow] = tp;
+      }
+
       const cRow = col * n;
-      const mRow = maxRow * n;
-      for (let j = 0; j < n; j++) {
-        const tmp = Ufull[cRow + j] as number;
-        Ufull[cRow + j] = Ufull[mRow + j] as number;
-        Ufull[mRow + j] = tmp;
-      }
-      const tp = piv[col] as number;
-      piv[col] = piv[maxRow] as number;
-      piv[maxRow] = tp;
-    }
-
-    const cRow = col * n;
-    const pivot = Ufull[cRow + col] as number;
-    for (let i = col + 1; i < m; i++) {
-      const iRow = i * n;
-      const factor = (Ufull[iRow + col] as number) / pivot;
-      Ufull[iRow + col] = factor;
-      if (factor === 0) continue;
-      for (let j = col + 1; j < n; j++) {
-        Ufull[iRow + j] = (Ufull[iRow + j] as number) - factor * (Ufull[cRow + j] as number);
+      const pivot = Ufull[cRow + col] as number;
+      for (let i = col + 1; i < m; i++) {
+        const iRow = i * n;
+        const factor = (Ufull[iRow + col] as number) / pivot;
+        Ufull[iRow + col] = factor;
+        if (factor === 0) continue;
+        for (let j = col + 1; j < n; j++) {
+          Ufull[iRow + j] = (Ufull[iRow + j] as number) - factor * (Ufull[cRow + j] as number);
+        }
       }
     }
   }

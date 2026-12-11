@@ -747,7 +747,22 @@ export function arange(
   }
 
   const length = Math.max(0, Math.ceil((actualStop - actualStart) / step));
-  const data = fillFromFn(numericDtype, length, (i) => actualStart + i * step, "arange");
+  let data: TypedArray;
+  if (numericDtype === "float32" || numericDtype === "float64") {
+    const Ctor = numericDtype === "float32" ? Float32Array : Float64Array;
+    assertAllocatable([length], length, Ctor.BYTES_PER_ELEMENT);
+    const arr = new Ctor(length);
+    for (let i = 0; i < length; i++) arr[i] = actualStart + i * step;
+    data = arr;
+  } else if (numericDtype === "int32" || numericDtype === "uint8") {
+    const Ctor = numericDtype === "int32" ? Int32Array : Uint8Array;
+    assertAllocatable([length], length, Ctor.BYTES_PER_ELEMENT);
+    const arr = new Ctor(length);
+    for (let i = 0; i < length; i++) arr[i] = actualStart + i * step;
+    data = arr;
+  } else {
+    data = fillFromFn(numericDtype, length, (i) => actualStart + i * step, "arange");
+  }
 
   return Tensor.fromTypedArray({
     data,
@@ -794,13 +809,42 @@ export function linspace(
   endpoint = true,
   opts: TensorCreateOptions = {}
 ): Tensor {
-  const value = linspaceValues(start, stop, num, endpoint);
   const config = getConfig();
   const dtype = opts.dtype ?? config.defaultDtype;
   const device = opts.device ?? config.defaultDevice;
   const numericDtype = ensureNumericDType(dtype, "linspace");
 
-  const data = fillFromFn(numericDtype, num, value, "linspace", "floor");
+  if (!Number.isInteger(num) || num < 0) {
+    throw new InvalidParameterError(
+      `num must be a non-negative integer; received ${String(num)}`,
+      "num",
+      num
+    );
+  }
+
+  let data: TypedArray;
+  if (numericDtype === "float32" || numericDtype === "float64") {
+    const Ctor = numericDtype === "float32" ? Float32Array : Float64Array;
+    assertAllocatable([num], num, Ctor.BYTES_PER_ELEMENT);
+    const arr = new Ctor(num);
+    if (num > 0) {
+      const div = endpoint ? num - 1 : num;
+      const delta = stop - start;
+      const step = div > 0 ? delta / div : 0;
+      if (div <= 0) {
+        arr.fill(start);
+      } else if (step === 0) {
+        for (let i = 0; i < num; i++) arr[i] = (i / div) * delta + start;
+      } else {
+        for (let i = 0; i < num; i++) arr[i] = i * step + start;
+      }
+      if (endpoint && num > 1) arr[num - 1] = stop;
+    }
+    data = arr;
+  } else {
+    const value = linspaceValues(start, stop, num, endpoint);
+    data = fillFromFn(numericDtype, num, value, "linspace", "floor");
+  }
 
   return Tensor.fromTypedArray({
     data,
