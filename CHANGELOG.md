@@ -5,6 +5,76 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-12-11
+
+A performance, footprint, security and accuracy release built on top of 1.6.0.
+No public exports were added, removed or renamed, and existing production code
+upgrades without changes.
+
+### Performance
+
+- **Internal CPU WebAssembly SIMD backend (`src/core/backend/cpu_simd.ts`).**
+  Zero-import-side-effect lazy WASM SIMD accelerator with register-blocked
+  float32/float64 GEMM (`NN`, `NT`, `TN`), in-place float64 LU factorization
+  and solve, float64 Cholesky decomposition, vectorized element-wise binary,
+  unary, comparison, classification, transcendental (`exp`, `expm1`, `log`,
+  `log1p`, `log2`, `log10`, `sin`, `cos`, `sinh`, `cosh`, `tanh`, `sigmoid`),
+  `arange`, and reduction kernels. Transparently falls back to pure TypeScript
+  when WebAssembly SIMD is unavailable or when buffers exceed the 1 GiB scratch cap.
+- **NDArray & linear algebra.** Wired WASM SIMD across arithmetic, math,
+  trigonometry, activations, comparisons, reductions, `arange`, `dot`/`matmul`,
+  `inv`, `det`, `solve`, `cholesky`, `lu`, and norms. Switched `eig`/`eigvalsh`
+  to row-major EISPACK `tred2` (skipping Q accumulation for `eigvalsh`),
+  upgraded `expm` to Paterson-Stockmeyer Pade-6, replaced inner per-element loops
+  in `tril`/`triu` with row-slice typed-array copies, and eliminated redundant
+  `Float64Array` copies in full-tensor `nansum`/`nanmean`/`nanstd`.
+- **Neural networks & autograd.** Fused CPU `Linear.forward` and backward
+  (`y = x @ W^T + b`) into one output allocation and one autograd node via
+  WASM SIMD GEMM, added a contiguous last-axis 1D broadcast fast path,
+  accelerated `gelu`/`swish`/`mish`, and removed probe-tensor allocations in
+  `isGradEnabled()` and `uniformTensor()`.
+- **DataFrame & Series.** Added a lazy default RangeIndex and lazy index lookup
+  map in `DataFrame` and `Series`, an O(N) stable IEEE-754 float64 radix sort in
+  `DataFrame.sort`, and tighter paths for `filter`, `select`, `drop`, `concat`,
+  `fillna`, `dropna`, `query`, `eval`, `Rolling`, `EWM`, `Expanding`, and
+  `DateTimeAccessor`.
+- **ML, metrics, datasets, random, preprocessing & stats.** Added active-set
+  shrinking to `LinearSVC` and `LinearSVR`, zero-allocation nearest-neighbor
+  queries in `KNeighborsClassifier`/`KNeighborsRegressor`, SIMD GEMM pairwise
+  distances, 2-pass Cholesky-QR in `makeLowRankMatrix`/`makeSPDMatrix`,
+  precomputed constants and direct output buffers in `dirichlet`/`multinomial`,
+  and an ASCII fast path + bounded token hash cache in `HashingVectorizer`.
+- **Measured results.** Overall geomean speedup of 2.87x (65.1% faster) across
+  1,080 Deepbox benchmarks versus 1.6.0, winning 808 of 931 comparable cases
+  (86.8%, 85.1% on realized-work cases) across all 12 Python comparison suites.
+
+### Package Size & Packaging
+
+- **Over 50% lighter package.** Minified ESM build (preserving class and function
+  names and full consumer tree-shaking), pruned 33 unreachable internal `.d.ts`
+  files, compacted `.d.cts` twins, and replaced the duplicate CommonJS bundle
+  with thin `require(esm)` entry shims (supported natively since Node 22.12.0,
+  matching `engines.node`). Packed tarball dropped from 3.13 MB to 1.43 MB
+  (54% lighter) and unpacked size dropped from 14.72 MB to 6.07 MB (59% lighter).
+- **Eliminated dual-package hazard.** ESM (`import`) and CommonJS (`require`)
+  now resolve to the same module graph, sharing `Tensor` and error classes,
+  global RNG seed, autograd state and backend registry.
+
+### Security & Accuracy
+
+- **Parquet decompression bomb guard.** Added a 256 MiB decompressed page limit
+  in `snappyDecompress` and `gunzip` in `src/dataframe/io/parquet.ts`.
+- **Serialization hardening.** Tightened `jsonReviver` in `src/core/serialization.ts`
+  to accept only own single-key tagged objects, cap BigInt digit length at 1,024,
+  check shape product overflow, and reject `__proto__` keys when restoring
+  `ModuleState` or serialized estimators.
+- **Archive & Kaggle path hardening.** Fixed octal size parsing in `extractTarFiles`
+  against malformed/negative headers, restricted Kaggle `apiBaseUrl` to
+  `http:`/`https:`, and rejected path traversal or null bytes in `options.file`.
+- **Expression recursion bound & KDE validation.** Bounded `DataFrame.eval`
+  expression recursion depth at 128 and validated sample finiteness in
+  `GaussianKDE`.
+
 ## [1.6.0] - 2026-11-12
 
 A finalization pass over 1.5.0: every module was audited

@@ -347,7 +347,8 @@ describe("CPU WASM SIMD accelerator kernels", () => {
       const ref = Math.expm1(vals[i] as number);
       if (Number.isNaN(ref)) expect(Number.isNaN(out[i])).toBe(true);
       else if (!Number.isFinite(ref)) expect(out[i]).toBe(ref);
-      else expect(Math.abs((out[i] as number) - ref)).toBeLessThanOrEqual(1e-5 * Math.abs(ref) + 1e-6);
+      else
+        expect(Math.abs((out[i] as number) - ref)).toBeLessThanOrEqual(1e-5 * Math.abs(ref) + 1e-6);
     }
 
     const log1pVals = Float32Array.from([
@@ -375,7 +376,18 @@ describe("CPU WASM SIMD accelerator kernels", () => {
         );
     }
 
-    const pos = Float32Array.from([0.125, 0.5, 1, 2, 10, 100, 0, -1, Number.NaN, Number.POSITIVE_INFINITY]);
+    const pos = Float32Array.from([
+      0.125,
+      0.5,
+      1,
+      2,
+      10,
+      100,
+      0,
+      -1,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+    ]);
     const posOut = new Float32Array(pos.length);
     expect(simdUnaryF32("log2", pos, posOut)).toBe(true);
     for (let i = 0; i < pos.length; i++) {
@@ -401,7 +413,10 @@ describe("CPU WASM SIMD accelerator kernels", () => {
         const ref = fn(vals[i] as number);
         if (Number.isNaN(ref)) expect(Number.isNaN(out[i])).toBe(true);
         else if (!Number.isFinite(ref)) expect(out[i]).toBe(ref);
-        else expect(Math.abs((out[i] as number) - ref)).toBeLessThanOrEqual(1e-5 * Math.abs(ref) + 1e-6);
+        else
+          expect(Math.abs((out[i] as number) - ref)).toBeLessThanOrEqual(
+            1e-5 * Math.abs(ref) + 1e-6
+          );
       }
     }
 

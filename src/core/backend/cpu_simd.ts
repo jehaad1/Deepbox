@@ -12,7 +12,7 @@
  *
  * @module core/backend
  * @internal
- * @see {@link https://deepbox.dev/docs/devices-and-execution | Devices & execution}
+ * @see {@link https://deepbox.dev/docs/core-config | Core configuration & execution}
  */
 
 import { CPU_SIMD_WASM_BASE64 } from "./cpu_simd_wasm.generated";

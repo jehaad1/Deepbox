@@ -43,7 +43,7 @@ const x = db.ndarray.tensor([1, 2, 3]);
 const model = new db.ml.LinearRegression();
 ```
 
-ESM (`import`) and CommonJS (`require`) load separate builds. Use one format per process: a `Tensor` or an error created by the CommonJS build is not an `instanceof` the ESM classes, and the global seed, configuration and backend registry are kept separately for each build.
+CommonJS (`require`) entry points delegate directly to the ESM build via Node.js `require(esm)` (supported natively since Node 22.12.0). Both formats share one module graph, so `Tensor` and error classes, the global seed, autograd state and the backend registry are unified across `import` and `require`.
 
 ## Quick Start
 
@@ -296,7 +296,7 @@ Run `npm run bench:all` to reproduce. Full results are in benchmarks/RESULTS.md.
 ## Repository Contents
 
 - [`src`](./src) holds the library, one folder per module.
-- [`test`](./test) holds the Vitest suite. Regression tests for the 1.5.0 and 1.6.0 audits are in [`test/v150`](./test/v150) and [`test/v151`](./test/v151).
+- [`test`](./test) holds the Vitest suite. Regression tests for the 1.5.0, 1.6.0 and 1.7.0 audits are in [`test/v150`](./test/v150), [`test/v151`](./test/v151) and [`test/v170`](./test/v170).
 - [`docs/examples`](./docs/examples) holds the numbered examples, each runnable on its own.
 - [`docs/projects`](./docs/projects) holds larger end-to-end projects.
 - [`CHANGELOG.md`](./CHANGELOG.md) lists the changes in each release.

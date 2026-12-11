@@ -6,7 +6,7 @@
  *
  * @module core/backend
  * @internal
- * @see {@link https://deepbox.dev/docs/devices-and-execution | Devices & execution}
+ * @see {@link https://deepbox.dev/docs/core-config | Core configuration & execution}
  */
 
 /** Compiled CPU WASM SIMD module binary (base64). */
