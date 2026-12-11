@@ -535,12 +535,27 @@ function geluCore(t: Tensor, approximate: GeluApproximation): Tensor {
   }
 
   const dtype = toFloatDType(t.dtype);
-  const out = allocFloat(dtype, t.size);
+  const n = t.size;
+  const out = allocFloat(dtype, n);
   const src = readNumbers(t, "gelu");
   if (mode === "tanh") {
-    for (let i = 0; i < t.size; i++) out[i] = geluScalar(src[i] as number);
+    if (n >= 128 && src instanceof Float32Array && out instanceof Float32Array) {
+      const k = 2 * SQRT_2_OVER_PI;
+      for (let i = 0; i < n; i++) {
+        const x = src[i] as number;
+        out[i] = k * (x + 0.044715 * x * x * x);
+      }
+      if (simdUnaryF32("sigmoid", out, out)) {
+        for (let i = 0; i < n; i++) {
+          const x = src[i] as number;
+          out[i] = x === Number.NEGATIVE_INFINITY ? 0 : x * (out[i] as number);
+        }
+        return floatResult(out, t.shape, dtype, t.device);
+      }
+    }
+    for (let i = 0; i < n; i++) out[i] = geluScalar(src[i] as number);
   } else {
-    for (let i = 0; i < t.size; i++) out[i] = geluExactScalar(src[i] as number);
+    for (let i = 0; i < n; i++) out[i] = geluExactScalar(src[i] as number);
   }
 
   return floatResult(out, t.shape, dtype, t.device);
@@ -757,10 +772,28 @@ export function logSoftmax(t: Tensor, axis: Axis = -1): Tensor {
  * @see Ramachandran et al. (2017) "Searching for Activation Functions"
  */
 export function swish(t: Tensor): Tensor {
-  // swish(-Inf) limit is 0; the raw formula gives -Inf/Inf = NaN
-  return mapFloat(t, "swish", (val) =>
-    val === Number.NEGATIVE_INFINITY ? 0 : val / (1 + Math.exp(-val))
-  );
+  requireNotString(t, "swish");
+  const dtype = toFloatDType(t.dtype);
+  const src = readNumbers(t, "swish");
+  const n = t.size;
+  const out = allocFloat(dtype, n);
+  if (
+    n >= 128 &&
+    src instanceof Float32Array &&
+    out instanceof Float32Array &&
+    simdUnaryF32("sigmoid", src, out)
+  ) {
+    for (let i = 0; i < n; i++) {
+      const x = src[i] as number;
+      out[i] = x === Number.NEGATIVE_INFINITY ? 0 : x * (out[i] as number);
+    }
+    return floatResult(out, t.shape, dtype, t.device);
+  }
+  for (let i = 0; i < n; i++) {
+    const val = src[i] as number;
+    out[i] = val === Number.NEGATIVE_INFINITY ? 0 : val / (1 + Math.exp(-val));
+  }
+  return floatResult(out, t.shape, dtype, t.device);
 }
 
 /**
@@ -784,9 +817,47 @@ export function swish(t: Tensor): Tensor {
  * @see Misra (2019) "Mish: A Self Regularized Non-Monotonic Activation Function"
  */
 export function mish(t: Tensor): Tensor {
-  return mapFloat(t, "mish", (x) =>
-    x === Number.NEGATIVE_INFINITY ? 0 : x * Math.tanh(softplusScalar(x))
-  );
+  requireNotString(t, "mish");
+  const dtype = toFloatDType(t.dtype);
+  const src = readNumbers(t, "mish");
+  const n = t.size;
+  const out = allocFloat(dtype, n);
+  // Algebraic identity: tanh(ln(1 + u)) = u*(u + 2) / (u*(u + 2) + 2) for u = exp(x),
+  // avoiding both log1p and tanh. For x > 20, tanh(softplus(x)) === 1 to full precision.
+  if (n >= 128 && src instanceof Float32Array && out instanceof Float32Array) {
+    for (let i = 0; i < n; i++) {
+      const x = src[i] as number;
+      out[i] = x > 20 ? 0 : x;
+    }
+    if (simdUnaryF32("exp", out, out)) {
+      for (let i = 0; i < n; i++) {
+        const x = src[i] as number;
+        if (x > 20) {
+          out[i] = x;
+        } else if (x === Number.NEGATIVE_INFINITY) {
+          out[i] = 0;
+        } else {
+          const u = out[i] as number;
+          const p = u * (u + 2);
+          out[i] = (x * p) / (p + 2);
+        }
+      }
+      return floatResult(out, t.shape, dtype, t.device);
+    }
+  }
+  for (let i = 0; i < n; i++) {
+    const x = src[i] as number;
+    if (x > 20) {
+      out[i] = x;
+    } else if (x === Number.NEGATIVE_INFINITY) {
+      out[i] = 0;
+    } else {
+      const u = Math.exp(x);
+      const p = u * (u + 2);
+      out[i] = (x * p) / (p + 2);
+    }
+  }
+  return floatResult(out, t.shape, dtype, t.device);
 }
 
 /**

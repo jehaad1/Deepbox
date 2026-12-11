@@ -106,9 +106,9 @@ function makeRng(seed: number | undefined): () => number {
   };
 }
 
-/** In-place Fisher-Yates shuffle. */
-function shuffle(order: Int32Array, rng: () => number): void {
-  for (let i = order.length - 1; i > 0; i--) {
+/** In-place Fisher-Yates shuffle on the prefix `order[0..len)`. */
+function shuffle(order: Int32Array, len: number, rng: () => number): void {
+  for (let i = len - 1; i > 0; i--) {
     const j = __randomBelow(rng, i + 1);
     const tmp = order[i] as number;
     order[i] = order[j] as number;
@@ -161,13 +161,16 @@ function solveLinearSvc(
 
   const order = new Int32Array(n);
   for (let i = 0; i < n; i++) order[i] = i;
+  let activeSize = n;
+  let pgMaxOld = Number.POSITIVE_INFINITY;
+  let pgMinOld = Number.NEGATIVE_INFINITY;
   let converged = false;
   let iter = 0;
   while (iter < maxIter) {
-    shuffle(order, rng);
-    let pgMax = Number.NEGATIVE_INFINITY;
-    let pgMin = Number.POSITIVE_INFINITY;
-    for (let s = 0; s < n; s++) {
+    shuffle(order, activeSize, rng);
+    let pgMaxNew = Number.NEGATIVE_INFINITY;
+    let pgMinNew = Number.POSITIVE_INFINITY;
+    for (let s = 0; s < activeSize; s++) {
       const i = order[s] as number;
       if ((C[i] as number) === 0) continue;
       const yi = y[i] as number;
@@ -175,15 +178,36 @@ function solveLinearSvc(
       let wx = wb * scale;
       for (let k = 0; k < d; k++) wx += (w[k] as number) * (X[base + k] as number);
       const ai = alpha[i] as number;
+      const ui = upper[i] as number;
       const G = yi * wx - 1 + ai * (diag[i] as number);
-      let PG: number;
-      if (ai === 0) PG = Math.min(G, 0);
-      else if (ai >= (upper[i] as number)) PG = Math.max(G, 0);
-      else PG = G;
-      if (PG > pgMax) pgMax = PG;
-      if (PG < pgMin) pgMin = PG;
+      let PG = 0;
+      if (ai === 0) {
+        if (G > pgMaxOld) {
+          activeSize--;
+          const tmp = order[s] as number;
+          order[s] = order[activeSize] as number;
+          order[activeSize] = tmp;
+          s--;
+          continue;
+        }
+        if (G < 0) PG = G;
+      } else if (ai >= ui) {
+        if (G < pgMinOld) {
+          activeSize--;
+          const tmp = order[s] as number;
+          order[s] = order[activeSize] as number;
+          order[activeSize] = tmp;
+          s--;
+          continue;
+        }
+        if (G > 0) PG = G;
+      } else {
+        PG = G;
+      }
+      if (PG > pgMaxNew) pgMaxNew = PG;
+      if (PG < pgMinNew) pgMinNew = PG;
       if (Math.abs(PG) > 1e-12) {
-        const next = Math.min(Math.max(ai - G / (QD[i] as number), 0), upper[i] as number);
+        const next = Math.min(Math.max(ai - G / (QD[i] as number), 0), ui);
         alpha[i] = next;
         const step = (next - ai) * yi;
         for (let k = 0; k < d; k++) w[k] = (w[k] as number) + step * (X[base + k] as number);
@@ -191,17 +215,25 @@ function solveLinearSvc(
       }
     }
     iter++;
-    if (pgMax - pgMin <= tol) {
-      converged = true;
-      break;
+    if (pgMaxNew - pgMinNew <= tol) {
+      if (activeSize === n) {
+        converged = true;
+        break;
+      }
+      activeSize = n;
+      pgMaxOld = Number.POSITIVE_INFINITY;
+      pgMinOld = Number.NEGATIVE_INFINITY;
+      continue;
     }
+    pgMaxOld = pgMaxNew > 0 ? pgMaxNew : Number.POSITIVE_INFINITY;
+    pgMinOld = pgMinNew < 0 ? pgMinNew : Number.NEGATIVE_INFINITY;
   }
   return { w, bias: wb * scale, iterations: iter, converged };
 }
 
 /**
  * Dual coordinate descent for L2-regularized epsilon-insensitive regression
- * (LIBLINEAR `solve_l2r_l1l2_svr`).
+ * (LIBLINEAR `solve_l2r_l1l2_svr` with active-set shrinking).
  */
 function solveLinearSvr(
   X: Float64Array,
@@ -231,13 +263,15 @@ function solveLinearSvr(
 
   const order = new Int32Array(n);
   for (let i = 0; i < n; i++) order[i] = i;
+  let activeSize = n;
+  let gmaxOld = Number.POSITIVE_INFINITY;
   let converged = false;
   let iter = 0;
   let gnormInit = 0;
   while (iter < maxIter) {
-    shuffle(order, rng);
+    shuffle(order, activeSize, rng);
     let gmaxNew = 0;
-    for (let s = 0; s < n; s++) {
+    for (let s = 0; s < activeSize; s++) {
       const i = order[s] as number;
       const Ci = C[i] as number;
       // A sample with a penalty of zero cannot influence the fit.
@@ -256,10 +290,34 @@ function solveLinearSvr(
       if (bi === 0) {
         if (Gp < 0) violation = -Gp;
         else if (Gn > 0) violation = Gn;
+        else if (Gp > gmaxOld && Gn < -gmaxOld) {
+          activeSize--;
+          const tmp = order[s] as number;
+          order[s] = order[activeSize] as number;
+          order[activeSize] = tmp;
+          s--;
+          continue;
+        }
       } else if (bi >= upper) {
         if (Gp > 0) violation = Gp;
+        else if (Gp < -gmaxOld) {
+          activeSize--;
+          const tmp = order[s] as number;
+          order[s] = order[activeSize] as number;
+          order[activeSize] = tmp;
+          s--;
+          continue;
+        }
       } else if (bi <= -upper) {
         if (Gn < 0) violation = -Gn;
+        else if (Gn > gmaxOld) {
+          activeSize--;
+          const tmp = order[s] as number;
+          order[s] = order[activeSize] as number;
+          order[activeSize] = tmp;
+          s--;
+          continue;
+        }
       } else if (bi > 0) {
         violation = Math.abs(Gp);
       } else {
@@ -283,9 +341,15 @@ function solveLinearSvr(
     if (iter === 0) gnormInit = gmaxNew;
     iter++;
     if (gmaxNew <= tol * gnormInit) {
-      converged = true;
-      break;
+      if (activeSize === n) {
+        converged = true;
+        break;
+      }
+      activeSize = n;
+      gmaxOld = Number.POSITIVE_INFINITY;
+      continue;
     }
+    gmaxOld = gmaxNew > 0 ? gmaxNew : Number.POSITIVE_INFINITY;
   }
   return { w, bias: wb * scale, iterations: iter, converged };
 }

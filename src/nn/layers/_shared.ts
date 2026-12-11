@@ -9,26 +9,19 @@
  */
 
 import { type Device, getConfig, InvalidParameterError } from "../../core";
-import { type AnyTensor, GradTensor, parameter, zeros } from "../../ndarray";
+import { type AnyTensor, GradTensor } from "../../ndarray";
+import { __isGradEnabled } from "../../ndarray/autograd/index";
 import { Tensor } from "../../ndarray/tensor/Tensor";
-import { __fillUniform } from "../../random/random";
+import { __fillUniformSigned } from "../../random/random";
 
 /** Floating point dtypes a layer can store its parameters in. */
 export type LayerDType = "float32" | "float64";
 
-/** Leaf that requires grad, created once and only read by {@link isGradEnabled}. */
-let probe: GradTensor | undefined;
-
 /**
  * Whether gradient tracking is on (it is off inside `noGrad`).
- *
- * An operation on a leaf that requires grad records a graph node only while tracking is
- * on, so the result of a probe operation tells the current mode without touching the
- * autograd module.
  */
 export function isGradEnabled(): boolean {
-  probe ??= parameter(zeros([], { dtype: "float32" }));
-  return probe.requiresGrad && probe.neg().requiresGrad;
+  return __isGradEnabled();
 }
 
 /**
@@ -88,12 +81,8 @@ export function uniformTensor(
 ): Tensor {
   let size = 1;
   for (const dim of shape) size *= dim;
-  const draws = new Float64Array(size);
-  __fillUniform(draws, size);
   const data = options.dtype === "float64" ? new Float64Array(size) : new Float32Array(size);
-  for (let i = 0; i < size; i++) {
-    data[i] = (2 * (draws[i] as number) - 1) * bound;
-  }
+  __fillUniformSigned(data, size, bound);
   return Tensor.fromTypedArray({
     data,
     shape: [...shape],

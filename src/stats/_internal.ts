@@ -23,6 +23,7 @@ import {
   ShapeError,
   validateShape,
 } from "../core";
+import { simdSumF32 } from "../core/backend/cpu_simd";
 
 import type { NumericTypedArray } from "../core/utils/typed_array_access";
 import { Tensor } from "../ndarray";
@@ -52,6 +53,11 @@ function contiguousSum(raw: NumericTypedArray, off: number, n: number): number {
       total += s;
     }
   } else if (raw instanceof Float32Array) {
+    if (n >= 512) {
+      const sub = off === 0 && raw.length === n ? raw : raw.subarray(off, off + n);
+      const s = simdSumF32(sub);
+      if (s !== null) return s;
+    }
     for (let start = 0; start < n; start += SUM_BLOCK) {
       const end = Math.min(n, start + SUM_BLOCK);
       let s = 0;

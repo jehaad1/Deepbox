@@ -486,15 +486,199 @@ const toIndexLabel = (value: unknown): string | number =>
  *
  * @see {@link https://deepbox.dev/docs/dataframe-overview | Deepbox DataFrame}
  */
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+
+/**
+ * Stable O(N) 8-bit LSD radix sort for an all-number (non-NaN) column.
+ * Returns sorted row indices, or `null` when the column contains non-numbers/NaN
+ * or is too small to amortize scratch buffers.
+ */
+function radixSortNumericIndices(
+  colArr: readonly unknown[],
+  n: number,
+  ascending: boolean
+): Int32Array | null {
+  if (!IS_LITTLE_ENDIAN || n < 64) return null;
+  const f64 = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const v = colArr[i];
+    if (typeof v !== "number" || Number.isNaN(v)) return null;
+    // Canonicalize -0 to +0 so -0 and +0 compare equal and preserve stability.
+    f64[i] = v === 0 ? 0 : v;
+  }
+  const u32 = new Uint32Array(f64.buffer);
+  const lo = new Uint32Array(n);
+  const hi = new Uint32Array(n);
+  for (let i = 0; i < n; i++) {
+    let l = u32[i * 2] as number;
+    let h = u32[i * 2 + 1] as number;
+    if ((h & 0x80000000) !== 0) {
+      l = ~l >>> 0;
+      h = ~h >>> 0;
+    } else {
+      h = (h ^ 0x80000000) >>> 0;
+    }
+    if (!ascending) {
+      l = ~l >>> 0;
+      h = ~h >>> 0;
+    }
+    lo[i] = l;
+    hi[i] = h;
+  }
+
+  let idx = new Int32Array(n);
+  let tmp = new Int32Array(n);
+  for (let i = 0; i < n; i++) idx[i] = i;
+  const counts = new Int32Array(256);
+
+  for (let pass = 0; pass < 8; pass++) {
+    const keys = pass < 4 ? lo : hi;
+    const shift = (pass & 3) * 8;
+    counts.fill(0);
+    for (let i = 0; i < n; i++) {
+      const b = ((keys[idx[i] as number] as number) >>> shift) & 0xff;
+      counts[b] = (counts[b] as number) + 1;
+    }
+    // Skip constant byte passes (common for exponents/mantissa zeros).
+    const firstByte = ((keys[idx[0] as number] as number) >>> shift) & 0xff;
+    if (counts[firstByte] === n) continue;
+
+    let acc = 0;
+    for (let b = 0; b < 256; b++) {
+      const c = counts[b] as number;
+      counts[b] = acc;
+      acc += c;
+    }
+    for (let i = 0; i < n; i++) {
+      const row = idx[i] as number;
+      const b = ((keys[row] as number) >>> shift) & 0xff;
+      const pos = counts[b] as number;
+      tmp[pos] = row;
+      counts[b] = pos + 1;
+    }
+    const swap = idx;
+    idx = tmp;
+    tmp = swap;
+  }
+  return idx;
+}
+
 export class DataFrame {
   // Internal storage: Map of column names to data arrays
   private _data: Map<string, unknown[]>;
-  // Row labels (can be strings or numbers)
-  private _index: (string | number)[];
-  // Fast label -> position lookup for O(1) loc() access
-  private _indexPos: Map<string | number, number>;
+  // Row count (always O(1) without materializing a default range index)
+  private _rowCount: number;
+  // Custom row labels; null means implicit default RangeIndex 0.._rowCount-1
+  private _indexArr: (string | number)[] | null;
+  // Lazy label -> position lookup for custom indices; null when _indexArr is null or unbuilt
+  private _indexPosMap: Map<string | number, number> | null;
   // Column names
   private _columns: string[];
+
+  private get _index(): (string | number)[] {
+    if (this._indexArr === null) {
+      const n = this._rowCount;
+      const arr = new Array<number>(n);
+      for (let i = 0; i < n; i++) arr[i] = i;
+      this._indexArr = arr;
+    }
+    return this._indexArr;
+  }
+
+  private get _indexPos(): Map<string | number, number> {
+    if (this._indexPosMap === null) {
+      const map = new Map<string | number, number>();
+      if (this._indexArr === null) {
+        const n = this._rowCount;
+        for (let i = 0; i < n; i++) map.set(i, i);
+      } else {
+        const idx = this._indexArr;
+        for (let i = 0; i < idx.length; i++) map.set(idx[i] as string | number, i);
+      }
+      this._indexPosMap = map;
+    }
+    return this._indexPosMap;
+  }
+
+  private _lookupIndex(label: string | number): number | undefined {
+    if (this._indexArr === null) {
+      return typeof label === "number" &&
+        Number.isInteger(label) &&
+        label >= 0 &&
+        label < this._rowCount
+        ? label
+        : undefined;
+    }
+    return this._indexPos.get(label);
+  }
+
+  /**
+   * Internal fast factory preserving this DataFrame's already-validated index
+   * (or keeping a default RangeIndex lazy).
+   * @internal
+   */
+  _withSameIndex(data: DataFrameData, columns: string[]): DataFrame {
+    const df = Object.create(DataFrame.prototype) as DataFrame;
+    df._columns = columns;
+    df._rowCount = this._rowCount;
+    df._indexArr = this._indexArr;
+    df._indexPosMap = this._indexPosMap;
+    const map = new Map<string, unknown[]>();
+    for (let i = 0; i < columns.length; i++) {
+      const col = columns[i] as string;
+      map.set(col, data[col] ?? []);
+    }
+    df._data = map;
+    return df;
+  }
+
+  /**
+   * Internal fast factory for freshly renumbered 0..rowCount-1 RangeIndex.
+   * @internal
+   */
+  private static _fromDefaultIndex(
+    data: DataFrameData,
+    columns: string[],
+    rowCount: number
+  ): DataFrame {
+    const df = Object.create(DataFrame.prototype) as DataFrame;
+    df._columns = columns;
+    df._rowCount = rowCount;
+    df._indexArr = null;
+    df._indexPosMap = null;
+    const map = new Map<string, unknown[]>();
+    for (let i = 0; i < columns.length; i++) {
+      const col = columns[i] as string;
+      map.set(col, data[col] ?? []);
+    }
+    df._data = map;
+    return df;
+  }
+
+  /**
+   * Internal fast factory for a custom index that is already guaranteed valid
+   * and unique (e.g. a subset or permutation of an existing DataFrame's index).
+   * Defers `_indexPosMap` construction until a label lookup actually needs it.
+   * @internal
+   */
+  private static _fromTrustedIndex(
+    data: DataFrameData,
+    columns: string[],
+    index: (string | number)[]
+  ): DataFrame {
+    const df = Object.create(DataFrame.prototype) as DataFrame;
+    df._columns = columns;
+    df._rowCount = index.length;
+    df._indexArr = index;
+    df._indexPosMap = null;
+    const map = new Map<string, unknown[]>();
+    for (let i = 0; i < columns.length; i++) {
+      const col = columns[i] as string;
+      map.set(col, data[col] ?? []);
+    }
+    df._data = map;
+    return df;
+  }
 
   /**
    * Creates a new DataFrame instance.
@@ -543,37 +727,42 @@ export class DataFrame {
       firstColumnLength = firstColData.length;
     }
 
-    // Create row index (use provided labels or generate 0, 1, 2, ...)
-    this._index = options.index
-      ? options.copy === false
-        ? options.index
-        : [...options.index]
-      : Array.from({ length: firstColumnLength }, (_, i) => i);
-
-    // Validate index length matches the inferred row count.
-    // If we have columns, row count is defined by column length.
-    // If we have no columns (index-only DataFrame), row count is defined by index length.
-    if (this._columns.length > 0 && this._index.length !== firstColumnLength) {
-      throw new DataValidationError(
-        `Index length (${this._index.length}) must match row count (${firstColumnLength})`
-      );
-    }
-
-    // Build index lookup map and enforce unique labels (required for unambiguous O(1) loc()).
-    this._indexPos = new Map();
-    for (let i = 0; i < this._index.length; i++) {
-      const label = this._index[i];
-      if (!isIndexLabel(label)) {
+    // Create row index (use provided labels or keep default 0..N-1 RangeIndex lazy)
+    if (options.index === undefined) {
+      this._rowCount = firstColumnLength;
+      this._indexArr = null;
+      this._indexPosMap = null;
+    } else {
+      const idx = options.copy === false ? options.index : options.index.slice();
+      // Validate index length matches the inferred row count.
+      // If we have columns, row count is defined by column length.
+      // If we have no columns (index-only DataFrame), row count is defined by index length.
+      if (this._columns.length > 0 && idx.length !== firstColumnLength) {
         throw new DataValidationError(
-          `Index label at position ${i} must be a string or number, received ${
-            label === null ? "null" : typeof label
-          }`
+          `Index length (${idx.length}) must match row count (${firstColumnLength})`
         );
       }
-      if (this._indexPos.has(label)) {
-        throw new DataValidationError(`Duplicate index label '${String(label)}' is not supported`);
+      // Build index lookup map and enforce unique labels (required for unambiguous O(1) loc()).
+      const posMap = new Map<string | number, number>();
+      for (let i = 0; i < idx.length; i++) {
+        const label = idx[i];
+        if (!isIndexLabel(label)) {
+          throw new DataValidationError(
+            `Index label at position ${i} must be a string or number, received ${
+              label === null ? "null" : typeof label
+            }`
+          );
+        }
+        if (posMap.has(label)) {
+          throw new DataValidationError(
+            `Duplicate index label '${String(label)}' is not supported`
+          );
+        }
+        posMap.set(label, i);
       }
-      this._indexPos.set(label, i);
+      this._rowCount = idx.length;
+      this._indexArr = idx;
+      this._indexPosMap = posMap;
     }
 
     // Store data in a Map for efficient column access
@@ -590,7 +779,7 @@ export class DataFrame {
         );
       }
       // Store a copy to avoid external mutation, unless copy=false.
-      this._data.set(col, options.copy === false ? colData : [...colData]);
+      this._data.set(col, options.copy === false ? colData : colData.slice());
     }
   }
 
@@ -608,7 +797,7 @@ export class DataFrame {
    * ```
    */
   get shape(): [number, number] {
-    return [this._index.length, this._columns.length];
+    return [this._rowCount, this._columns.length];
   }
 
   /**
@@ -758,8 +947,8 @@ export class DataFrame {
    * ```
    */
   loc(row: string | number): Record<string, unknown> {
-    // Find position of this label in the index (O(1) via lookup map)
-    const position = this._indexPos.get(row) ?? -1;
+    // Find position of this label in the index (O(1))
+    const position = this._lookupIndex(row) ?? -1;
 
     if (position === -1) {
       throw new IndexError(`Row label '${row}' not found in index`);
@@ -913,24 +1102,37 @@ export class DataFrame {
   // biome-ignore lint/suspicious/noExplicitAny: DataFrame rows are dynamically typed
   filter(predicate: (row: Record<string, any>) => boolean): DataFrame {
     const nCols = this._columns.length;
-    const nRows = this._index.length;
+    const nRows = this._rowCount;
 
     // Pre-fetch column arrays into a flat array for direct indexed access
     const colArrays: unknown[][] = new Array(nCols);
+    let hasProtoCol = false;
     for (let c = 0; c < nCols; c++) {
-      colArrays[c] = this._data.get(this._columns[c] as string) ?? [];
+      const colName = this._columns[c] as string;
+      if (colName === "__proto__") hasProtoCol = true;
+      colArrays[c] = this._data.get(colName) ?? [];
     }
 
-    // First pass: find matching row indices using a reusable row object
+    // First pass: find matching row indices using a reusable row object.
+    // A plain object with fixed keys gets a fast V8 Hidden Class inline cache;
+    // fall back to a null-prototype object if a column is named "__proto__".
     const matchIndices: number[] = [];
     // biome-ignore lint/suspicious/noExplicitAny: DataFrame rows are dynamically typed
-    const row: Record<string, any> = Object.create(null);
-    for (let i = 0; i < nRows; i++) {
-      for (let c = 0; c < nCols; c++) {
-        setField(row, this._columns[c] as string, (colArrays[c] as unknown[])[i]);
+    const row: Record<string, any> = hasProtoCol ? Object.create(null) : {};
+    if (!hasProtoCol) {
+      for (let c = 0; c < nCols; c++) row[this._columns[c] as string] = undefined;
+      for (let i = 0; i < nRows; i++) {
+        for (let c = 0; c < nCols; c++) {
+          row[this._columns[c] as string] = (colArrays[c] as unknown[])[i];
+        }
+        if (predicate(row)) matchIndices.push(i);
       }
-      if (predicate(row)) {
-        matchIndices.push(i);
+    } else {
+      for (let i = 0; i < nRows; i++) {
+        for (let c = 0; c < nCols; c++) {
+          setField(row, this._columns[c] as string, (colArrays[c] as unknown[])[i]);
+        }
+        if (predicate(row)) matchIndices.push(i);
       }
     }
 
@@ -947,15 +1149,16 @@ export class DataFrame {
     }
 
     const filteredIndex = new Array<string | number>(matchCount);
-    for (let m = 0; m < matchCount; m++) {
-      filteredIndex[m] = this._index[matchIndices[m] as number] as string | number;
+    if (this._indexArr === null) {
+      for (let m = 0; m < matchCount; m++) filteredIndex[m] = matchIndices[m] as number;
+    } else {
+      const idx = this._indexArr;
+      for (let m = 0; m < matchCount; m++) {
+        filteredIndex[m] = idx[matchIndices[m] as number] as string | number;
+      }
     }
 
-    return new DataFrame(filteredData, {
-      columns: this._columns,
-      index: filteredIndex,
-      copy: false,
-    });
+    return DataFrame._fromTrustedIndex(filteredData, this._columns.slice(), filteredIndex);
   }
 
   /**
@@ -992,11 +1195,7 @@ export class DataFrame {
       newData[col] = colData ? colData.slice() : [];
     }
 
-    return new DataFrame(newData, {
-      columns: columns,
-      index: this._index,
-      copy: false,
-    });
+    return this._withSameIndex(newData, columns.slice());
   }
 
   /**
@@ -1032,14 +1231,10 @@ export class DataFrame {
     const newData: DataFrameData = newColumnMap();
     for (const col of columnsToKeep) {
       const colData = this._data.get(col);
-      newData[col] = colData ? [...colData] : [];
+      newData[col] = colData ? colData.slice() : [];
     }
 
-    return new DataFrame(newData, {
-      columns: columnsToKeep,
-      index: this._index,
-      copy: false,
-    });
+    return this._withSameIndex(newData, columnsToKeep);
   }
 
   /**
@@ -1091,7 +1286,7 @@ export class DataFrame {
       directions = sortCols.map(() => ascending);
     }
 
-    const nRows = this._index.length;
+    const nRows = this._rowCount;
 
     // Pre-fetch sort column arrays for direct indexed access
     const sortColArrays: unknown[][] = new Array(sortCols.length);
@@ -1099,30 +1294,39 @@ export class DataFrame {
       sortColArrays[c] = this._data.get(sortCols[c] as string) ?? [];
     }
 
-    // Sort row indices instead of full row objects
-    const indices = new Array<number>(nRows);
-    for (let i = 0; i < nRows; i++) indices[i] = i;
+    // Fast path: stable O(N) IEEE-754 radix sort for single numeric column without NaN
+    let indices: ArrayLike<number> | null =
+      sortCols.length === 1
+        ? radixSortNumericIndices(sortColArrays[0] as unknown[], nRows, directions[0] === true)
+        : null;
 
-    indices.sort((ai, bi) => {
-      for (let c = 0; c < sortColArrays.length; c++) {
-        const colArr = sortColArrays[c] as unknown[];
-        const aVal = colArr[ai];
-        const bVal = colArr[bi];
+    if (indices === null) {
+      // Sort row indices instead of full row objects
+      const arr = new Array<number>(nRows);
+      for (let i = 0; i < nRows; i++) arr[i] = i;
 
-        // Missing values (null/undefined/NaN) always sort LAST, regardless of
-        // ascending/descending (pandas na_position='last' default).
-        const aMissing = isMissing(aVal);
-        const bMissing = isMissing(bVal);
-        if (aMissing || bMissing) {
-          if (aMissing && bMissing) continue;
-          return aMissing ? 1 : -1;
+      arr.sort((ai, bi) => {
+        for (let c = 0; c < sortColArrays.length; c++) {
+          const colArr = sortColArrays[c] as unknown[];
+          const aVal = colArr[ai];
+          const bVal = colArr[bi];
+
+          // Missing values (null/undefined/NaN) always sort LAST, regardless of
+          // ascending/descending (pandas na_position='last' default).
+          const aMissing = isMissing(aVal);
+          const bMissing = isMissing(bVal);
+          if (aMissing || bMissing) {
+            if (aMissing && bMissing) continue;
+            return aMissing ? 1 : -1;
+          }
+
+          const cmp = compareValues(aVal, bVal);
+          if (cmp !== 0) return directions[c] ? cmp : -cmp;
         }
-
-        const cmp = compareValues(aVal, bVal);
-        if (cmp !== 0) return directions[c] ? cmp : -cmp;
-      }
-      return 0;
-    });
+        return 0;
+      });
+      indices = arr;
+    }
 
     // Build sorted data by gathering from original columns using sorted indices
     const sortedData: DataFrameData = newColumnMap();
@@ -1136,15 +1340,16 @@ export class DataFrame {
     }
 
     const sortedIndex = new Array<string | number>(nRows);
-    for (let i = 0; i < nRows; i++) {
-      sortedIndex[i] = this._index[indices[i] as number] as string | number;
+    if (this._indexArr === null) {
+      for (let i = 0; i < nRows; i++) sortedIndex[i] = indices[i] as number;
+    } else {
+      const idx = this._indexArr;
+      for (let i = 0; i < nRows; i++) {
+        sortedIndex[i] = idx[indices[i] as number] as string | number;
+      }
     }
 
-    return new DataFrame(sortedData, {
-      columns: this._columns,
-      index: sortedIndex,
-      copy: false,
-    });
+    return DataFrame._fromTrustedIndex(sortedData, this._columns.slice(), sortedIndex);
   }
 
   /**
@@ -1655,19 +1860,18 @@ export class DataFrame {
         outColumns = [...this._columns, ...other._columns.filter((col) => !this._data.has(col))];
       }
       const newData: DataFrameData = newColumnMap();
-      const leftRows = this._index.length;
-      const rightRows = other._index.length;
+      const leftRows = this._rowCount;
+      const rightRows = other._rowCount;
 
       // Copy data from both DataFrames for each column; a missing column becomes nulls
       for (const col of outColumns) {
         const left = this._data.get(col) ?? new Array<unknown>(leftRows).fill(null);
         const right = other._data.get(col) ?? new Array<unknown>(rightRows).fill(null);
-        newData[col] = [...left, ...right];
+        newData[col] = left.concat(right);
       }
 
-      let newIndex: (string | number)[];
       if (opts.ignoreIndex === false) {
-        newIndex = [...this._index, ...other._index];
+        const newIndex = this._index.concat(other._index);
         const seen = new Set<string | number>();
         for (const label of newIndex) {
           if (seen.has(label)) {
@@ -1678,16 +1882,10 @@ export class DataFrame {
           }
           seen.add(label);
         }
-      } else {
-        // Reset index to sequential integers to avoid duplicate index errors
-        newIndex = Array.from({ length: leftRows + rightRows }, (_, i) => i);
+        return DataFrame._fromTrustedIndex(newData, outColumns.slice(), newIndex);
       }
-
-      return new DataFrame(newData, {
-        columns: outColumns,
-        index: newIndex,
-        copy: false,
-      });
+      // Reset index to sequential integers (lazy default RangeIndex)
+      return DataFrame._fromDefaultIndex(newData, outColumns.slice(), leftRows + rightRows);
     } else {
       // Concatenate columns (stack horizontally) with index alignment
       // 1. Determine new index (union of indices, or the shared ones for an inner join)
@@ -1821,12 +2019,21 @@ export class DataFrame {
         const colData = this._data.get(col) ?? [];
         if (Object.hasOwn(value, col)) {
           const fill = value[col];
-          newData[col] = colData.map((v) => (isMissing(v) ? fill : v));
+          const n = colData.length;
+          const dst = new Array<unknown>(n);
+          for (let i = 0; i < n; i++) {
+            const v = colData[i];
+            dst[i] =
+              v === null || v === undefined || (typeof v === "number" && Number.isNaN(v))
+                ? fill
+                : v;
+          }
+          newData[col] = dst;
         } else {
           newData[col] = colData.slice();
         }
       }
-      return new DataFrame(newData, { columns: this._columns, index: this._index, copy: false });
+      return this._withSameIndex(newData, this._columns.slice());
     }
 
     const newData: DataFrameData = newColumnMap();
@@ -1835,15 +2042,18 @@ export class DataFrame {
     for (const col of this._columns) {
       const colData = this._data.get(col);
       if (colData) {
-        newData[col] = colData.map((v) => (isMissing(v) ? value : v));
+        const n = colData.length;
+        const dst = new Array<unknown>(n);
+        for (let i = 0; i < n; i++) {
+          const v = colData[i];
+          dst[i] =
+            v === null || v === undefined || (typeof v === "number" && Number.isNaN(v)) ? value : v;
+        }
+        newData[col] = dst;
       }
     }
 
-    return new DataFrame(newData, {
-      columns: this._columns,
-      index: this._index,
-      copy: false,
-    });
+    return this._withSameIndex(newData, this._columns.slice());
   }
 
   /**
@@ -1964,35 +2174,57 @@ export class DataFrame {
       throw new InvalidParameterError("thresh must be a non-negative integer", "thresh", thresh);
     }
 
-    const nRows = this._index.length;
+    const nRows = this._rowCount;
+    const nCheck = checkArrays.length;
     const keep: number[] = [];
-    for (let i = 0; i < nRows; i++) {
-      let present = 0;
-      for (const arr of checkArrays) {
-        if (!isMissing(arr[i])) present++;
+    if (thresh === undefined && how === "any") {
+      for (let i = 0; i < nRows; i++) {
+        let ok = true;
+        for (let c = 0; c < nCheck; c++) {
+          const v = (checkArrays[c] as unknown[])[i];
+          if (v === null || v === undefined || (typeof v === "number" && Number.isNaN(v))) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) keep.push(i);
       }
-      const total = checkArrays.length;
-      let keepRow: boolean;
-      if (thresh !== undefined) keepRow = present >= thresh;
-      else if (how === "any") keepRow = present === total;
-      else keepRow = total === 0 || present > 0;
-      if (keepRow) keep.push(i);
+    } else {
+      for (let i = 0; i < nRows; i++) {
+        let present = 0;
+        for (let c = 0; c < nCheck; c++) {
+          if (!isMissing((checkArrays[c] as unknown[])[i])) present++;
+        }
+        const keepRow = thresh !== undefined ? present >= thresh : nCheck === 0 || present > 0;
+        if (keepRow) keep.push(i);
+      }
     }
 
+    if (keep.length === nRows) {
+      const newData: DataFrameData = newColumnMap();
+      for (const col of this._columns) {
+        newData[col] = (this._data.get(col) ?? []).slice();
+      }
+      return this._withSameIndex(newData, this._columns.slice());
+    }
+
+    const keepLen = keep.length;
     const newData: DataFrameData = newColumnMap();
     for (const col of this._columns) {
       const src = this._data.get(col) ?? [];
-      const dst = new Array<unknown>(keep.length);
-      for (let k = 0; k < keep.length; k++) dst[k] = src[keep[k] as number];
+      const dst = new Array<unknown>(keepLen);
+      for (let k = 0; k < keepLen; k++) dst[k] = src[keep[k] as number];
       newData[col] = dst;
     }
-    const newIndex = keep.map((i) => this._index[i] as string | number);
+    const newIndex = new Array<string | number>(keepLen);
+    if (this._indexArr === null) {
+      for (let k = 0; k < keepLen; k++) newIndex[k] = keep[k] as number;
+    } else {
+      const idx = this._indexArr;
+      for (let k = 0; k < keepLen; k++) newIndex[k] = idx[keep[k] as number] as string | number;
+    }
 
-    return new DataFrame(newData, {
-      columns: this._columns,
-      index: newIndex,
-      copy: false,
-    });
+    return DataFrame._fromTrustedIndex(newData, this._columns.slice(), newIndex);
   }
 
   /**
@@ -5843,20 +6075,65 @@ export class DataFrame {
       else groups.push([tests[k] as Test]);
     }
 
+    const nRows = this._rowCount;
     const keep: number[] = [];
-    for (let i = 0; i < this._index.length; i++) {
-      if (groups.some((group) => group.every((test) => test(i)))) keep.push(i);
+    if (groups.length === 1) {
+      const g = groups[0] as Test[];
+      const gLen = g.length;
+      if (gLen === 1) {
+        const t0 = g[0] as Test;
+        for (let i = 0; i < nRows; i++) {
+          if (t0(i)) keep.push(i);
+        }
+      } else {
+        for (let i = 0; i < nRows; i++) {
+          let ok = true;
+          for (let j = 0; j < gLen; j++) {
+            if (!(g[j] as Test)(i)) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) keep.push(i);
+        }
+      }
+    } else {
+      const nGroups = groups.length;
+      for (let i = 0; i < nRows; i++) {
+        let matched = false;
+        for (let gi = 0; gi < nGroups; gi++) {
+          const g = groups[gi] as Test[];
+          let ok = true;
+          for (let j = 0; j < g.length; j++) {
+            if (!(g[j] as Test)(i)) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) {
+            matched = true;
+            break;
+          }
+        }
+        if (matched) keep.push(i);
+      }
     }
+    const keepLen = keep.length;
     const newData: DataFrameData = newColumnMap();
     for (const col of this._columns) {
       const src = this._data.get(col) ?? [];
-      newData[col] = keep.map((i) => src[i]);
+      const dst = new Array<unknown>(keepLen);
+      for (let k = 0; k < keepLen; k++) dst[k] = src[keep[k] as number];
+      newData[col] = dst;
     }
-    return new DataFrame(newData, {
-      columns: this._columns,
-      index: keep.map((i) => this._index[i] as string | number),
-      copy: false,
-    });
+    const newIndex = new Array<string | number>(keepLen);
+    if (this._indexArr === null) {
+      for (let k = 0; k < keepLen; k++) newIndex[k] = keep[k] as number;
+    } else {
+      const idx = this._indexArr;
+      for (let k = 0; k < keepLen; k++) newIndex[k] = idx[keep[k] as number] as string | number;
+    }
+    return DataFrame._fromTrustedIndex(newData, this._columns.slice(), newIndex);
   }
 
   /**
@@ -6367,32 +6644,38 @@ export class DataFrame {
       const values = this.evalExprPerRow(rhsExpr);
       const data: DataFrameData = newColumnMap();
       for (const col of this._columns) {
-        data[col] = [...(this._data.get(col) ?? [])];
+        data[col] = (this._data.get(col) ?? []).slice();
       }
       data[newColName] = values;
       const cols = this._columns.includes(newColName)
-        ? [...this._columns]
+        ? this._columns.slice()
         : [...this._columns, newColName];
-      return new DataFrame(data, { columns: cols, index: [...this._index] });
+      return this._withSameIndex(data, cols);
     }
 
     // Otherwise treat as a boolean filter expression
     const mask = this.evalExprPerRow(trimmed);
-    const data: DataFrameData = newColumnMap();
-    for (const col of this._columns) data[col] = [];
-    const newIndex: (string | number)[] = [];
-    for (let i = 0; i < this._index.length; i++) {
-      if (mask[i]) {
-        for (const col of this._columns) {
-          (data[col] as unknown[]).push(this._data.get(col)?.[i]);
-        }
-        newIndex.push(this._index[i]!);
-      }
+    const nRows = this._rowCount;
+    const keep: number[] = [];
+    for (let i = 0; i < nRows; i++) {
+      if (mask[i]) keep.push(i);
     }
-    return new DataFrame(data, {
-      columns: [...this._columns],
-      index: newIndex,
-    });
+    const keepLen = keep.length;
+    const data: DataFrameData = newColumnMap();
+    for (const col of this._columns) {
+      const src = this._data.get(col) ?? [];
+      const dst = new Array<unknown>(keepLen);
+      for (let k = 0; k < keepLen; k++) dst[k] = src[keep[k] as number];
+      data[col] = dst;
+    }
+    const newIndex = new Array<string | number>(keepLen);
+    if (this._indexArr === null) {
+      for (let k = 0; k < keepLen; k++) newIndex[k] = keep[k] as number;
+    } else {
+      const idx = this._indexArr;
+      for (let k = 0; k < keepLen; k++) newIndex[k] = idx[keep[k] as number] as string | number;
+    }
+    return DataFrame._fromTrustedIndex(data, this._columns.slice(), newIndex);
   }
 
   /**
@@ -6741,11 +7024,7 @@ export class Expanding {
       }
       newData[col] = result;
     }
-    return new DataFrame(newData, {
-      columns: this.df.columns,
-      index: this.df.index,
-      copy: false,
-    });
+    return this.df._withSameIndex(newData, this.df.columns.slice());
   }
 
   /** Expanding mean (compensated running sum). */
@@ -6876,42 +7155,48 @@ export class EWM {
 
   /** Exponentially weighted mean. Positions before the first observation are null. */
   mean(): DataFrame {
-    const decay = 1 - this.alpha;
-    const newWt = this.adjust ? 1 : this.alpha;
+    const alpha = this.alpha;
+    const decay = 1 - alpha;
+    const adjust = this.adjust;
+    const ignoreNa = this.ignoreNa;
+    const newWt = adjust ? 1 : alpha;
     const newData: DataFrameData = newColumnMap();
-    for (const col of this.df.columns) {
+    const cols = this.df.columns;
+    for (let ci = 0; ci < cols.length; ci++) {
+      const col = cols[ci] as string;
       const colData = this.df.getColumnData(col);
-      const result: unknown[] = new Array(colData.length);
+      const n = colData.length;
+      const result: unknown[] = new Array(n);
       let started = false;
       let weighted = 0;
       let oldWt = 1;
-      for (let i = 0; i < colData.length; i++) {
+      for (let i = 0; i < n; i++) {
         const v = colData[i];
-        const observed = isValidNumber(v);
+        const observed = typeof v === "number" && Number.isFinite(v);
         if (!started) {
           if (observed) {
             started = true;
             weighted = v;
             oldWt = 1;
           }
-        } else if (observed || !this.ignoreNa) {
+        } else if (observed || !ignoreNa) {
           oldWt *= decay;
           if (observed) {
-            // The old value has been decayed once per row since the last observation
-            // (a gap of missing rows ages it further), the new value has weight newWt.
-            if (weighted !== v) weighted = (oldWt * weighted + newWt * v) / (oldWt + newWt);
-            oldWt = this.adjust ? oldWt + newWt : 1;
+            if (weighted !== v) {
+              if (!adjust && oldWt === decay) {
+                weighted = decay * weighted + alpha * v;
+              } else {
+                weighted = (oldWt * weighted + newWt * v) / (oldWt + newWt);
+              }
+            }
+            oldWt = adjust ? oldWt + newWt : 1;
           }
         }
         result[i] = started ? weighted : null;
       }
       newData[col] = result;
     }
-    return new DataFrame(newData, {
-      columns: this.df.columns,
-      index: this.df.index,
-      copy: false,
-    });
+    return this.df._withSameIndex(newData, cols.slice());
   }
 
   /** Weighted variance (pandas' ewmcov with x = y); null until two observations exist. */
@@ -7843,7 +8128,7 @@ export class Rolling {
       }
       newData[col] = result;
     }
-    return new DataFrame(newData, { columns: cols, index: this.df.index, copy: false });
+    return this.df._withSameIndex(newData, cols.slice());
   }
 
   /**
@@ -7855,7 +8140,14 @@ export class Rolling {
   private slidingSum(divide: boolean): DataFrame {
     const cols = this.on ? [this.on] : this.df.columns;
     const newData: DataFrameData = newColumnMap();
-    for (const col of cols) {
+    const w = this.window;
+    const minP = this.minPeriods;
+    const center = this.center;
+    const rightHalf = center ? (w - 1) >> 1 : 0;
+    const leftHalf = w - 1 - rightHalf;
+
+    for (let ci = 0; ci < cols.length; ci++) {
+      const col = cols[ci] as string;
       const colData = this.df.getColumnData(col);
       const n = colData.length;
       const result: unknown[] = new Array(n);
@@ -7864,30 +8156,31 @@ export class Rolling {
       let validCount = 0;
       let added = 0;
       let removed = 0;
-      const add = (x: number): void => {
-        const t = sum + x;
-        comp += Math.abs(sum) >= Math.abs(x) ? sum - t + x : x - t + sum;
-        sum = t;
-      };
       for (let i = 0; i < n; i++) {
-        const [lo, hi] = this.bounds(i, n);
+        const lo = i - leftHalf > 0 ? i - leftHalf : 0;
+        const hi = i + rightHalf < n - 1 ? i + rightHalf : n - 1;
         while (added <= hi) {
           const v = colData[added];
-          if (isValidNumber(v)) {
-            add(v);
+          if (typeof v === "number" && Number.isFinite(v)) {
+            const t = sum + v;
+            comp += Math.abs(sum) >= Math.abs(v) ? sum - t + v : v - t + sum;
+            sum = t;
             validCount++;
           }
           added++;
         }
         while (removed < lo) {
           const old = colData[removed];
-          if (isValidNumber(old)) {
-            add(-old);
+          if (typeof old === "number" && Number.isFinite(old)) {
+            const negOld = -old;
+            const t = sum + negOld;
+            comp += Math.abs(sum) >= Math.abs(negOld) ? sum - t + negOld : negOld - t + sum;
+            sum = t;
             validCount--;
           }
           removed++;
         }
-        if (validCount < this.minPeriods || (divide && validCount === 0)) {
+        if (validCount < minP || (divide && validCount === 0)) {
           result[i] = null;
         } else if (validCount === 0) {
           result[i] = 0;
@@ -7897,7 +8190,7 @@ export class Rolling {
       }
       newData[col] = result;
     }
-    return new DataFrame(newData, { columns: cols, index: this.df.index, copy: false });
+    return this.df._withSameIndex(newData, cols.slice());
   }
 
   /** Rolling mean. */

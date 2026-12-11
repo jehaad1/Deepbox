@@ -1,3 +1,4 @@
+import { simdGemmF64NT, simdGemmF64TN } from "../core/backend/cpu_simd";
 import { DeepboxError, InvalidParameterError } from "../core/errors";
 import { type Tensor, Tensor as TensorClass, tensor } from "../ndarray";
 import { __randomBelow } from "../random/random";
@@ -57,23 +58,43 @@ function assertNonNegativeFinite(name: string, value: number): void {
  */
 function randomOrthonormalColumns(rows: number, cols: number, rng: DatasetRng): Float64Array {
   const out = new Float64Array(rows * cols);
+  const h = new Float64Array(cols);
+  const proj = new Float64Array(rows);
   for (let j = 0; j < cols; j++) {
-    const col = out.subarray(j * rows, (j + 1) * rows);
+    const colOff = j * rows;
+    const col = out.subarray(colOff, colOff + rows);
     for (let attempt = 0; ; attempt++) {
       rng.fillNormal(col, 0, rows);
       for (let pass = 0; pass < 2; pass++) {
-        for (let k = 0; k < j; k++) {
-          const prev = out.subarray(k * rows, (k + 1) * rows);
-          let dot = 0;
-          for (let i = 0; i < rows; i++) dot += (prev[i] as number) * (col[i] as number);
-          for (let i = 0; i < rows; i++) col[i] = (col[i] as number) - dot * (prev[i] as number);
+        if (j >= 8 && j * rows >= 2048 && simdGemmF64NT(out, 0, col, 0, h, 0, j, rows, 1)) {
+          if (simdGemmF64TN(h, 0, out, 0, proj, 0, 1, j, rows)) {
+            for (let i = 0; i < rows; i++) col[i] = (col[i] as number) - (proj[i] as number);
+          } else {
+            for (let k = 0; k < j; k++) {
+              const hk = h[k] as number;
+              const pOff = k * rows;
+              for (let i = 0; i < rows; i++) {
+                col[i] = (col[i] as number) - hk * (out[pOff + i] as number);
+              }
+            }
+          }
+        } else {
+          for (let k = 0; k < j; k++) {
+            const pOff = k * rows;
+            let dot = 0;
+            for (let i = 0; i < rows; i++) dot += (out[pOff + i] as number) * (col[i] as number);
+            for (let i = 0; i < rows; i++) {
+              col[i] = (col[i] as number) - dot * (out[pOff + i] as number);
+            }
+          }
         }
       }
       let norm = 0;
       for (let i = 0; i < rows; i++) norm += (col[i] as number) * (col[i] as number);
       norm = Math.sqrt(norm);
       if (norm > 1e-8) {
-        for (let i = 0; i < rows; i++) col[i] = (col[i] as number) / norm;
+        const inv = 1 / norm;
+        for (let i = 0; i < rows; i++) col[i] = (col[i] as number) * inv;
         break;
       }
       if (attempt >= 8) {
@@ -1152,16 +1173,25 @@ export function makeLowRankMatrix(
     s[i] = (1 - tailStrength) * Math.exp(-(r * r)) + tailStrength * Math.exp(-0.1 * r);
   }
 
-  // result = U * diag(s) * V^T, accumulated one rank-1 term at a time so the
-  // inner loop runs over contiguous memory.
+  // result = U * diag(s) * V^T = U^T_stored^T @ (diag(s) * V_stored)
   const result = new Float64Array(nSamples * nFeatures);
-  for (let i = 0; i < nSamples; i++) {
-    const rowOff = i * nFeatures;
-    for (let l = 0; l < k; l++) {
-      const coeff = (U[l * nSamples + i] as number) * (s[l] as number);
-      const vOff = l * nFeatures;
-      for (let j = 0; j < nFeatures; j++) {
-        result[rowOff + j] = (result[rowOff + j] as number) + coeff * (V[vOff + j] as number);
+  for (let l = 0; l < k; l++) {
+    const sl = s[l] as number;
+    const vOff = l * nFeatures;
+    for (let j = 0; j < nFeatures; j++) V[vOff + j] = (V[vOff + j] as number) * sl;
+  }
+  if (
+    nSamples * k * nFeatures < 2048 ||
+    !simdGemmF64TN(U, 0, V, 0, result, 0, nSamples, k, nFeatures)
+  ) {
+    for (let i = 0; i < nSamples; i++) {
+      const rowOff = i * nFeatures;
+      for (let l = 0; l < k; l++) {
+        const coeff = U[l * nSamples + i] as number;
+        const vOff = l * nFeatures;
+        for (let j = 0; j < nFeatures; j++) {
+          result[rowOff + j] = (result[rowOff + j] as number) + coeff * (V[vOff + j] as number);
+        }
       }
     }
   }
@@ -1198,16 +1228,35 @@ export function makeSPDMatrix(options: { nDim?: number; randomState?: number } =
   const lambda = new Float64Array(nDim);
   for (let i = 0; i < nDim; i++) lambda[i] = 1 + rng();
 
-  // Fill the upper triangle and mirror it so the result is exactly symmetric.
+  // Fill via WASM SIMD GEMM when large, then mirror upper triangle so result is exact symmetric.
   const result = new Float64Array(nDim * nDim);
-  for (let i = 0; i < nDim; i++) {
-    for (let j = i; j < nDim; j++) {
-      let val = 0;
-      for (let k = 0; k < nDim; k++) {
-        val += (Q[k * nDim + i] as number) * (lambda[k] as number) * (Q[k * nDim + j] as number);
+  let usedSimd = false;
+  if (nDim >= 16) {
+    const Qs = new Float64Array(nDim * nDim);
+    for (let k = 0; k < nDim; k++) {
+      const lk = lambda[k] as number;
+      const row = k * nDim;
+      for (let j = 0; j < nDim; j++) Qs[row + j] = (Q[row + j] as number) * lk;
+    }
+    if (simdGemmF64TN(Q, 0, Qs, 0, result, 0, nDim, nDim, nDim)) {
+      for (let i = 0; i < nDim; i++) {
+        for (let j = i + 1; j < nDim; j++) {
+          result[j * nDim + i] = result[i * nDim + j] as number;
+        }
       }
-      result[i * nDim + j] = val;
-      result[j * nDim + i] = val;
+      usedSimd = true;
+    }
+  }
+  if (!usedSimd) {
+    for (let i = 0; i < nDim; i++) {
+      for (let j = i; j < nDim; j++) {
+        let val = 0;
+        for (let k = 0; k < nDim; k++) {
+          val += (Q[k * nDim + i] as number) * (lambda[k] as number) * (Q[k * nDim + j] as number);
+        }
+        result[i * nDim + j] = val;
+        result[j * nDim + i] = val;
+      }
     }
   }
 

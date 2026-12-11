@@ -134,6 +134,11 @@ type BackwardFn = () => void;
  */
 let gradEnabled = true;
 
+/** Internal O(1) read of the current gradient-tracking flag. */
+export function __isGradEnabled(): boolean {
+  return gradEnabled;
+}
+
 type NumericDType = Exclude<DType, "string">;
 
 function ensureNumericDType(dtype: DType, context: string): NumericDType {

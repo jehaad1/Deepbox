@@ -110,15 +110,16 @@ function daysInMonth(year: number, month: number): number {
  * null, undefined, NaN and empty strings count as missing (pandas' NaT).
  * The result is always a fresh Date, never the caller's instance.
  */
-function toDateOrNull(value: unknown, index: number): Date | null {
+function toDateOrNull(value: unknown, index: number, clone = false): Date | null {
   if (value === null || value === undefined) return null;
   if (value instanceof Date) {
-    if (Number.isNaN(value.getTime())) {
+    const ms = value.getTime();
+    if (Number.isNaN(ms)) {
       throw new DataValidationError(
         `DateTimeAccessor: element at index ${index} is an invalid Date`
       );
     }
-    return new Date(value.getTime());
+    return clone ? new Date(ms) : value;
   }
   if (typeof value === "string") {
     const str = value.trim();
@@ -207,20 +208,15 @@ function checkedLocalDate(
  * Build a new Series by mapping each element through a function.
  * Null inputs produce null outputs.
  */
-function mapDateSeries<T>(
-  data: readonly unknown[],
-  indexLabels: readonly (string | number)[],
-  name: string | undefined,
-  fn: (date: Date) => T
-): Series<T | null> {
-  const result: Array<T | null> = new Array(data.length);
-  for (let i = 0; i < data.length; i++) {
-    const d = toDateOrNull(data[i], i);
+function mapDateSeries<T>(series: Series<unknown>, fn: (date: Date) => T): Series<T | null> {
+  const data = series.data;
+  const n = data.length;
+  const result: Array<T | null> = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const d = toDateOrNull(data[i], i, false);
     result[i] = d === null ? null : fn(d);
   }
-  const opts: SeriesOptions = { index: [...indexLabels] };
-  if (name !== undefined) opts.name = name;
-  return new Series(result, opts);
+  return series._withSameIndex(result);
 }
 
 /** Frequencies accepted by `floor`, `ceil` and `round`. Lowercase `h` and `s` are pandas' current spellings. */
@@ -297,18 +293,14 @@ const pad2 = (n: number): string => String(n).padStart(2, "0");
  * ```
  */
 export class DateTimeAccessor {
-  private readonly _data: readonly unknown[];
-  private readonly _index: readonly (string | number)[];
-  private readonly _name: string | undefined;
+  private readonly _series: Series<unknown>;
 
   constructor(series: Series<unknown>) {
-    this._data = series.data;
-    this._index = series.index;
-    this._name = series.name;
+    this._series = series;
   }
 
   private map<T>(fn: (date: Date) => T): Series<T | null> {
-    return mapDateSeries(this._data, this._index, this._name, fn);
+    return mapDateSeries(this._series, fn);
   }
 
   // ─── Component extraction ──────────────────────────────────────
@@ -774,9 +766,9 @@ export function to_datetime(
 ): Series<Date | null> {
   const result: Array<Date | null> = new Array(data.length);
   for (let i = 0; i < data.length; i++) {
-    result[i] = toDateOrNull(data[i], i);
+    result[i] = toDateOrNull(data[i], i, true);
   }
-  return new Series(result, options);
+  return new Series(result, options.index !== undefined ? options : { ...options, copy: false });
 }
 
 /**

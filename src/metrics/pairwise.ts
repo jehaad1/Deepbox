@@ -5,21 +5,10 @@
  * @see {@link https://deepbox.dev/docs/metrics-clustering | Deepbox Metrics}
  */
 
+import { simdGemmF64NT } from "../core/backend/cpu_simd";
 import { InvalidParameterError, ShapeError } from "../core/errors";
 import { type Tensor, Tensor as TensorClass } from "../ndarray";
 import { euclideanDistance, readFiniteFloat64 } from "./_internal";
-
-function manhattanDistance(
-  a: Float64Array,
-  ia: number,
-  b: Float64Array,
-  ib: number,
-  d: number
-): number {
-  let sum = 0;
-  for (let f = 0; f < d; f++) sum += Math.abs((a[ia + f] as number) - (b[ib + f] as number));
-  return sum;
-}
 
 type Matrix = { readonly data: Float64Array; readonly rows: number; readonly cols: number };
 
@@ -99,7 +88,65 @@ function distanceMatrix(
  */
 export function pairwiseEuclidean(X: Tensor, Y?: Tensor): Tensor {
   const { x, y } = readOperands(X, Y, "pairwiseEuclidean");
-  return distanceMatrix(x, y, Y === undefined, euclideanDistance);
+  const symmetric = Y === undefined;
+  const n = x.rows;
+  const m = y.rows;
+  const d = x.cols;
+  // Use GEMM identity ||x - y||^2 = ||x||^2 + ||y||^2 - 2 x.y when safe from
+  // squaring overflow/underflow and large enough to amortize WASM SIMD GEMM.
+  if (n * m * d >= 2048 && n > 0 && m > 0 && d > 0) {
+    const xNorm2 = new Float64Array(n);
+    let maxAbs = 0;
+    const xd = x.data;
+    for (let i = 0; i < n; i++) {
+      const base = i * d;
+      let s = 0;
+      for (let k = 0; k < d; k++) {
+        const v = xd[base + k] as number;
+        const av = Math.abs(v);
+        if (av > maxAbs) maxAbs = av;
+        s += v * v;
+      }
+      xNorm2[i] = s;
+    }
+    let yNorm2: Float64Array;
+    if (symmetric) {
+      yNorm2 = xNorm2;
+    } else {
+      yNorm2 = new Float64Array(m);
+      const yd = y.data;
+      for (let j = 0; j < m; j++) {
+        const base = j * d;
+        let s = 0;
+        for (let k = 0; k < d; k++) {
+          const v = yd[base + k] as number;
+          const av = Math.abs(v);
+          if (av > maxAbs) maxAbs = av;
+          s += v * v;
+        }
+        yNorm2[j] = s;
+      }
+    }
+    if (maxAbs < 1e140 && (maxAbs === 0 || maxAbs > 1e-140)) {
+      const out = new Float64Array(n * m);
+      if (simdGemmF64NT(x.data, 0, y.data, 0, out, 0, n, d, m)) {
+        for (let i = 0; i < n; i++) {
+          const xi = xNorm2[i] as number;
+          const row = i * m;
+          for (let j = 0; j < m; j++) {
+            if (symmetric && i === j) {
+              out[row + j] = 0;
+            } else {
+              const d2 = xi + (yNorm2[j] as number) - 2 * (out[row + j] as number);
+              out[row + j] = d2 > 0 ? Math.sqrt(d2) : 0;
+            }
+          }
+        }
+        return wrapMatrix(out, n, m);
+      }
+    }
+  }
+  return distanceMatrix(x, y, symmetric, euclideanDistance);
 }
 
 /**
@@ -119,7 +166,39 @@ export function pairwiseEuclidean(X: Tensor, Y?: Tensor): Tensor {
  */
 export function pairwiseManhattan(X: Tensor, Y?: Tensor): Tensor {
   const { x, y } = readOperands(X, Y, "pairwiseManhattan");
-  return distanceMatrix(x, y, Y === undefined, manhattanDistance);
+  const symmetric = Y === undefined;
+  const n = x.rows;
+  const m = y.rows;
+  const d = x.cols;
+  const xd = x.data;
+  const yd = y.data;
+  const out = new Float64Array(n * m);
+  const d4 = d & ~3;
+  for (let i = 0; i < n; i++) {
+    const baseI = i * d;
+    const outRow = i * m;
+    for (let j = symmetric ? i + 1 : 0; j < m; j++) {
+      const baseJ = j * d;
+      let s0 = 0;
+      let s1 = 0;
+      let s2 = 0;
+      let s3 = 0;
+      let f = 0;
+      for (; f < d4; f += 4) {
+        s0 += Math.abs((xd[baseI + f] as number) - (yd[baseJ + f] as number));
+        s1 += Math.abs((xd[baseI + f + 1] as number) - (yd[baseJ + f + 1] as number));
+        s2 += Math.abs((xd[baseI + f + 2] as number) - (yd[baseJ + f + 2] as number));
+        s3 += Math.abs((xd[baseI + f + 3] as number) - (yd[baseJ + f + 3] as number));
+      }
+      let dist = s0 + s1 + (s2 + s3);
+      for (; f < d; f++) {
+        dist += Math.abs((xd[baseI + f] as number) - (yd[baseJ + f] as number));
+      }
+      out[outRow + j] = dist;
+      if (symmetric) out[j * m + i] = dist;
+    }
+  }
+  return wrapMatrix(out, n, m);
 }
 
 /** Scale each row to unit length in place; returns which rows had zero norm. */
@@ -188,6 +267,29 @@ export function pairwiseCosine(X: Tensor, Y?: Tensor): Tensor {
   const m = y.rows;
   const d = x.cols;
   const out = new Float64Array(n * m);
+  if (
+    n * m * d >= 2048 &&
+    n > 0 &&
+    m > 0 &&
+    d > 0 &&
+    simdGemmF64NT(x.data, 0, y.data, 0, out, 0, n, d, m)
+  ) {
+    for (let i = 0; i < n; i++) {
+      const zxi = zeroX[i] !== 0;
+      const row = i * m;
+      for (let j = 0; j < m; j++) {
+        if (symmetric && i === j) {
+          out[row + j] = 0;
+        } else if (zxi || zeroY[j] !== 0) {
+          out[row + j] = 1;
+        } else {
+          const dist = 1 - (out[row + j] as number);
+          out[row + j] = dist < 0 ? 0 : dist > 2 ? 2 : dist;
+        }
+      }
+    }
+    return wrapMatrix(out, n, m);
+  }
   for (let i = 0; i < n; i++) {
     const baseI = i * d;
     for (let j = symmetric ? i + 1 : 0; j < m; j++) {

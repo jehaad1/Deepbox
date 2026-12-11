@@ -204,6 +204,124 @@ function stridedBinaryNumeric(
 }
 
 /**
+ * Contiguous last-axis 1-D broadcast fast path: `(..., C) op (C,)` (e.g., Linear bias add,
+ * BatchNorm/LayerNorm scale/shift, StandardScaler). Avoids `broadcastApply` per-element closures.
+ */
+function broadcastLastAxisFloat(
+  op: "add" | "sub" | "mul" | "div",
+  a: Tensor,
+  b: Tensor
+): Tensor | null {
+  const dtype = a.dtype;
+  if (dtype !== "float32" && dtype !== "float64") return null;
+  if (a.size === 0 || b.size === 0) return null;
+  let main = a;
+  let vec = b;
+  let swapped = false;
+  if (a.ndim >= 2 && b.ndim === 1 && a.shape[a.ndim - 1] === b.shape[0]) {
+    // main = a, vec = b
+  } else if (
+    (op === "add" || op === "mul") &&
+    b.ndim >= 2 &&
+    a.ndim === 1 &&
+    b.shape[b.ndim - 1] === a.shape[0]
+  ) {
+    main = b;
+    vec = a;
+    swapped = true;
+  } else {
+    return null;
+  }
+  if (!isContiguous(main.shape, main.strides) || !isContiguous(vec.shape, vec.strides)) {
+    return null;
+  }
+  const cols = vec.shape[0] as number;
+  const size = main.size;
+  const rows = size / cols;
+  const mOff = main.offset;
+  const vOff = vec.offset;
+  const mData = main.data;
+  const vData = vec.data;
+  if (dtype === "float32" && mData instanceof Float32Array && vData instanceof Float32Array) {
+    const out = new Float32Array(size);
+    if (op === "add") {
+      for (let r = 0; r < rows; r++) {
+        const base = r * cols;
+        const mBase = mOff + base;
+        for (let c = 0; c < cols; c++)
+          out[base + c] = (mData[mBase + c] as number) + (vData[vOff + c] as number);
+      }
+    } else if (op === "sub") {
+      for (let r = 0; r < rows; r++) {
+        const base = r * cols;
+        const mBase = mOff + base;
+        for (let c = 0; c < cols; c++)
+          out[base + c] = (mData[mBase + c] as number) - (vData[vOff + c] as number);
+      }
+    } else if (op === "mul") {
+      for (let r = 0; r < rows; r++) {
+        const base = r * cols;
+        const mBase = mOff + base;
+        for (let c = 0; c < cols; c++)
+          out[base + c] = (mData[mBase + c] as number) * (vData[vOff + c] as number);
+      }
+    } else {
+      for (let r = 0; r < rows; r++) {
+        const base = r * cols;
+        const mBase = mOff + base;
+        for (let c = 0; c < cols; c++)
+          out[base + c] = (mData[mBase + c] as number) / (vData[vOff + c] as number);
+      }
+    }
+    return Tensor.fromTypedArray({
+      data: out,
+      shape: main.shape,
+      dtype: "float32",
+      device: swapped ? b.device : a.device,
+    });
+  }
+  if (dtype === "float64" && mData instanceof Float64Array && vData instanceof Float64Array) {
+    const out = new Float64Array(size);
+    if (op === "add") {
+      for (let r = 0; r < rows; r++) {
+        const base = r * cols;
+        const mBase = mOff + base;
+        for (let c = 0; c < cols; c++)
+          out[base + c] = (mData[mBase + c] as number) + (vData[vOff + c] as number);
+      }
+    } else if (op === "sub") {
+      for (let r = 0; r < rows; r++) {
+        const base = r * cols;
+        const mBase = mOff + base;
+        for (let c = 0; c < cols; c++)
+          out[base + c] = (mData[mBase + c] as number) - (vData[vOff + c] as number);
+      }
+    } else if (op === "mul") {
+      for (let r = 0; r < rows; r++) {
+        const base = r * cols;
+        const mBase = mOff + base;
+        for (let c = 0; c < cols; c++)
+          out[base + c] = (mData[mBase + c] as number) * (vData[vOff + c] as number);
+      }
+    } else {
+      for (let r = 0; r < rows; r++) {
+        const base = r * cols;
+        const mBase = mOff + base;
+        for (let c = 0; c < cols; c++)
+          out[base + c] = (mData[mBase + c] as number) / (vData[vOff + c] as number);
+      }
+    }
+    return Tensor.fromTypedArray({
+      data: out,
+      shape: main.shape,
+      dtype: "float64",
+      device: swapped ? b.device : a.device,
+    });
+  }
+  return null;
+}
+
+/**
  * Apply a number-valued binary function with broadcasting. Same-shape
  * contiguous operands take a tight loop; everything else walks the broadcast
  * offsets. Operands must not be int64 or string (see {@link asNumberTensor}).
@@ -493,6 +611,8 @@ function addCore(a0: Tensor, b0: Tensor): Tensor {
   if (!isBool) {
     const strided = stridedBinaryNumeric("add", a, b);
     if (strided) return strided;
+    const bcast = broadcastLastAxisFloat("add", a, b);
+    if (bcast) return bcast;
   }
 
   // Handle broadcasting
@@ -608,6 +728,8 @@ function subCore(a0: Tensor, b0: Tensor): Tensor {
 
   const strided = stridedBinaryNumeric("sub", a, b);
   if (strided) return strided;
+  const bcast = broadcastLastAxisFloat("sub", a, b);
+  if (bcast) return bcast;
 
   const outShape = getOutShape(a, b);
   const outSize = shapeSize(outShape);
@@ -714,6 +836,8 @@ function mulCore(a0: Tensor, b0: Tensor): Tensor {
 
   const strided = stridedBinaryNumeric("mul", a, b);
   if (strided) return strided;
+  const bcast = broadcastLastAxisFloat("mul", a, b);
+  if (bcast) return bcast;
 
   const outShape = getOutShape(a, b);
   const outSize = shapeSize(outShape);
@@ -822,6 +946,8 @@ function divCore(a0: Tensor, b0: Tensor): Tensor {
 
   const strided = stridedBinaryNumeric("div", a, b);
   if (strided) return strided;
+  const bcast = broadcastLastAxisFloat("div", a, b);
+  if (bcast) return bcast;
 
   return mapBinaryNumbers(
     asNumberTensor(a, "div"),

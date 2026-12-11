@@ -156,6 +156,35 @@ export class __SeededRandom {
   }
 
   /**
+   * Fill `target[0..count)` with uniform samples in [-bound, bound) in a single pass.
+   * Matches `(2 * draw_f64 - 1) * bound` bit-for-bit without an intermediate Float64Array.
+   */
+  fillUniformSigned(target: Float64Array | Float32Array, count: number, bound: number): void {
+    const s = this.s;
+    let a = s[0] as number;
+    let b = s[1] as number;
+    let c = s[2] as number;
+    let d = s[3] as number;
+    const scale = (2 * bound) / 4294967296;
+    for (let i = 0; i < count; i++) {
+      const sum = (a + d) | 0;
+      const result = (((sum << 7) | (sum >>> 25)) + a) >>> 0;
+      const t = (b << 9) | 0;
+      c = (c ^ a) | 0;
+      d = (d ^ b) | 0;
+      b = (b ^ c) | 0;
+      a = (a ^ d) | 0;
+      c = (c ^ t) | 0;
+      d = (d << 11) | (d >>> 21) | 0;
+      target[i] = result * scale - bound;
+    }
+    s[0] = a;
+    s[1] = b;
+    s[2] = c;
+    s[3] = d;
+  }
+
+  /**
    * Fill `target[0..count)` with uint32 samples (state in locals).
    */
   fillUint32(target: Uint32Array, count: number): void {
@@ -459,6 +488,24 @@ export function __fillUniform(target: Float64Array | Float32Array, count: number
   }
   for (let i = 0; i < count; i++) {
     target[i] = randomUint32FromCrypto() / 4294967296;
+  }
+}
+
+/**
+ * Fill `target[0..count)` with uniform samples in [-bound, bound) in a single pass.
+ */
+export function __fillUniformSigned(
+  target: Float64Array | Float32Array,
+  count: number,
+  bound: number
+): void {
+  if (__rng) {
+    __rng.fillUniformSigned(target, count, bound);
+    return;
+  }
+  const scale = (2 * bound) / 4294967296;
+  for (let i = 0; i < count; i++) {
+    target[i] = randomUint32FromCrypto() * scale - bound;
   }
 }
 

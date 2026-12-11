@@ -11,6 +11,7 @@ import {
   validateDevice,
   validateShape,
 } from "../core";
+import { simdUnaryF32 } from "../core/backend/cpu_simd";
 import { type Tensor, Tensor as TensorClass, type TypedArray } from "../ndarray";
 import {
   __clearSeed,
@@ -2763,8 +2764,17 @@ export function lognormal(
   // module), then exponentiate in place. This avoids a module-boundary call per
   // element the way randn already does.
   __fillNormal(data, size);
-  for (let i = 0; i < size; i++) {
-    data[i] = Math.exp((data[i] as number) * std + mean);
+  if (size >= 256 && data instanceof Float32Array) {
+    if (std !== 1 || mean !== 0) {
+      for (let i = 0; i < size; i++) data[i] = (data[i] as number) * std + mean;
+    }
+    if (!simdUnaryF32("exp", data, data)) {
+      for (let i = 0; i < size; i++) data[i] = Math.exp(data[i] as number);
+    }
+  } else {
+    for (let i = 0; i < size; i++) {
+      data[i] = Math.exp((data[i] as number) * std + mean);
+    }
   }
 
   return TensorClass.fromTypedArray({
@@ -3046,10 +3056,37 @@ export function weibull(
   // draw is nudged into the open interval so log() stays finite.
   __fillUniform(data, size);
   const invShape = 1 / shape_param;
-  for (let i = 0; i < size; i++) {
-    let u = data[i] as number;
-    if (u <= 0) u = randomOpenUnit();
-    data[i] = scale * (-Math.log(u)) ** invShape;
+  if (size >= 256 && data instanceof Float32Array) {
+    for (let i = 0; i < size; i++) {
+      if ((data[i] as number) <= 0) data[i] = randomOpenUnit();
+    }
+    if (simdUnaryF32("log", data, data)) {
+      if (invShape === 1) {
+        for (let i = 0; i < size; i++) data[i] = -scale * (data[i] as number);
+      } else {
+        for (let i = 0; i < size; i++) data[i] = -(data[i] as number);
+        if (simdUnaryF32("log", data, data)) {
+          for (let i = 0; i < size; i++) data[i] = (data[i] as number) * invShape;
+          if (simdUnaryF32("exp", data, data)) {
+            if (scale !== 1) {
+              for (let i = 0; i < size; i++) data[i] = (data[i] as number) * scale;
+            }
+          } else {
+            for (let i = 0; i < size; i++) data[i] = scale * Math.exp(data[i] as number);
+          }
+        } else {
+          for (let i = 0; i < size; i++) data[i] = scale * (data[i] as number) ** invShape;
+        }
+      }
+    } else {
+      for (let i = 0; i < size; i++) data[i] = scale * (-Math.log(data[i] as number)) ** invShape;
+    }
+  } else {
+    for (let i = 0; i < size; i++) {
+      let u = data[i] as number;
+      if (u <= 0) u = randomOpenUnit();
+      data[i] = scale * (-Math.log(u)) ** invShape;
+    }
   }
 
   return TensorClass.fromTypedArray({
@@ -3403,10 +3440,28 @@ export function rayleigh(sigma: number = 1, shape: Shape = [], opts: RandomOptio
 
   // Bulk-fill uniforms, then apply the inverse CDF in place (see weibull).
   __fillUniform(data, size);
-  for (let i = 0; i < size; i++) {
-    let u = data[i] as number;
-    if (u <= 0) u = randomOpenUnit();
-    data[i] = sigma * Math.sqrt(-2 * Math.log(u));
+  if (size >= 256 && data instanceof Float32Array) {
+    for (let i = 0; i < size; i++) {
+      if ((data[i] as number) <= 0) data[i] = randomOpenUnit();
+    }
+    if (simdUnaryF32("log", data, data)) {
+      for (let i = 0; i < size; i++) data[i] = -2 * (data[i] as number);
+      if (simdUnaryF32("sqrt", data, data)) {
+        if (sigma !== 1) {
+          for (let i = 0; i < size; i++) data[i] = sigma * (data[i] as number);
+        }
+      } else {
+        for (let i = 0; i < size; i++) data[i] = sigma * Math.sqrt(data[i] as number);
+      }
+    } else {
+      for (let i = 0; i < size; i++) data[i] = sigma * Math.sqrt(-2 * Math.log(data[i] as number));
+    }
+  } else {
+    for (let i = 0; i < size; i++) {
+      let u = data[i] as number;
+      if (u <= 0) u = randomOpenUnit();
+      data[i] = sigma * Math.sqrt(-2 * Math.log(u));
+    }
   }
 
   return TensorClass.fromTypedArray({

@@ -968,12 +968,26 @@ let utf8Scratch = new Uint8Array(256);
  * (`murmurhash3_bytes_s32`), so a token lands in the same column as in scikit-learn.
  */
 function murmurHash3(str: string): number {
-  const maxBytes = str.length * 3;
+  const sLen = str.length;
+  const maxBytes = sLen * 3;
   if (utf8Scratch.length < maxBytes) {
     utf8Scratch = new Uint8Array(Math.max(maxBytes, utf8Scratch.length * 2));
   }
   const bytes = utf8Scratch;
-  const length = UTF8_ENCODER.encodeInto(str, bytes).written;
+  // Fast ASCII path avoids TextEncoder JS->C++ call + result object allocation per token.
+  let length = sLen;
+  let ascii = true;
+  for (let i = 0; i < sLen; i++) {
+    const c = str.charCodeAt(i);
+    if (c >= 128) {
+      ascii = false;
+      break;
+    }
+    bytes[i] = c;
+  }
+  if (!ascii) {
+    length = UTF8_ENCODER.encodeInto(str, bytes).written;
+  }
 
   let h = 0;
   const nBlocks = length >> 2;
@@ -1108,17 +1122,24 @@ export class HashingVectorizer {
     // O(nDocs·nF) passes over a matrix that is ~99% zeros).
     const touchStamp = norm ? new Int32Array(nF).fill(-1) : null;
     const touched: number[] = [];
+    // Per-call bounded token->hash cache avoids rehashing repeated words across documents.
+    const hashCache = new Map<string, number>();
 
     for (let i = 0; i < nDocs; i++) {
       const tokens = tokenize(documents[i] as string, this.opts);
 
       const rowStart = i * nF;
       if (touchStamp) touched.length = 0;
-      for (const token of tokens) {
+      for (let ti = 0; ti < tokens.length; ti++) {
+        const token = tokens[ti] as string;
         // Column abs(hash) % nFeatures and the sign of the hash, as in scikit-learn. The modulo
         // stays in the small-integer domain: abs(hash) is below 2^31 except for the single
         // value -2^31.
-        const hash = murmurHash3(token);
+        let hash = hashCache.get(token);
+        if (hash === undefined) {
+          hash = murmurHash3(token);
+          if (hashCache.size < 16384) hashCache.set(token, hash);
+        }
         const magnitude = hash < 0 ? -hash : hash;
         const idx = magnitude < 2147483648 ? (magnitude | 0) % nF : 2147483648 % nF;
         const pos = rowStart + idx;

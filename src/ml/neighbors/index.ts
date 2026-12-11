@@ -147,9 +147,89 @@ abstract class KNeighborsBase {
 
   /** Copy the (validated) training matrix so later edits of `X` cannot change the model. */
   protected storeTrainingData(X: Tensor): void {
-    this.xTrain_ = Float64Array.from(toFloat64View(X));
+    this.xTrain_ = new Float64Array(toFloat64View(X));
     this.nTrain_ = X.shape[0] ?? 0;
     this.nFeaturesIn_ = X.shape[1] ?? 0;
+  }
+
+  /**
+   * Zero-allocation k-nearest search writing into caller-supplied typed buffers.
+   * Returns the number of neighbors written (<= k).
+   */
+  protected findNearestInto(
+    query: Float64Array,
+    offset: number,
+    k: number,
+    bestIdx: Int32Array,
+    bestKey: Float64Array,
+    exclude = -1
+  ): number {
+    const train = this.xTrain_;
+    if (!train) {
+      throw new NotFittedError("Model must be fitted before finding neighbors");
+    }
+    const nTrain = this.nTrain_;
+    const nF = this.nFeaturesIn_;
+    const euclidean = this.metric === "euclidean";
+    let count = 0;
+    let limit = Number.POSITIVE_INFINITY;
+
+    if (euclidean) {
+      for (let i = 0; i < nTrain; i++) {
+        if (i === exclude) continue;
+        const base = i * nF;
+        let acc = 0;
+        for (let f = 0; f < nF; f++) {
+          const diff = (query[offset + f] as number) - (train[base + f] as number);
+          acc += diff * diff;
+          if (acc >= limit) break;
+        }
+        if (acc >= limit) continue;
+
+        let pos = count;
+        if (count < k) {
+          count++;
+        } else {
+          pos = k - 1;
+        }
+        while (pos > 0 && (bestKey[pos - 1] as number) > acc) {
+          bestKey[pos] = bestKey[pos - 1] as number;
+          bestIdx[pos] = bestIdx[pos - 1] as number;
+          pos--;
+        }
+        bestKey[pos] = acc;
+        bestIdx[pos] = i;
+        if (count === k) limit = bestKey[k - 1] as number;
+      }
+      for (let j = 0; j < count; j++) bestKey[j] = Math.sqrt(bestKey[j] as number);
+    } else {
+      for (let i = 0; i < nTrain; i++) {
+        if (i === exclude) continue;
+        const base = i * nF;
+        let acc = 0;
+        for (let f = 0; f < nF; f++) {
+          acc += Math.abs((query[offset + f] as number) - (train[base + f] as number));
+          if (acc >= limit) break;
+        }
+        if (acc >= limit) continue;
+
+        let pos = count;
+        if (count < k) {
+          count++;
+        } else {
+          pos = k - 1;
+        }
+        while (pos > 0 && (bestKey[pos - 1] as number) > acc) {
+          bestKey[pos] = bestKey[pos - 1] as number;
+          bestIdx[pos] = bestIdx[pos - 1] as number;
+          pos--;
+        }
+        bestKey[pos] = acc;
+        bestIdx[pos] = i;
+        if (count === k) limit = bestKey[k - 1] as number;
+      }
+    }
+    return count;
   }
 
   /**
@@ -168,43 +248,14 @@ abstract class KNeighborsBase {
     k: number,
     exclude = -1
   ): Array<{ index: number; distance: number }> {
-    const train = this.xTrain_;
-    if (!train) {
-      throw new NotFittedError("Model must be fitted before finding neighbors");
+    const bestIdx = new Int32Array(k);
+    const bestKey = new Float64Array(k);
+    const count = this.findNearestInto(query, offset, k, bestIdx, bestKey, exclude);
+    const out = new Array<{ index: number; distance: number }>(count);
+    for (let j = 0; j < count; j++) {
+      out[j] = { index: bestIdx[j] as number, distance: bestKey[j] as number };
     }
-    const nF = this.nFeaturesIn_;
-    const euclidean = this.metric === "euclidean";
-    const bestKey: number[] = [];
-    const bestIdx: number[] = [];
-
-    for (let i = 0; i < this.nTrain_; i++) {
-      if (i === exclude) continue;
-      const full = bestKey.length === k;
-      const limit = full ? (bestKey[k - 1] as number) : Number.POSITIVE_INFINITY;
-      const base = i * nF;
-      let acc = 0;
-      for (let f = 0; f < nF; f++) {
-        const diff = (query[offset + f] as number) - (train[base + f] as number);
-        acc += euclidean ? diff * diff : Math.abs(diff);
-        if (full && acc >= limit) break;
-      }
-      // Training indices ascend, so a candidate that only ties the k-th key loses.
-      if (full && acc >= limit) continue;
-
-      let pos = bestKey.length;
-      while (pos > 0 && (bestKey[pos - 1] as number) > acc) pos--;
-      bestKey.splice(pos, 0, acc);
-      bestIdx.splice(pos, 0, i);
-      if (bestKey.length > k) {
-        bestKey.pop();
-        bestIdx.pop();
-      }
-    }
-
-    return bestKey.map((key, j) => ({
-      index: bestIdx[j] as number,
-      distance: euclidean ? Math.sqrt(key) : key,
-    }));
+    return out;
   }
 
   /** Find every training sample within `radius` of one query row, nearest first. */
@@ -511,19 +562,36 @@ export class KNeighborsClassifier extends KNeighborsBase implements Classifier {
     const nSamples = X.shape[0] ?? 0;
     const nF = this.nFeaturesIn_;
     const nClasses = this.classes_.length;
+    const k = this.nNeighbors;
     const rows = toFloat64View(X);
     const totals = new Float64Array(nSamples * nClasses);
+    const bestIdx = new Int32Array(k);
+    const bestDist = new Float64Array(k);
+    const uniform = this.weights === "uniform";
+    const yIndex = this.yIndex_;
 
     for (let i = 0; i < nSamples; i++) {
-      const neighbors = this.findNearest(rows, i * nF, this.nNeighbors);
-      const w =
-        this.weights === "uniform"
-          ? null
-          : inverseDistanceWeights(neighbors.map((n) => n.distance));
-      for (let j = 0; j < neighbors.length; j++) {
-        const cls = this.yIndex_[(neighbors[j] as { index: number }).index] as number;
-        totals[i * nClasses + cls] =
-          (totals[i * nClasses + cls] as number) + (w ? (w[j] as number) : 1);
+      const count = this.findNearestInto(rows, i * nF, k, bestIdx, bestDist);
+      const rowBase = i * nClasses;
+      if (uniform) {
+        for (let j = 0; j < count; j++) {
+          const cls = yIndex[bestIdx[j] as number] as number;
+          totals[rowBase + cls] = (totals[rowBase + cls] as number) + 1;
+        }
+      } else {
+        let hasZero = false;
+        for (let j = 0; j < count; j++) {
+          if (bestDist[j] === 0) {
+            hasZero = true;
+            break;
+          }
+        }
+        for (let j = 0; j < count; j++) {
+          const d = bestDist[j] as number;
+          const w = hasZero ? (d === 0 ? 1 : 0) : 1 / d;
+          const cls = yIndex[bestIdx[j] as number] as number;
+          totals[rowBase + cls] = (totals[rowBase + cls] as number) + w;
+        }
       }
     }
     return totals;
@@ -581,7 +649,7 @@ export class KNeighborsRegressor extends KNeighborsBase implements Regressor {
     }
 
     this.storeTrainingData(X);
-    this.yTrain_ = Float64Array.from(toFloat64View(y));
+    this.yTrain_ = new Float64Array(toFloat64View(y));
     this.fitted = true;
 
     return this;
@@ -606,24 +674,38 @@ export class KNeighborsRegressor extends KNeighborsBase implements Regressor {
 
     const nSamples = X.shape[0] ?? 0;
     const nF = this.nFeaturesIn_;
+    const k = this.nNeighbors;
     const rows = toFloat64View(X);
     const predictions = new Float64Array(nSamples);
+    const bestIdx = new Int32Array(k);
+    const bestDist = new Float64Array(k);
+    const uniform = this.weights === "uniform";
+    const yTrain = this.yTrain_;
 
     for (let i = 0; i < nSamples; i++) {
-      const neighbors = this.findNearest(rows, i * nF, this.nNeighbors);
-      const w =
-        this.weights === "uniform"
-          ? null
-          : inverseDistanceWeights(neighbors.map((n) => n.distance));
-
+      const count = this.findNearestInto(rows, i * nF, k, bestIdx, bestDist);
       let sumValues = 0;
       let sumWeights = 0;
-      for (let j = 0; j < neighbors.length; j++) {
-        const weight = w ? (w[j] as number) : 1;
-        sumValues += (this.yTrain_[(neighbors[j] as { index: number }).index] as number) * weight;
-        sumWeights += weight;
+      if (uniform) {
+        for (let j = 0; j < count; j++) {
+          sumValues += yTrain[bestIdx[j] as number] as number;
+        }
+        sumWeights = count;
+      } else {
+        let hasZero = false;
+        for (let j = 0; j < count; j++) {
+          if (bestDist[j] === 0) {
+            hasZero = true;
+            break;
+          }
+        }
+        for (let j = 0; j < count; j++) {
+          const d = bestDist[j] as number;
+          const w = hasZero ? (d === 0 ? 1 : 0) : 1 / d;
+          sumValues += (yTrain[bestIdx[j] as number] as number) * w;
+          sumWeights += w;
+        }
       }
-
       predictions[i] = sumValues / sumWeights;
     }
 

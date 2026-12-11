@@ -84,12 +84,50 @@ function isMissing(value: unknown): boolean {
 export class Series<T = unknown> {
   // Internal storage for the actual data values
   private _data: T[];
-  // Internal storage for index labels (can be strings or numbers)
-  private _index: (string | number)[];
-  // Fast label -> position lookup for O(1) label-based access
-  private _indexPos: Map<string | number, number>;
+  // Internal storage for custom index labels; null means implicit default RangeIndex 0..length-1
+  private _indexArr: (string | number)[] | null;
+  // Fast label -> position lookup for custom indices; null when _indexArr is null
+  private _indexPosMap: Map<string | number, number> | null;
   // Optional name for this Series
   private _name: string | undefined;
+
+  private get _index(): (string | number)[] {
+    if (this._indexArr === null) {
+      const n = this._data.length;
+      const arr = new Array<number>(n);
+      for (let i = 0; i < n; i++) arr[i] = i;
+      this._indexArr = arr;
+    }
+    return this._indexArr;
+  }
+
+  private _lookupIndex(label: string | number): number | undefined {
+    if (this._indexPosMap !== null) {
+      return this._indexPosMap.get(label);
+    }
+    if (
+      typeof label === "number" &&
+      Number.isInteger(label) &&
+      label >= 0 &&
+      label < this._data.length
+    ) {
+      return label;
+    }
+    return undefined;
+  }
+
+  /**
+   * Internal fast factory sharing an already-validated index (or keeping default RangeIndex lazy).
+   * @internal
+   */
+  _withSameIndex<U>(data: U[], name?: string): Series<U> {
+    const s = Object.create(Series.prototype) as Series<U>;
+    s._data = data;
+    s._indexArr = this._indexArr;
+    s._indexPosMap = this._indexPosMap;
+    s._name = name !== undefined ? name : this._name;
+    return s;
+  }
 
   /**
    * Creates a new Series instance.
@@ -111,32 +149,33 @@ export class Series<T = unknown> {
    */
   constructor(data: T[], options: SeriesOptions = {}) {
     // Store a shallow copy to prevent external mutation of internal state, unless copy=false
-    this._data = options.copy === false ? data : [...data];
+    this._data = options.copy === false ? data : data.slice();
 
-    // Use provided index or generate default numeric index [0, 1, 2, ...]
-    this._index = options.index
-      ? options.copy === false
-        ? options.index
-        : [...options.index]
-      : Array.from({ length: this._data.length }, (_, i) => i);
-
-    if (this._index.length !== this._data.length) {
-      throw new DataValidationError(
-        `Index length (${this._index.length}) must match data length (${this._data.length})`
-      );
-    }
-
-    // Build index lookup map and enforce unique labels (required for unambiguous label-based access)
-    this._indexPos = new Map();
-    for (let i = 0; i < this._index.length; i++) {
-      const label = this._index[i];
-      if (label === undefined) {
-        throw new DataValidationError("Index labels cannot be undefined");
+    if (options.index === undefined) {
+      this._indexArr = null;
+      this._indexPosMap = null;
+    } else {
+      const idx = options.copy === false ? options.index : options.index.slice();
+      if (idx.length !== this._data.length) {
+        throw new DataValidationError(
+          `Index length (${idx.length}) must match data length (${this._data.length})`
+        );
       }
-      if (this._indexPos.has(label)) {
-        throw new DataValidationError(`Duplicate index label '${String(label)}' is not supported`);
+      const posMap = new Map<string | number, number>();
+      for (let i = 0; i < idx.length; i++) {
+        const label = idx[i];
+        if (label === undefined) {
+          throw new DataValidationError("Index labels cannot be undefined");
+        }
+        if (posMap.has(label)) {
+          throw new DataValidationError(
+            `Duplicate index label '${String(label)}' is not supported`
+          );
+        }
+        posMap.set(label, i);
       }
-      this._indexPos.set(label, i);
+      this._indexArr = idx;
+      this._indexPosMap = posMap;
     }
 
     // Store the optional name
@@ -243,7 +282,7 @@ export class Series<T = unknown> {
    * ```
    */
   get(label: number | string): T | undefined {
-    const position = this._indexPos.get(label);
+    const position = this._lookupIndex(label);
     return position === undefined ? undefined : this._data[position];
   }
 
@@ -262,7 +301,7 @@ export class Series<T = unknown> {
    * ```
    */
   loc(label: string | number): T | undefined {
-    const position = this._indexPos.get(label);
+    const position = this._lookupIndex(label);
     return position === undefined ? undefined : this._data[position];
   }
 
