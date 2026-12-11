@@ -26,9 +26,17 @@ const modules = Object.keys(pkg.exports)
 const esm = modules.map((m) => `export * as ${m} from "./${m}/index.js";`).join("\n");
 const cjs = [
   '"use strict";',
-  ...modules.map((m) => `exports.${m} = require("./${m}/index.cjs");`),
+  ...modules.map((m) => `exports.${m} = require("./${m}/index.js");`),
 ].join("\n");
 
 writeFileSync(join(root, "dist", "index.js"), `${esm}\n`);
 writeFileSync(join(root, "dist", "index.cjs"), `${cjs}\n`);
-console.log(`write-root-entry: ${modules.length} namespaces (${modules.join(", ")})`);
+for (const m of modules) {
+  writeFileSync(
+    join(root, "dist", m, "index.cjs"),
+    '"use strict";\nmodule.exports = require("./index.js");\n'
+  );
+}
+console.log(
+  `write-root-entry: ${modules.length} namespaces (${modules.join(", ")}) + ${modules.length} CJS shims`
+);

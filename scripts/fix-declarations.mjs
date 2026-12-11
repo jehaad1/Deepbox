@@ -15,7 +15,15 @@
  *
  * It fails when a specifier resolves to neither a file nor a directory index.
  */
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  readdirSync,
+  readFileSync,
+  rmdirSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -37,6 +45,30 @@ function listDeclarations(dir) {
   return out;
 }
 
+/** @param {string} dir */
+function removeEmptyDirs(dir) {
+  for (const name of readdirSync(dir)) {
+    const full = join(dir, name);
+    if (statSync(full).isDirectory()) {
+      removeEmptyDirs(full);
+      if (readdirSync(full).length === 0) rmdirSync(full);
+    }
+  }
+}
+
+/**
+ * Strips JSDoc/line comments and excess blank lines from `.d.cts` twins while
+ * keeping `.d.ts` files 100% intact for ESM/bundler IDEs and docs generation.
+ * @param {string} source
+ */
+function stripDeclarationComments(source) {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/^[ \t]*\/\/.*$/gm, "")
+    .replace(/^[ \t]*\r?\n/gm, "")
+    .trimStart();
+}
+
 /**
  * @param {string} fromFile
  * @param {string} spec
@@ -53,6 +85,47 @@ if (!existsSync(dist)) {
   throw new Error("fix-declarations: dist/ does not exist. Run the build first.");
 }
 
+// Step 1: Collect reachable declarations from all public package export entry points.
+const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+/** @type {string[]} */
+const entryQueue = [join(dist, "index.d.ts")];
+for (const key of Object.keys(pkg.exports)) {
+  if (key !== "." && key !== "./package.json") {
+    entryQueue.push(join(dist, key.slice(2), "index.d.ts"));
+  }
+}
+
+/** @type {Set<string>} */
+const reachable = new Set();
+while (entryQueue.length > 0) {
+  const file = entryQueue.pop();
+  if (!file || reachable.has(file) || !existsSync(file)) continue;
+  reachable.add(file);
+  const source = readFileSync(file, "utf8");
+  for (const match of source.matchAll(SPECIFIER)) {
+    const resolved = resolveSpecifier(file, match[3]);
+    const target = resolve(
+      dirname(file),
+      resolved.endsWith(".js") ? `${resolved.slice(0, -3)}.d.ts` : resolved
+    );
+    if (existsSync(target) && !reachable.has(target)) {
+      entryQueue.push(target);
+    }
+  }
+}
+
+// Step 2: Delete unreachable internal declaration files.
+const allFiles = listDeclarations(dist);
+let pruned = 0;
+for (const file of allFiles) {
+  if (!reachable.has(file)) {
+    unlinkSync(file);
+    pruned++;
+  }
+}
+removeEmptyDirs(dist);
+
+// Step 3: Rewrite relative specifiers in reachable `.d.ts` and write compact `.d.cts` twins.
 const files = listDeclarations(dist);
 let rewritten = 0;
 for (const file of files) {
@@ -62,13 +135,15 @@ for (const file of files) {
     return `${lead}${quote}${resolveSpecifier(file, spec)}${quote}`;
   });
   if (esm !== source) writeFileSync(file, esm);
-  const cjs = esm.replace(
-    SPECIFIER,
-    (_match, lead, quote, spec) => `${lead}${quote}${spec.replace(/\.js$/, ".cjs")}${quote}`
+  const cjs = stripDeclarationComments(
+    esm.replace(
+      SPECIFIER,
+      (_match, lead, quote, spec) => `${lead}${quote}${spec.replace(/\.js$/, ".cjs")}${quote}`
+    )
   );
   writeFileSync(file.replace(/\.d\.ts$/, ".d.cts"), cjs);
 }
 
 console.log(
-  `fix-declarations: ${files.length} declaration files, ${rewritten} specifiers rewritten, ${files.length} .d.cts files written`
+  `fix-declarations: ${files.length} declaration files (${pruned} internal pruned), ${rewritten} specifiers rewritten, ${files.length} compact .d.cts files written`
 );

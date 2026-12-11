@@ -18,7 +18,10 @@ export default defineConfig({
     "plot/index": "src/plot/index.ts",
     "datasets/index": "src/datasets/index.ts",
   },
-  format: ["cjs", "esm"],
+  // Build ESM once and expose CommonJS via thin require(esm) entry wrappers written by
+  // scripts/write-root-entry.mjs (supported natively since Node 22.12.0, matching engines.node,
+  // and eliminates the dual-package hazard while halving shipped JS size).
+  format: ["esm"],
   dts: false,
   splitting: true,
   // Sourcemaps reference ../src, which is not shipped in the npm package, so
@@ -26,5 +29,13 @@ export default defineConfig({
   sourcemap: false,
   clean: true,
   treeshake: true,
+  // Minify whitespace and syntax without identifier mangling: preserves exact class/function
+  // names (Module.summary, makePipeline, stack traces) without emitting top-level __name()
+  // calls that defeat downstream consumer tree-shaking.
+  esbuildOptions(options) {
+    options.minifyWhitespace = true;
+    options.minifySyntax = true;
+    options.minifyIdentifiers = false;
+  },
   target: "es2024",
 });
