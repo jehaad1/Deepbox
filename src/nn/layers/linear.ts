@@ -6,8 +6,11 @@
  */
 
 import { DTypeError, InvalidParameterError, ShapeError } from "../../core";
-import type { AnyTensor, Tensor } from "../../ndarray";
-import { add, dot, GradTensor, parameter, reshape, transpose } from "../../ndarray";
+import { simdGemmF32NT, simdGemmF64NT } from "../../core/backend/cpu_simd";
+import type { AnyTensor } from "../../ndarray";
+import { add, dot, GradTensor, parameter, reshape, Tensor, transpose } from "../../ndarray";
+import { __fusedLinear } from "../../ndarray/autograd";
+import { isContiguous } from "../../ndarray/tensor/strides";
 import { Module } from "../module/Module";
 import { isGradEnabled, resolveLayerDtype, toGradInput, uniformTensor } from "./_shared";
 
@@ -246,7 +249,18 @@ export class Linear extends Module {
       (isGradEnabled() && (this.weightParam.requiresGrad || !!this.biasParam?.requiresGrad));
 
     if (tracked) {
-      const input2d = toGradInput(input).reshape([batchSize, this.inFeatures]);
+      const gradIn = toGradInput(input);
+      const fused = __fusedLinear(
+        gradIn,
+        this.weightParam,
+        this.biasParam,
+        outputShape,
+        batchSize,
+        this.inFeatures,
+        this.outFeatures
+      );
+      if (fused !== null) return fused;
+      const input2d = gradIn.reshape([batchSize, this.inFeatures]);
       const output2d = input2d.matmul(this.weightParam.transpose());
       let output = output2d.reshape(outputShape);
       if (this.biasParam) {
@@ -255,23 +269,100 @@ export class Linear extends Module {
       return output;
     }
 
-    // Reshape input to 2D: (batchSize, inFeatures) for matrix multiplication
+    // Fast fused untracked path for contiguous CPU float32/float64 tensors:
+    // computes y = x @ W^T + b in one allocation without reshape/transpose/add wrappers.
     const plain = GradTensor.isGradTensor(input) ? input.tensor : input;
-    const input2d = reshape(plain, [batchSize, this.inFeatures]);
-
-    // Perform matrix multiplication: (batchSize, inFeatures) @ (inFeatures, outFeatures)
-    // Result shape: (batchSize, outFeatures)
-    const output2d = dot(input2d, transpose(this.weightParam.tensor));
-
-    // Restore original batch shape, replacing last dimension with outFeatures
-    const output = reshape(output2d, outputShape);
-
-    // Add bias term if enabled
-    if (this.biasParam) {
-      // Bias shape (outFeatures,) broadcasts to (..., outFeatures)
-      return add(output, this.biasParam.tensor);
+    const wT = this.weightParam.tensor;
+    const bT = this.biasParam?.tensor;
+    if (
+      (layerDtype === "float32" || layerDtype === "float64") &&
+      plain.device === "cpu" &&
+      wT.device === "cpu" &&
+      plain.offset === 0 &&
+      wT.offset === 0 &&
+      isContiguous(plain.shape, plain.strides) &&
+      isContiguous(wT.shape, wT.strides) &&
+      (!bT ||
+        (bT.dtype === layerDtype && bT.device === "cpu" && bT.offset === 0 && bT.strides[0] === 1))
+    ) {
+      const m = batchSize;
+      const k = this.inFeatures;
+      const n = this.outFeatures;
+      if (layerDtype === "float32") {
+        const xArr = plain.data as Float32Array;
+        const wArr = wT.data as Float32Array;
+        const outArr = new Float32Array(m * n);
+        if (m * k * n < 1024 || !simdGemmF32NT(xArr, 0, wArr, 0, outArr, 0, m, k, n)) {
+          for (let i = 0; i < m; i++) {
+            const xOff = i * k;
+            const yOff = i * n;
+            for (let j = 0; j < n; j++) {
+              const wOff = j * k;
+              let sum = 0;
+              for (let p = 0; p < k; p++) {
+                sum += (xArr[xOff + p] as number) * (wArr[wOff + p] as number);
+              }
+              outArr[yOff + j] = sum;
+            }
+          }
+        }
+        if (bT) {
+          const bArr = bT.data as Float32Array;
+          for (let i = 0; i < m; i++) {
+            const yOff = i * n;
+            for (let j = 0; j < n; j++) {
+              outArr[yOff + j] = (outArr[yOff + j] as number) + (bArr[j] as number);
+            }
+          }
+        }
+        return Tensor.fromTypedArray({
+          data: outArr,
+          shape: outputShape,
+          dtype: "float32",
+          device: "cpu",
+        });
+      }
+      const xArr = plain.data as Float64Array;
+      const wArr = wT.data as Float64Array;
+      const outArr = new Float64Array(m * n);
+      if (m * k * n < 1024 || !simdGemmF64NT(xArr, 0, wArr, 0, outArr, 0, m, k, n)) {
+        for (let i = 0; i < m; i++) {
+          const xOff = i * k;
+          const yOff = i * n;
+          for (let j = 0; j < n; j++) {
+            const wOff = j * k;
+            let sum = 0;
+            for (let p = 0; p < k; p++) {
+              sum += (xArr[xOff + p] as number) * (wArr[wOff + p] as number);
+            }
+            outArr[yOff + j] = sum;
+          }
+        }
+      }
+      if (bT) {
+        const bArr = bT.data as Float64Array;
+        for (let i = 0; i < m; i++) {
+          const yOff = i * n;
+          for (let j = 0; j < n; j++) {
+            outArr[yOff + j] = (outArr[yOff + j] as number) + (bArr[j] as number);
+          }
+        }
+      }
+      return Tensor.fromTypedArray({
+        data: outArr,
+        shape: outputShape,
+        dtype: "float64",
+        device: "cpu",
+      });
     }
 
+    // Fallback for non-CPU devices, half precision, or strided views.
+    const input2d = reshape(plain, [batchSize, this.inFeatures]);
+    const output2d = dot(input2d, transpose(this.weightParam.tensor));
+    const output = reshape(output2d, outputShape);
+    if (this.biasParam) {
+      return add(output, this.biasParam.tensor);
+    }
     return output;
   }
 

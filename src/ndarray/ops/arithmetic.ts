@@ -584,7 +584,7 @@ function addCore(a0: Tensor, b0: Tensor): Tensor {
         out[i] = (aArr[i] as number) !== 0 || (bArr[i] as number) !== 0 ? 1 : 0;
       }
     } else if (
-      size >= 2048 &&
+      size >= 256 &&
       ((aArr instanceof Float32Array &&
         bArr instanceof Float32Array &&
         out instanceof Float32Array &&
@@ -702,7 +702,7 @@ function subCore(a0: Tensor, b0: Tensor): Tensor {
     const out = new Ctor(fp.size);
     const { aArr, bArr, size } = fp;
     if (
-      size >= 2048 &&
+      size >= 256 &&
       ((aArr instanceof Float32Array &&
         bArr instanceof Float32Array &&
         out instanceof Float32Array &&
@@ -810,7 +810,7 @@ function mulCore(a0: Tensor, b0: Tensor): Tensor {
         out[i] = Math.imul(aArr[i] as number, bArr[i] as number);
       }
     } else if (
-      size >= 2048 &&
+      size >= 256 &&
       ((aArr instanceof Float32Array &&
         bArr instanceof Float32Array &&
         out instanceof Float32Array &&
@@ -920,7 +920,7 @@ function divCore(a0: Tensor, b0: Tensor): Tensor {
     const out = new Ctor(fp.size);
     const { aArr, bArr, size } = fp;
     if (
-      size >= 1024 &&
+      size >= 256 &&
       ((aArr instanceof Float32Array &&
         bArr instanceof Float32Array &&
         out instanceof Float32Array &&
@@ -1384,7 +1384,7 @@ export function neg(t: Tensor): Tensor {
     const src = readNumbers(t, "neg");
     const n = t.size;
     if (
-      n >= 2048 &&
+      n >= 256 &&
       ((src instanceof Float32Array &&
         out instanceof Float32Array &&
         simdUnaryF32("neg", src, out)) ||
@@ -1451,7 +1451,7 @@ export function abs(t: Tensor): Tensor {
     const src = readNumbers(t, "abs");
     const n = t.size;
     if (
-      n >= 2048 &&
+      n >= 256 &&
       ((src instanceof Float32Array &&
         out instanceof Float32Array &&
         simdUnaryF32("abs", src, out)) ||
@@ -1566,7 +1566,7 @@ function reciprocalCore(t: Tensor): Tensor {
   const out = new Ctor(n) as NumberTypedArray;
   const src = readNumbers(t, "reciprocal");
   if (
-    n >= 1024 &&
+    n >= 256 &&
     src instanceof Float32Array &&
     out instanceof Float32Array &&
     simdUnaryF32("recip", src, out)

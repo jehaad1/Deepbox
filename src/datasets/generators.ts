@@ -1,4 +1,9 @@
-import { simdGemmF64NT, simdGemmF64TN } from "../core/backend/cpu_simd";
+import {
+  simdCholeskyF64,
+  simdGemmF64NN,
+  simdGemmF64NT,
+  simdGemmF64TN,
+} from "../core/backend/cpu_simd";
 import { DeepboxError, InvalidParameterError } from "../core/errors";
 import { type Tensor, Tensor as TensorClass, tensor } from "../ndarray";
 import { __randomBelow } from "../random/random";
@@ -56,7 +61,60 @@ function assertNonNegativeFinite(name: string, value: number): void {
  * Gaussian draws, using Gram-Schmidt with one re-orthogonalization pass.
  * The result is column-major: column `j` occupies `[j * rows, (j + 1) * rows)`.
  */
+/**
+ * Invert lower-triangular `L` (n x n, row-major) into `Linv` (n x n, row-major).
+ * Returns false if any diagonal entry is non-positive or tiny.
+ */
+function invertLowerTriangular(L: Float64Array, Linv: Float64Array, n: number): boolean {
+  Linv.fill(0);
+  for (let i = 0; i < n; i++) {
+    const diag = L[i * n + i] as number;
+    if (!(diag > 1e-12)) return false;
+    const invDiag = 1 / diag;
+    const iOff = i * n;
+    Linv[iOff + i] = invDiag;
+    for (let j = 0; j < i; j++) {
+      let sum = 0;
+      for (let k = j; k < i; k++) {
+        sum += (L[iOff + k] as number) * (Linv[k * n + j] as number);
+      }
+      Linv[iOff + j] = -sum * invDiag;
+    }
+  }
+  return true;
+}
+
 function randomOrthonormalColumns(rows: number, cols: number, rng: DatasetRng): Float64Array {
+  // Fast path: 2-pass Cholesky-QR via WASM SIMD BLAS-3 (O(m*k^2) in 2 GEMMs instead of
+  // 2*k rank-1 steps). Gives Haar-distributed orthonormal columns to ~1e-15 precision,
+  // with automatic fallback to Modified Gram-Schmidt if a draw is ill-conditioned.
+  if (cols >= 16 && rows >= cols) {
+    const out = new Float64Array(rows * cols);
+    rng.fillNormal(out, 0, rows * cols);
+    const G = new Float64Array(cols * cols);
+    const L = new Float64Array(cols * cols);
+    const Linv = new Float64Array(cols * cols);
+    const tmp = new Float64Array(rows * cols);
+    let ok = true;
+    for (let pass = 0; pass < 2; pass++) {
+      if (!simdGemmF64NT(out, 0, out, 0, G, 0, cols, rows, cols)) {
+        ok = false;
+        break;
+      }
+      const failRow = simdCholeskyF64(G, L, cols);
+      if (failRow !== -1 || !invertLowerTriangular(L, Linv, cols)) {
+        ok = false;
+        break;
+      }
+      if (!simdGemmF64NN(Linv, 0, out, 0, tmp, 0, cols, cols, rows)) {
+        ok = false;
+        break;
+      }
+      out.set(tmp);
+    }
+    if (ok) return out;
+  }
+
   const out = new Float64Array(rows * cols);
   const h = new Float64Array(cols);
   const proj = new Float64Array(rows);

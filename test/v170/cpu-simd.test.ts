@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
   isCpuSimdAvailable,
+  simdArangeF32,
   simdBinaryF32,
   simdBinaryF64,
   simdCholeskyF64,
   simdClassifyF32,
   simdClipF32,
+  simdCompareF32,
   simdGemmF32NN,
   simdGemmF32NT,
   simdGemmF32TN,
@@ -321,5 +323,114 @@ describe("CPU WASM SIMD accelerator kernels", () => {
     }
     expect(simdSumF64(a64)).toBeCloseTo(refSum64, 11);
     expect(simdSumSqF64(a64)).toBeCloseTo(refSq64, 11);
+  });
+
+  it("matches IEEE-754 semantics for expm1, log1p, log2, log10, sinh, cosh, arange, and cmp_f32", () => {
+    const vals = Float32Array.from([
+      -10,
+      -0.5,
+      -1e-4,
+      0,
+      1e-4,
+      0.03,
+      0.5,
+      2.5,
+      10,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]);
+    const out = new Float32Array(vals.length);
+
+    expect(simdUnaryF32("expm1", vals, out)).toBe(true);
+    for (let i = 0; i < vals.length; i++) {
+      const ref = Math.expm1(vals[i] as number);
+      if (Number.isNaN(ref)) expect(Number.isNaN(out[i])).toBe(true);
+      else if (!Number.isFinite(ref)) expect(out[i]).toBe(ref);
+      else expect(Math.abs((out[i] as number) - ref)).toBeLessThanOrEqual(1e-5 * Math.abs(ref) + 1e-6);
+    }
+
+    const log1pVals = Float32Array.from([
+      -2,
+      -1,
+      -0.5,
+      -1e-4,
+      0,
+      1e-4,
+      0.03,
+      1,
+      10,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+    ]);
+    const log1pOut = new Float32Array(log1pVals.length);
+    expect(simdUnaryF32("log1p", log1pVals, log1pOut)).toBe(true);
+    for (let i = 0; i < log1pVals.length; i++) {
+      const ref = Math.log1p(log1pVals[i] as number);
+      if (Number.isNaN(ref)) expect(Number.isNaN(log1pOut[i])).toBe(true);
+      else if (!Number.isFinite(ref)) expect(log1pOut[i]).toBe(ref);
+      else
+        expect(Math.abs((log1pOut[i] as number) - ref)).toBeLessThanOrEqual(
+          1e-5 * Math.abs(ref) + 1e-6
+        );
+    }
+
+    const pos = Float32Array.from([0.125, 0.5, 1, 2, 10, 100, 0, -1, Number.NaN, Number.POSITIVE_INFINITY]);
+    const posOut = new Float32Array(pos.length);
+    expect(simdUnaryF32("log2", pos, posOut)).toBe(true);
+    for (let i = 0; i < pos.length; i++) {
+      const ref = Math.log2(pos[i] as number);
+      if (Number.isNaN(ref)) expect(Number.isNaN(posOut[i])).toBe(true);
+      else if (!Number.isFinite(ref)) expect(posOut[i]).toBe(ref);
+      else expect(posOut[i]).toBeCloseTo(ref, 5);
+    }
+    expect(simdUnaryF32("log10", pos, posOut)).toBe(true);
+    for (let i = 0; i < pos.length; i++) {
+      const ref = Math.log10(pos[i] as number);
+      if (Number.isNaN(ref)) expect(Number.isNaN(posOut[i])).toBe(true);
+      else if (!Number.isFinite(ref)) expect(posOut[i]).toBe(ref);
+      else expect(posOut[i]).toBeCloseTo(ref, 5);
+    }
+
+    for (const [op, fn] of [
+      ["sinh", Math.sinh],
+      ["cosh", Math.cosh],
+    ] as const) {
+      expect(simdUnaryF32(op, vals, out)).toBe(true);
+      for (let i = 0; i < vals.length; i++) {
+        const ref = fn(vals[i] as number);
+        if (Number.isNaN(ref)) expect(Number.isNaN(out[i])).toBe(true);
+        else if (!Number.isFinite(ref)) expect(out[i]).toBe(ref);
+        else expect(Math.abs((out[i] as number) - ref)).toBeLessThanOrEqual(1e-5 * Math.abs(ref) + 1e-6);
+      }
+    }
+
+    const ar = new Float32Array(37);
+    expect(simdArangeF32(ar, -2.5, 0.25)).toBe(true);
+    for (let i = 0; i < ar.length; i++) expect(ar[i]).toBe(Math.fround(-2.5 + i * 0.25));
+
+    const ca = Float32Array.from([1, 2, 3, Number.NaN, -0, 5, 7]);
+    const cb = Float32Array.from([1, 3, 2, 1, 0, Number.NaN, 7]);
+    const cout = new Uint8Array(ca.length);
+    for (const op of ["eq", "neq", "gt", "ge", "lt", "le"] as const) {
+      expect(simdCompareF32(op, ca, cb, cout)).toBe(true);
+      for (let i = 0; i < ca.length; i++) {
+        const x = ca[i] as number;
+        const y = cb[i] as number;
+        const expected =
+          op === "eq"
+            ? x === y
+            : op === "neq"
+              ? x !== y
+              : op === "gt"
+                ? x > y
+                : op === "ge"
+                  ? x >= y
+                  : op === "lt"
+                    ? x < y
+                    : x <= y;
+        expect(cout[i]).toBe(expected ? 1 : 0);
+      }
+    }
   });
 });

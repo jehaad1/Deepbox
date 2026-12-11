@@ -1029,17 +1029,33 @@ function triangle(t: Tensor, k: number, upper: boolean, fnName: string): Tensor 
   for (let b = 0; b < bases.length; b++) {
     const srcBase = t.offset + (bases[b] as number);
     const dstBase = b * matSize;
-    for (let r = 0; r < rows; r++) {
-      // triu keeps c >= r + k, tril keeps c <= r + k.
-      const cStart = upper ? Math.max(0, r + k) : 0;
-      const cEnd = upper ? cols : Math.min(cols, r + k + 1);
-      for (let c = cStart; c < cEnd; c++) {
-        writeElement(
-          outData,
-          dstBase + r * cols + c,
-          data,
-          srcBase + r * rowStride + c * colStride
-        );
+    if (
+      colStride === 1 &&
+      !(data instanceof BigInt64Array) &&
+      !(outData instanceof BigInt64Array)
+    ) {
+      for (let r = 0; r < rows; r++) {
+        // triu keeps c >= r + k, tril keeps c <= r + k.
+        const cStart = upper ? Math.max(0, r + k) : 0;
+        const cEnd = upper ? cols : Math.min(cols, r + k + 1);
+        if (cStart < cEnd) {
+          const srcRow = srcBase + r * rowStride;
+          outData.set(data.subarray(srcRow + cStart, srcRow + cEnd), dstBase + r * cols + cStart);
+        }
+      }
+    } else {
+      for (let r = 0; r < rows; r++) {
+        // triu keeps c >= r + k, tril keeps c <= r + k.
+        const cStart = upper ? Math.max(0, r + k) : 0;
+        const cEnd = upper ? cols : Math.min(cols, r + k + 1);
+        for (let c = cStart; c < cEnd; c++) {
+          writeElement(
+            outData,
+            dstBase + r * cols + c,
+            data,
+            srcBase + r * rowStride + c * colStride
+          );
+        }
       }
     }
   }
@@ -1964,12 +1980,34 @@ function nanReduce(
   if (t.dtype === "string") {
     throw new DTypeError(`${opName} is not defined for string dtype`);
   }
-  const vals = readNumbers(t, opName, false);
   const ndim = t.ndim;
   const redAxes = resolveAxes(axis, ndim, opName).sort((a, b) => a - b);
   if (requireElements && redAxes.some((ax) => t.shape[ax] === 0)) {
     throw new InvalidParameterError(`${opName}() requires at least one element`, "t");
   }
+  // Fast path: full reduction on a contiguous numeric TypedArray avoids
+  // copying the entire tensor into a fresh Float64Array via readNumbers.
+  if (
+    redAxes.length === ndim &&
+    (t.data instanceof Float32Array ||
+      t.data instanceof Float64Array ||
+      t.data instanceof Int32Array ||
+      t.data instanceof Uint8Array) &&
+    isContiguous(t.shape, t.strides)
+  ) {
+    const direct =
+      t.offset === 0 && t.data.length === t.size
+        ? t.data
+        : t.data.subarray(t.offset, t.offset + t.size);
+    const outShape: number[] = keepdims ? new Array<number>(ndim).fill(1) : [];
+    return Tensor.fromTypedArray({
+      data: new Float64Array([kernel(direct, t.size)]),
+      shape: outShape,
+      dtype: "float64",
+      device: t.device,
+    });
+  }
+  const vals = readNumbers(t, opName, false);
   const isReduced = new Uint8Array(ndim);
   for (const ax of redAxes) isReduced[ax] = 1;
   const keptAxes: number[] = [];

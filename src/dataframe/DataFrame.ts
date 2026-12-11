@@ -703,14 +703,18 @@ export class DataFrame {
    */
   constructor(data: DataFrameData, options: DataFrameOptions = {}) {
     // Determine column order (use provided order or infer from data object keys)
-    this._columns = options.columns ? [...options.columns] : Object.keys(data);
-    ensureUniqueLabels(this._columns, "column name");
-
-    // If user provided columns, enforce that each requested column exists in data.
-    for (const col of this._columns) {
-      if (!Object.hasOwn(data, col)) {
-        throw new DataValidationError(`Column '${col}' not found in DataFrame data`);
+    if (options.columns) {
+      this._columns = [...options.columns];
+      ensureUniqueLabels(this._columns, "column name");
+      // If user provided columns, enforce that each requested column exists in data.
+      for (const col of this._columns) {
+        if (!Object.hasOwn(data, col)) {
+          throw new DataValidationError(`Column '${col}' not found in DataFrame data`);
+        }
       }
+    } else {
+      // Object.keys(data) returns unique own enumerable string keys.
+      this._columns = Object.keys(data);
     }
 
     // Determine number of rows from first column
@@ -1116,28 +1120,29 @@ export class DataFrame {
     // First pass: find matching row indices using a reusable row object.
     // A plain object with fixed keys gets a fast V8 Hidden Class inline cache;
     // fall back to a null-prototype object if a column is named "__proto__".
-    const matchIndices: number[] = [];
+    const matchIndices = new Int32Array(nRows);
+    let matchCount = 0;
     // biome-ignore lint/suspicious/noExplicitAny: DataFrame rows are dynamically typed
     const row: Record<string, any> = hasProtoCol ? Object.create(null) : {};
+    const cols = this._columns;
     if (!hasProtoCol) {
-      for (let c = 0; c < nCols; c++) row[this._columns[c] as string] = undefined;
+      for (let c = 0; c < nCols; c++) row[cols[c] as string] = undefined;
       for (let i = 0; i < nRows; i++) {
         for (let c = 0; c < nCols; c++) {
-          row[this._columns[c] as string] = (colArrays[c] as unknown[])[i];
+          row[cols[c] as string] = (colArrays[c] as unknown[])[i];
         }
-        if (predicate(row)) matchIndices.push(i);
+        if (predicate(row)) matchIndices[matchCount++] = i;
       }
     } else {
       for (let i = 0; i < nRows; i++) {
         for (let c = 0; c < nCols; c++) {
-          setField(row, this._columns[c] as string, (colArrays[c] as unknown[])[i]);
+          setField(row, cols[c] as string, (colArrays[c] as unknown[])[i]);
         }
-        if (predicate(row)) matchIndices.push(i);
+        if (predicate(row)) matchIndices[matchCount++] = i;
       }
     }
 
     // Second pass: build output columns from matched indices
-    const matchCount = matchIndices.length;
     const filteredData: DataFrameData = newColumnMap();
     for (let c = 0; c < nCols; c++) {
       const src = colArrays[c] as unknown[];
@@ -1145,7 +1150,7 @@ export class DataFrame {
       for (let m = 0; m < matchCount; m++) {
         dst[m] = src[matchIndices[m] as number];
       }
-      filteredData[this._columns[c] as string] = dst;
+      filteredData[cols[c] as string] = dst;
     }
 
     const filteredIndex = new Array<string | number>(matchCount);
@@ -1158,7 +1163,7 @@ export class DataFrame {
       }
     }
 
-    return DataFrame._fromTrustedIndex(filteredData, this._columns.slice(), filteredIndex);
+    return DataFrame._fromTrustedIndex(filteredData, cols.slice(), filteredIndex);
   }
 
   /**

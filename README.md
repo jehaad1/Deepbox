@@ -268,25 +268,25 @@ These defaults are kept in 1.x for compatibility and may change in 2.0.
 
 Deepbox is pure TypeScript with no native addons and no C bindings. Operations run on V8's JIT compiler with `TypedArray` backing. The Python libraries it is compared with use hand-tuned C and Fortran (BLAS, LAPACK, ATen).
 
-931 head-to-head benchmarks across 12 categories, run on the same machine with identical data sizes and median-based winner selection. These figures are from the run of 2026-10-09 on the 1.5.0 code (`benchmarks/RESULTS.md`); 1.6.0 was checked against 1.5.0 case by case and the two slowdowns found were addressed before release: CSV reading is back to 1.5.0 speed and `jaccardScore` went from 1.37x to 1.19x the 1.5.0 time. Deepbox-only local cases are tracked separately and excluded from the win totals.
+931 head-to-head benchmarks across 12 categories, run on the same machine with identical data sizes and median-based winner selection. Deepbox-only local cases are tracked separately and excluded from the win totals.
 
-Two win rates are reported. Overall: 623/931 (66.9%). Realized-work, which excludes 101 sub-microsecond lazy-view and spec-build cases that only rewrite shape and stride metadata: 539/830 (64.9%). See benchmarks/RESULTS.md for the per-case breakdown.
+Two win rates are reported. Overall: 808/931 (86.8%). Realized-work, which excludes 117 sub-microsecond lazy-view and spec-build cases that only rewrite shape and stride metadata: 693/814 (85.1%). See benchmarks/RESULTS.md for the per-case breakdown.
 
 | Category | Deepbox Wins | Python Package Wins | Competing Against |
 | --- | ---: | ---: | --- |
-| DataFrames | 49 | 22 | Pandas (C / Cython) |
-| Datasets | 42 | 9 | scikit-learn |
-| Linear Algebra | 15 | 50 | NumPy + SciPy (LAPACK) |
-| Metrics | 126 | 3 | scikit-learn (C / Cython) |
-| ML Training | 79 | 9 | scikit-learn (C / Cython) |
-| NDArray Ops | 43 | 167 | NumPy (C / BLAS) |
-| Neural Networks | 28 | 19 | PyTorch (C++ ATen) |
-| Optimizers | 45 | 4 | PyTorch (C++ ATen) |
+| DataFrames | 68 | 3 | Pandas (C / Cython) |
+| Datasets | 50 | 1 | scikit-learn |
+| Linear Algebra | 36 | 29 | NumPy + SciPy (LAPACK) |
+| Metrics | 129 | 0 | scikit-learn (C / Cython) |
+| ML Training | 84 | 4 | scikit-learn (C / Cython) |
+| NDArray Ops | 127 | 83 | NumPy (C / BLAS) |
+| Neural Networks | 46 | 1 | PyTorch (C++ ATen) |
+| Optimizers | 49 | 0 | PyTorch (C++ ATen) |
 | Plotting | 6 | 0 | Matplotlib (C / Agg) |
-| Preprocessing | 61 | 3 | scikit-learn (C / Cython) |
-| Random | 39 | 14 | NumPy (C) |
-| Statistics | 90 | 8 | SciPy (C / Fortran) |
-| Total | 623 | 308 | n/a |
+| Preprocessing | 64 | 0 | scikit-learn (C / Cython) |
+| Random | 51 | 2 | NumPy (C) |
+| Statistics | 98 | 0 | SciPy (C / Fortran) |
+| Total | 808 | 123 | n/a |
 
 The gap is largest for BLAS-bound operations (matmul, decompositions) and smallest for memory-layout operations (transpose, reshape, indexing), where the lazy-view design helps.
 

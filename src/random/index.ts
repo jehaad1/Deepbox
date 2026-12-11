@@ -19,6 +19,7 @@ import {
   __fillUint32,
   __fillUniform,
   __gammaLarge,
+  __gammaLargePrecomputed,
   __getSeed,
   __normalRandom,
   __random,
@@ -2211,30 +2212,57 @@ export function multinomial(
   }
 
   // suffix[i] = sum of probs[i..k): conditioning on "not in an earlier category".
+  // Precompute conditional probabilities and the last positive-probability category once.
   const suffix = new Float64Array(k + 1);
-  for (let i = k - 1; i >= 0; i--) suffix[i] = (suffix[i + 1] as number) + (probs[i] as number);
+  let lastPos = -1;
+  for (let i = k - 1; i >= 0; i--) {
+    const p = probs[i] as number;
+    if (lastPos === -1 && p > 0) lastPos = i;
+    suffix[i] = (suffix[i + 1] as number) + p;
+  }
+  const cond = new Float64Array(k);
+  for (let i = 0; i < k; i++) {
+    const tail = suffix[i] as number;
+    cond[i] = tail > 0 ? Math.min(1, (probs[i] as number) / tail) : 0;
+  }
+
+  const shape = [...lead, k];
+  const device = resolveDevice(opts.device);
+  if (dtype === "float32" || dtype === "float64") {
+    const out = dtype === "float32" ? new Float32Array(draws * k) : new Float64Array(draws * k);
+    for (let s = 0; s < draws; s++) {
+      let remaining = n;
+      const base = s * k;
+      for (let i = 0; i <= lastPos && remaining > 0; i++) {
+        if (i === lastPos) {
+          out[base + i] = remaining;
+          break;
+        }
+        const pCond = cond[i] as number;
+        if (pCond === 0) continue;
+        const c = sampleBinomialScalar(remaining, pCond);
+        out[base + i] = c;
+        remaining -= c;
+      }
+    }
+    return TensorClass.fromTypedArray({ data: out, shape, dtype, device });
+  }
 
   const counts = new Float64Array(draws * k);
   for (let s = 0; s < draws; s++) {
     let remaining = n;
     const base = s * k;
-    for (let i = 0; i < k && remaining > 0; i++) {
-      const tail = suffix[i] as number;
-      if (!(tail > 0)) break;
-      const conditional = Math.min(1, (probs[i] as number) / tail);
-      const c = sampleBinomialScalar(remaining, conditional);
+    for (let i = 0; i <= lastPos && remaining > 0; i++) {
+      if (i === lastPos) {
+        counts[base + i] = remaining;
+        break;
+      }
+      const pCond = cond[i] as number;
+      if (pCond === 0) continue;
+      const c = sampleBinomialScalar(remaining, pCond);
       counts[base + i] = c;
       remaining -= c;
     }
-  }
-
-  const shape = [...lead, k];
-  const device = resolveDevice(opts.device);
-  if (dtype === "float64") {
-    return TensorClass.fromTypedArray({ data: counts, shape, dtype, device });
-  }
-  if (dtype === "float32") {
-    return TensorClass.fromTypedArray({ data: Float32Array.from(counts), shape, dtype, device });
   }
   const data = allocateIntegerBuffer(dtype, counts.length);
   for (let i = 0; i < counts.length; i++) writeInteger(data, i, counts[i] as number);
@@ -2429,10 +2457,30 @@ export function dirichlet(
   }
 
   const data = allocateFloatBuffer(dtype, draws * k);
-  const row = new Float64Array(k);
-  for (let s = 0; s < draws; s++) {
-    let total = 0;
-    if (minAlpha < 1) {
+  if (minAlpha >= 1) {
+    // Precompute Marsaglia-Tsang constants once per category instead of per draw.
+    const dArr = new Float64Array(k);
+    const cArr = new Float64Array(k);
+    for (let i = 0; i < k; i++) {
+      const d = (alphaArr[i] as number) - 1 / 3;
+      dArr[i] = d;
+      cArr[i] = 1 / Math.sqrt(9 * d);
+    }
+    for (let s = 0; s < draws; s++) {
+      const base = s * k;
+      let total = 0;
+      for (let i = 0; i < k; i++) {
+        const g = __gammaLargePrecomputed(dArr[i] as number, cArr[i] as number);
+        data[base + i] = g;
+        total += g;
+      }
+      const inv = 1 / total;
+      for (let i = 0; i < k; i++) data[base + i] = (data[base + i] as number) * inv;
+    }
+  } else {
+    const row = new Float64Array(k);
+    for (let s = 0; s < draws; s++) {
+      let total = 0;
       // Gamma(a < 1) draws can underflow to 0: normalize in log space instead.
       let maxLog = -Infinity;
       for (let i = 0; i < k; i++) {
@@ -2463,14 +2511,10 @@ export function dirichlet(
           total += w;
         }
       }
-    } else {
-      for (let i = 0; i < k; i++) {
-        const g = sampleGammaUnit(alphaArr[i] as number);
-        row[i] = g;
-        total += g;
-      }
+      const base = s * k;
+      const inv = 1 / total;
+      for (let i = 0; i < k; i++) data[base + i] = (row[i] as number) * inv;
     }
-    for (let i = 0; i < k; i++) data[s * k + i] = (row[i] as number) / total;
   }
 
   return TensorClass.fromTypedArray({

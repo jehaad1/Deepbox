@@ -10,6 +10,7 @@ import {
   shapeToSize,
   validateShape,
 } from "../../core";
+import { simdArangeF32 } from "../../core/backend/cpu_simd";
 import { __fillNormal, __normalRandom } from "../../random/random";
 
 import { roundToBFloat16, roundToFloat16 } from "./float16";
@@ -752,7 +753,11 @@ export function arange(
     const Ctor = numericDtype === "float32" ? Float32Array : Float64Array;
     assertAllocatable([length], length, Ctor.BYTES_PER_ELEMENT);
     const arr = new Ctor(length);
-    for (let i = 0; i < length; i++) arr[i] = actualStart + i * step;
+    if (arr instanceof Float32Array && length >= 256 && simdArangeF32(arr, actualStart, step)) {
+      // Handled by WASM SIMD
+    } else {
+      for (let i = 0; i < length; i++) arr[i] = actualStart + i * step;
+    }
     data = arr;
   } else if (numericDtype === "int32" || numericDtype === "uint8") {
     const Ctor = numericDtype === "int32" ? Int32Array : Uint8Array;

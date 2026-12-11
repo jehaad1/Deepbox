@@ -676,3 +676,30 @@ export function __gammaLarge(shape: number): number {
     }
   }
 }
+
+/**
+ * Marsaglia-Tsang Gamma(shape, 1) draw using caller-precomputed constants
+ * `d = shape - 1/3` and `c = 1 / Math.sqrt(9 * d)` (avoids repeated `Math.sqrt`
+ * across draws in `dirichlet`).
+ *
+ * @internal
+ */
+export function __gammaLargePrecomputed(d: number, c: number): number {
+  while (true) {
+    let x: number;
+    let v: number;
+    do {
+      x = __normalRandom();
+      v = 1 + c * x;
+    } while (v <= 0);
+    v = v * v * v;
+    const u = __random();
+    const x2 = x * x;
+    if (u < 1 - 0.0331 * x2 * x2) {
+      return d * v;
+    }
+    if (Math.log(u) < 0.5 * x2 + d * (1 - v + Math.log(v))) {
+      return d * v;
+    }
+  }
+}

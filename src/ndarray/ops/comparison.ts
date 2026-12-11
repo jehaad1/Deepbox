@@ -18,7 +18,7 @@ import {
   InvalidParameterError,
   type Shape,
 } from "../../core";
-import { simdClassifyF32 } from "../../core/backend/cpu_simd";
+import { simdClassifyF32, simdCompareF32 } from "../../core/backend/cpu_simd";
 import type { NumericTypedArray } from "../../core/utils/typed_array_access";
 import { isContiguous } from "../tensor/strides";
 import { computeStrides, isBigIntArray, Tensor } from "../tensor/Tensor";
@@ -208,6 +208,9 @@ function runComparison(a: Tensor, b: Tensor, op: CompareOp): Tensor {
     const bArr = readNumericContiguous(b) as NumericTypedArray;
     const n = outSize;
     if (aArr instanceof Float32Array && bArr instanceof Float32Array) {
+      if (n >= 256 && simdCompareF32(op, aArr, bArr, out)) {
+        return result;
+      }
       if (op === "eq") {
         for (let i = 0; i < n; i++) out[i] = (aArr[i] as number) === (bArr[i] as number) ? 1 : 0;
       } else if (op === "neq") {

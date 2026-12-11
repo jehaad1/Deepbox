@@ -35,6 +35,14 @@ import {
   ShapeError,
   shapeToSize,
 } from "../../core";
+import {
+  simdGemmF32NN,
+  simdGemmF32NT,
+  simdGemmF32TN,
+  simdGemmF64NN,
+  simdGemmF64NT,
+  simdGemmF64TN,
+} from "../../core/backend/cpu_simd";
 import { dot } from "../linalg";
 import { readNumbers } from "../ops/_internal";
 import {
@@ -3736,4 +3744,301 @@ export function dropout(input: GradTensor, p = 0.5, training = true): GradTensor
       : dropoutMask(source.shape, p, 1 / (1 - p), dtype, source.device);
   const maskGrad = GradTensor.fromTensor(mask, { requiresGrad: false });
   return source.mul(maskGrad);
+}
+
+/**
+ * Fused CPU float32/float64 linear layer autograd op: `y = x @ W^T + b`.
+ * Replaces 5 separate autograd nodes (`reshape`, `transpose`, `matmul`, `reshape`, `add`)
+ * with 1 node and 1 output allocation.
+ *
+ * @internal
+ */
+export function __fusedLinear(
+  input: GradTensor,
+  weight: GradTensor,
+  bias: GradTensor | undefined,
+  outputShape: readonly number[],
+  batchSize: number,
+  inFeatures: number,
+  outFeatures: number
+): GradTensor | null {
+  const xT = input.tensor;
+  const wT = weight.tensor;
+  const bT = bias?.tensor;
+  const dtype = wT.dtype;
+  if (
+    (dtype !== "float32" && dtype !== "float64") ||
+    xT.dtype !== dtype ||
+    xT.device !== "cpu" ||
+    wT.device !== "cpu" ||
+    xT.offset !== 0 ||
+    wT.offset !== 0 ||
+    !isContiguous(xT.shape, xT.strides) ||
+    !isContiguous(wT.shape, wT.strides)
+  ) {
+    return null;
+  }
+  if (bT && (bT.dtype !== dtype || bT.device !== "cpu" || bT.offset !== 0 || bT.strides[0] !== 1)) {
+    return null;
+  }
+
+  const totalOut = batchSize * outFeatures;
+  let outTensor: Tensor;
+  if (dtype === "float32") {
+    const xArr = xT.data as Float32Array;
+    const wArr = wT.data as Float32Array;
+    const outArr = new Float32Array(totalOut);
+    if (
+      batchSize * inFeatures * outFeatures < 1024 ||
+      !simdGemmF32NT(xArr, 0, wArr, 0, outArr, 0, batchSize, inFeatures, outFeatures)
+    ) {
+      for (let i = 0; i < batchSize; i++) {
+        const xOff = i * inFeatures;
+        const yOff = i * outFeatures;
+        for (let j = 0; j < outFeatures; j++) {
+          const wOff = j * inFeatures;
+          let sum = 0;
+          for (let k = 0; k < inFeatures; k++) {
+            sum += (xArr[xOff + k] as number) * (wArr[wOff + k] as number);
+          }
+          outArr[yOff + j] = sum;
+        }
+      }
+    }
+    if (bT) {
+      const bArr = bT.data as Float32Array;
+      for (let i = 0; i < batchSize; i++) {
+        const yOff = i * outFeatures;
+        for (let j = 0; j < outFeatures; j++) {
+          outArr[yOff + j] = (outArr[yOff + j] as number) + (bArr[j] as number);
+        }
+      }
+    }
+    outTensor = TensorClass.fromTypedArray({
+      data: outArr,
+      shape: outputShape,
+      dtype: "float32",
+      device: "cpu",
+    });
+  } else {
+    const xArr = xT.data as Float64Array;
+    const wArr = wT.data as Float64Array;
+    const outArr = new Float64Array(totalOut);
+    if (
+      batchSize * inFeatures * outFeatures < 1024 ||
+      !simdGemmF64NT(xArr, 0, wArr, 0, outArr, 0, batchSize, inFeatures, outFeatures)
+    ) {
+      for (let i = 0; i < batchSize; i++) {
+        const xOff = i * inFeatures;
+        const yOff = i * outFeatures;
+        for (let j = 0; j < outFeatures; j++) {
+          const wOff = j * inFeatures;
+          let sum = 0;
+          for (let k = 0; k < inFeatures; k++) {
+            sum += (xArr[xOff + k] as number) * (wArr[wOff + k] as number);
+          }
+          outArr[yOff + j] = sum;
+        }
+      }
+    }
+    if (bT) {
+      const bArr = bT.data as Float64Array;
+      for (let i = 0; i < batchSize; i++) {
+        const yOff = i * outFeatures;
+        for (let j = 0; j < outFeatures; j++) {
+          outArr[yOff + j] = (outArr[yOff + j] as number) + (bArr[j] as number);
+        }
+      }
+    }
+    outTensor = TensorClass.fromTypedArray({
+      data: outArr,
+      shape: outputShape,
+      dtype: "float64",
+      device: "cpu",
+    });
+  }
+
+  const requiresGrad =
+    gradEnabled && (input.requiresGrad || weight.requiresGrad || Boolean(bias?.requiresGrad));
+  const prev: GradTensor[] = [];
+  if (requiresGrad) {
+    prev.push(input, weight);
+    if (bias) prev.push(bias);
+  }
+
+  const out = new GradTensor({
+    tensor: outTensor,
+    requiresGrad,
+    prev,
+    backward: () => {
+      if (!requiresGrad) return;
+      const go = out.grad;
+      if (go === null) {
+        throw new DeepboxError("Internal error: missing gradient for linear backward");
+      }
+      const goDense =
+        go.dtype === dtype && go.offset === 0 && isContiguous(go.shape, go.strides)
+          ? go.data
+          : readNumbers(go, "linear.backward");
+      if (dtype === "float32") {
+        const goArr =
+          goDense instanceof Float32Array
+            ? goDense
+            : new Float32Array(goDense as ArrayLike<number>);
+        if (input.requiresGrad) {
+          const wArr = wT.data as Float32Array;
+          const gx = new Float32Array(batchSize * inFeatures);
+          if (
+            batchSize * outFeatures * inFeatures < 1024 ||
+            !simdGemmF32NN(goArr, 0, wArr, 0, gx, 0, batchSize, outFeatures, inFeatures)
+          ) {
+            for (let i = 0; i < batchSize; i++) {
+              const gOff = i * outFeatures;
+              const xOff = i * inFeatures;
+              for (let k = 0; k < outFeatures; k++) {
+                const gik = goArr[gOff + k] as number;
+                const wOff = k * inFeatures;
+                for (let j = 0; j < inFeatures; j++) {
+                  gx[xOff + j] = (gx[xOff + j] as number) + gik * (wArr[wOff + j] as number);
+                }
+              }
+            }
+          }
+          input.accumulateGrad(
+            TensorClass.fromTypedArray({
+              data: gx,
+              shape: xT.shape,
+              dtype: "float32",
+              device: "cpu",
+            })
+          );
+        }
+        if (weight.requiresGrad) {
+          const xArr = xT.data as Float32Array;
+          const gw = new Float32Array(outFeatures * inFeatures);
+          if (
+            outFeatures * batchSize * inFeatures < 1024 ||
+            !simdGemmF32TN(goArr, 0, xArr, 0, gw, 0, outFeatures, batchSize, inFeatures)
+          ) {
+            for (let i = 0; i < batchSize; i++) {
+              const gOff = i * outFeatures;
+              const xOff = i * inFeatures;
+              for (let o = 0; o < outFeatures; o++) {
+                const gio = goArr[gOff + o] as number;
+                const wOff = o * inFeatures;
+                for (let j = 0; j < inFeatures; j++) {
+                  gw[wOff + j] = (gw[wOff + j] as number) + gio * (xArr[xOff + j] as number);
+                }
+              }
+            }
+          }
+          weight.accumulateGrad(
+            TensorClass.fromTypedArray({
+              data: gw,
+              shape: wT.shape,
+              dtype: "float32",
+              device: "cpu",
+            })
+          );
+        }
+        if (bias?.requiresGrad) {
+          const gb = new Float32Array(outFeatures);
+          for (let i = 0; i < batchSize; i++) {
+            const gOff = i * outFeatures;
+            for (let j = 0; j < outFeatures; j++) {
+              gb[j] = (gb[j] as number) + (goArr[gOff + j] as number);
+            }
+          }
+          bias.accumulateGrad(
+            TensorClass.fromTypedArray({
+              data: gb,
+              shape: [outFeatures],
+              dtype: "float32",
+              device: "cpu",
+            })
+          );
+        }
+      } else {
+        const goArr =
+          goDense instanceof Float64Array
+            ? goDense
+            : new Float64Array(goDense as ArrayLike<number>);
+        if (input.requiresGrad) {
+          const wArr = wT.data as Float64Array;
+          const gx = new Float64Array(batchSize * inFeatures);
+          if (
+            batchSize * outFeatures * inFeatures < 1024 ||
+            !simdGemmF64NN(goArr, 0, wArr, 0, gx, 0, batchSize, outFeatures, inFeatures)
+          ) {
+            for (let i = 0; i < batchSize; i++) {
+              const gOff = i * outFeatures;
+              const xOff = i * inFeatures;
+              for (let k = 0; k < outFeatures; k++) {
+                const gik = goArr[gOff + k] as number;
+                const wOff = k * inFeatures;
+                for (let j = 0; j < inFeatures; j++) {
+                  gx[xOff + j] = (gx[xOff + j] as number) + gik * (wArr[wOff + j] as number);
+                }
+              }
+            }
+          }
+          input.accumulateGrad(
+            TensorClass.fromTypedArray({
+              data: gx,
+              shape: xT.shape,
+              dtype: "float64",
+              device: "cpu",
+            })
+          );
+        }
+        if (weight.requiresGrad) {
+          const xArr = xT.data as Float64Array;
+          const gw = new Float64Array(outFeatures * inFeatures);
+          if (
+            outFeatures * batchSize * inFeatures < 1024 ||
+            !simdGemmF64TN(goArr, 0, xArr, 0, gw, 0, outFeatures, batchSize, inFeatures)
+          ) {
+            for (let i = 0; i < batchSize; i++) {
+              const gOff = i * outFeatures;
+              const xOff = i * inFeatures;
+              for (let o = 0; o < outFeatures; o++) {
+                const gio = goArr[gOff + o] as number;
+                const wOff = o * inFeatures;
+                for (let j = 0; j < inFeatures; j++) {
+                  gw[wOff + j] = (gw[wOff + j] as number) + gio * (xArr[xOff + j] as number);
+                }
+              }
+            }
+          }
+          weight.accumulateGrad(
+            TensorClass.fromTypedArray({
+              data: gw,
+              shape: wT.shape,
+              dtype: "float64",
+              device: "cpu",
+            })
+          );
+        }
+        if (bias?.requiresGrad) {
+          const gb = new Float64Array(outFeatures);
+          for (let i = 0; i < batchSize; i++) {
+            const gOff = i * outFeatures;
+            for (let j = 0; j < outFeatures; j++) {
+              gb[j] = (gb[j] as number) + (goArr[gOff + j] as number);
+            }
+          }
+          bias.accumulateGrad(
+            TensorClass.fromTypedArray({
+              data: gb,
+              shape: [outFeatures],
+              dtype: "float64",
+              device: "cpu",
+            })
+          );
+        }
+      }
+    },
+  });
+
+  return out;
 }

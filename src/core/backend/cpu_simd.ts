@@ -80,6 +80,12 @@ interface SimdExports {
   min_f32: RedFn;
   sumsq_centered_f32: (a: number, n: number, mean: number) => number;
   sumsq_f64: RedFn;
+  expm1_f32: UnFn;
+  log1p_f32: UnFn;
+  log_scaled_f32: (a: number, out: number, n: number, scale: number) => void;
+  hyp_f32: (a: number, out: number, n: number, isCosh: number) => void;
+  arange_f32: (out: number, start: number, step: number, n: number) => void;
+  cmp_f32: (a: number, b: number, out: number, n: number, mode: number) => void;
 }
 
 interface SimdState {
@@ -109,7 +115,13 @@ export type SimdUnaryF32Op =
   | "exp"
   | "sigmoid"
   | "tanh"
-  | "log";
+  | "log"
+  | "expm1"
+  | "log1p"
+  | "log2"
+  | "log10"
+  | "sinh"
+  | "cosh";
 
 export type SimdUnaryF64Op = "round" | "floor" | "ceil" | "trunc" | "sqrt" | "abs" | "neg";
 
@@ -189,6 +201,12 @@ function buildState(instance: WebAssembly.Instance): SimdState {
     min_f32: raw["min_f32"] as RedFn,
     sumsq_centered_f32: raw["sumsq_centered_f32"] as SimdExports["sumsq_centered_f32"],
     sumsq_f64: raw["sumsq_f64"] as RedFn,
+    expm1_f32: raw["expm1_f32"] as UnFn,
+    log1p_f32: raw["log1p_f32"] as UnFn,
+    log_scaled_f32: raw["log_scaled_f32"] as SimdExports["log_scaled_f32"],
+    hyp_f32: raw["hyp_f32"] as SimdExports["hyp_f32"],
+    arange_f32: raw["arange_f32"] as SimdExports["arange_f32"],
+    cmp_f32: raw["cmp_f32"] as SimdExports["cmp_f32"],
   };
   return {
     exports,
@@ -673,6 +691,24 @@ export function simdUnaryF32(op: SimdUnaryF32Op, a: Float32Array, out: Float32Ar
     case "log":
       ex.log_f32(0, 0, n);
       break;
+    case "expm1":
+      ex.expm1_f32(0, 0, n);
+      break;
+    case "log1p":
+      ex.log1p_f32(0, 0, n);
+      break;
+    case "log2":
+      ex.log_scaled_f32(0, 0, n, Math.LOG2E);
+      break;
+    case "log10":
+      ex.log_scaled_f32(0, 0, n, Math.LOG10E);
+      break;
+    case "sinh":
+      ex.hyp_f32(0, 0, n, 0);
+      break;
+    case "cosh":
+      ex.hyp_f32(0, 0, n, 1);
+      break;
   }
   out.set(s.f32.subarray(0, n));
   return true;
@@ -811,4 +847,40 @@ export function simdSumSqF64(a: Float64Array): number | null {
   if (!ensureBytes(s, n << 3)) return null;
   s.f64.set(a, 0);
   return s.exports.sumsq_f64(0, n);
+}
+
+/** Fill float32 array with `f32(start + i * step)` using exact f64x2 SIMD arithmetic. */
+export function simdArangeF32(out: Float32Array, start: number, step: number): boolean {
+  const s = getState();
+  if (s === null) return false;
+  const n = out.length;
+  if (!ensureBytes(s, n << 2)) return false;
+  s.exports.arange_f32(0, start, step, n);
+  out.set(s.f32.subarray(0, n));
+  return true;
+}
+
+/** Element-wise float32 comparison (`eq`, `neq`, `gt`, `ge`, `lt`, `le`) into `Uint8Array`. */
+export function simdCompareF32(
+  op: "eq" | "neq" | "gt" | "ge" | "lt" | "le",
+  a: Float32Array,
+  b: Float32Array,
+  out: Uint8Array
+): boolean {
+  const s = getState();
+  if (s === null) return false;
+  const n = a.length;
+  const aBytes = n << 2;
+  const aPtr = 0;
+  const bPtr = align16(aBytes);
+  const outPtr = align16(bPtr + aBytes);
+  const total = outPtr + n + 4;
+  if (!ensureBytes(s, total)) return false;
+  s.f32.set(a, 0);
+  s.f32.set(b, bPtr >> 2);
+  const mode =
+    op === "eq" ? 0 : op === "neq" ? 1 : op === "gt" ? 2 : op === "ge" ? 3 : op === "lt" ? 4 : 5;
+  s.exports.cmp_f32(aPtr, bPtr, outPtr, n, mode);
+  out.set(s.u8.subarray(outPtr, outPtr + n));
+  return true;
 }

@@ -213,7 +213,7 @@ function reluKernel(t: Tensor, name: string, hi: number): Tensor {
   const dtype = toFloatDType(t.dtype);
   const out = allocFloat(dtype, n);
   const src = readNumbers(t, name);
-  if (n >= 1024 && src instanceof Float32Array && out instanceof Float32Array) {
+  if (n >= 256 && src instanceof Float32Array && out instanceof Float32Array) {
     if (hi === Number.POSITIVE_INFINITY && simdUnaryF32("relu", src, out)) {
       return floatResult(out, t.shape, dtype, t.device);
     }
