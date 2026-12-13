@@ -179,7 +179,12 @@ export {
   smoothL1Loss,
   tripletMarginLoss,
 } from "./losses/index";
-export type { ForwardHook, ForwardPreHook } from "./module/Module";
+export type {
+  ForwardHook,
+  ForwardPreHook,
+  LoadSafetensorsOptions,
+  LoadSafetensorsResult,
+} from "./module/Module";
 export { Module } from "./module/Module";
 // Trainer
 export type {

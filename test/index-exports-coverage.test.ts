@@ -42,6 +42,9 @@ describe("Index exports coverage", () => {
     const stats = await import("../src/stats/index");
 
     expect(typeof core.validateShape).toBe("function");
+    expect(typeof core.encodeSafetensors).toBe("function");
+    expect(typeof core.decodeSafetensors).toBe("function");
+    expect(typeof core.readSafetensorsHeader).toBe("function");
     expect(typeof coreConfig.getConfig).toBe("function");
     expect(typeof coreErrors.ShapeError).toBe("function");
     expect(coreTypes.DTYPES.length).toBeGreaterThan(0);
@@ -64,6 +67,10 @@ describe("Index exports coverage", () => {
     expect(typeof mlSvm.LinearSVC).toBe("function");
     expect(typeof mlTree.DecisionTreeClassifier).toBe("function");
     expect(typeof ndarray.tensor).toBe("function");
+    expect(typeof ndarray.toSafetensors).toBe("function");
+    expect(typeof ndarray.fromSafetensors).toBe("function");
+    expect(typeof ndarray.saveSafetensors).toBe("function");
+    expect(typeof ndarray.loadSafetensors).toBe("function");
     expect(typeof ndarrayAutograd.GradTensor).toBe("function");
     expect(typeof ndarrayLinalg.dot).toBe("function");
     expect(typeof ndarrayOps.add).toBe("function");

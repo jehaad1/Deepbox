@@ -20,12 +20,8 @@
  * @see {@link https://deepbox.dev/docs/devices-and-execution | Devices & execution}
  */
 
-import {
-  float16BitsToFloat64,
-  float64ToFloat16Bits,
-  roundToBFloat16,
-} from "../../ndarray/tensor/float16";
 import { DeviceError } from "../errors/index";
+import { float16BitsToFloat64, float64ToFloat16Bits, roundToBFloat16 } from "../utils/float16_bits";
 import type { BackendCapability, BackendInfo } from "./Backend";
 import type {
   BinaryKernelOp,

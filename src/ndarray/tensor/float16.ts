@@ -11,6 +11,14 @@
  */
 
 import { IndexError, InvalidParameterError } from "../../core/errors/index";
+import {
+  bfloat16BitsToFloat64,
+  float16BitsToFloat64,
+  float64ToBFloat16Bits,
+  float64ToFloat16Bits,
+  roundToBFloat16,
+  roundToFloat16,
+} from "../../core/utils/float16_bits";
 
 /**
  * Resolve a TypedArray-style relative bound: truncated, negative values count
@@ -20,117 +28,6 @@ function resolveBound(value: number, length: number): number {
   const v = Math.trunc(value);
   if (Number.isNaN(v)) return 0;
   return v < 0 ? Math.max(0, length + v) : Math.min(v, length);
-}
-
-// ─── IEEE 754 Half-Precision Conversion ──────────────────────────────────────
-
-const FLOAT16_EXPONENT_BIAS = 15;
-const FLOAT16_MANTISSA_BITS = 10;
-
-const float32View = new Float32Array(1);
-const int32View = new Int32Array(float32View.buffer);
-
-/** Round to nearest integer, ties to even (IEEE 754 default rounding). */
-function roundTiesToEven(x: number): number {
-  const fl = Math.floor(x);
-  const diff = x - fl;
-  if (diff > 0.5) return fl + 1;
-  if (diff < 0.5) return fl;
-  return fl % 2 === 0 ? fl : fl + 1;
-}
-
-/**
- * Convert a JavaScript number (float64) to IEEE 754 half-precision (uint16).
- *
- * Handles:
- * - NaN, ±Infinity
- * - Denormalized numbers
- * - Rounding to nearest even
- * - Overflow to Infinity
- * - Underflow to zero
- */
-function float64ToFloat16Bits(value: number): number {
-  if (Number.isNaN(value)) return 0x7e00; // NaN
-  if (value === 0) return Object.is(value, -0) ? 0x8000 : 0;
-  if (!Number.isFinite(value)) return value > 0 ? 0x7c00 : 0xfc00;
-
-  // Convert directly from float64, because rounding through a float32 intermediate
-  // double-rounds (e.g. 65519.999 → f32 65520 → Infinity instead of 65504)
-  // and drops sticky bits for denormals.
-  const sign = value < 0 ? 0x8000 : 0;
-  const abs = Math.abs(value);
-
-  // 65520 is the midpoint between the max half (65504) and 2^16; values at or
-  // above it round to Infinity under round-to-nearest-even.
-  if (abs >= 65520) return sign | 0x7c00;
-
-  if (abs < 2 ** -14) {
-    // Subnormal: value = m * 2^-24 with m in [0, 1024); round m with full
-    // float64 precision so shifted-out (sticky) bits still influence rounding.
-    const m = roundTiesToEven(abs * 2 ** 24);
-    // m === 1024 means it rounded up to the smallest normal (2^-14)
-    return sign | m;
-  }
-
-  // Normal: find the base-2 exponent (guarding against log2 rounding at
-  // power-of-two boundaries), then round the 10-bit mantissa.
-  let e = Math.floor(Math.log2(abs));
-  if (abs / 2 ** e < 1) e--;
-  else if (abs / 2 ** e >= 2) e++;
-  let m = roundTiesToEven((abs / 2 ** e - 1) * 1024);
-  if (m === 1024) {
-    m = 0;
-    e++;
-    if (e > 15) return sign | 0x7c00;
-  }
-  return sign | ((e + FLOAT16_EXPONENT_BIAS) << FLOAT16_MANTISSA_BITS) | m;
-}
-
-/**
- * Convert IEEE 754 half-precision (uint16) to a JavaScript number (float64).
- */
-function float16BitsToFloat64(bits: number): number {
-  const sign = (bits & 0x8000) !== 0 ? -1 : 1;
-  const exponent = (bits >>> FLOAT16_MANTISSA_BITS) & 0x1f;
-  const mantissa = bits & 0x03ff;
-
-  if (exponent === 0x1f) {
-    return mantissa === 0 ? sign * Infinity : NaN;
-  }
-
-  if (exponent === 0) {
-    // Denormalized
-    return sign * 2 ** -14 * (mantissa / 1024);
-  }
-
-  return sign * 2 ** (exponent - FLOAT16_EXPONENT_BIAS) * (1 + mantissa / 1024);
-}
-
-// ─── BFloat16 Conversion ─────────────────────────────────────────────────────
-
-/**
- * Convert a JavaScript number to bfloat16 (truncated float32 upper 16 bits).
- *
- * BFloat16 has the same exponent range as float32 (8 bits) but only 7
- * mantissa bits, making it ideal for deep learning where range matters
- * more than precision.
- */
-function float64ToBFloat16Bits(value: number): number {
-  if (Number.isNaN(value)) return 0x7fc0; // NaN
-  float32View[0] = value;
-  const f32bits = int32View[0]!;
-  // Round to nearest even (add 0x7fff + LSB of result)
-  const roundingBias = ((f32bits >> 16) & 1) + 0x7fff;
-  return (f32bits + roundingBias) >>> 16;
-}
-
-/**
- * Convert bfloat16 bits to a JavaScript number.
- */
-function bfloat16BitsToFloat64(bits: number): number {
-  // BFloat16 is the upper 16 bits of float32
-  int32View[0] = bits << 16;
-  return float32View[0]!;
 }
 
 // ─── Float16Array ───────────────────────────────────────────────────────────────
@@ -539,19 +436,6 @@ export class BFloat16Array {
 }
 
 // ─── Conversion Utilities ────────────────────────────────────────────────────
-
-/**
- * Round a number to the nearest representable IEEE 754 binary16 value
- * (ties to even, overflow to ±Infinity).
- */
-function roundToFloat16(value: number): number {
-  return float16BitsToFloat64(float64ToFloat16Bits(value));
-}
-
-/** Round a number to the nearest representable bfloat16 value (ties to even). */
-function roundToBFloat16(value: number): number {
-  return bfloat16BitsToFloat64(float64ToBFloat16Bits(value));
-}
 
 /**
  * Convert float16 bits to float64, and the reverse (`float64ToFloat16Bits`).

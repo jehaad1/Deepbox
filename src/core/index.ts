@@ -94,6 +94,22 @@ export type {
 export { availableCores, createWorkerPool, TaskTimeoutError, WorkerPool } from "./parallel/index";
 // Serialization
 export type {
+  SafetensorsDecodedTensorRecord,
+  SafetensorsDecodeOptions,
+  SafetensorsDecodeResult,
+  SafetensorsDType,
+  SafetensorsHeader,
+  SafetensorsSupportedDType,
+  SafetensorsTensorInfo,
+  SafetensorsTensorRecord,
+} from "./safetensors";
+export {
+  DEFAULT_SAFETENSORS_MAX_HEADER_SIZE,
+  decodeSafetensors,
+  encodeSafetensors,
+  readSafetensorsHeader,
+} from "./safetensors";
+export type {
   SerializedEstimator,
   SerializedModuleState,
   SerializedPayload,

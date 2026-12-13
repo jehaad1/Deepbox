@@ -219,8 +219,8 @@ if (wasm.info().available) {
 
 | Module | Includes |
 | --- | --- |
-| `deepbox/core` | Types, errors, config, backends, logging, warnings, validation, serialization, worker pool |
-| `deepbox/ndarray` | Tensor creation, 100+ operations, autograd, sparse CSR, FFT, einsum, numerical utilities |
+| `deepbox/core` | Types, errors, config, backends, logging, warnings, validation, serialization (JSON, Safetensors), worker pool |
+| `deepbox/ndarray` | Tensor creation, 100+ operations, autograd, sparse CSR, FFT, einsum, Safetensors I/O, numerical utilities |
 | `deepbox/linalg` | Decompositions, matrix functions, solvers, norms, special matrices |
 | `deepbox/dataframe` | `DataFrame`, `Series`, string and datetime accessors, MultiIndex, Categorical, CSV/JSON methods, Excel/Parquet helpers |
 | `deepbox/stats` | Descriptive stats, correlations, distributions, hypothesis tests, KDE, confidence intervals, power analysis |
