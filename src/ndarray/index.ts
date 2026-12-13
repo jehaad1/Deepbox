@@ -281,8 +281,14 @@ export {
   zeros_like,
   zerosLike,
 } from "./ops/index";
+export type { SafetensorsLoadResult } from "./safetensors";
+export {
+  fromSafetensors,
+  loadSafetensors,
+  saveSafetensors,
+  toSafetensors,
+} from "./safetensors";
 export type { CSRMatrixInit } from "./sparse";
-
 export { CSRMatrix } from "./sparse";
 export { roundToBFloat16, roundToFloat16 } from "./tensor/float16";
 export type {

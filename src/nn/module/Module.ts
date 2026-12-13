@@ -19,6 +19,10 @@ import {
 } from "../../core";
 import { getKernelBackend } from "../../core/backend/registry";
 import type { AnyTensor, GradTensor, Tensor } from "../../ndarray";
+import {
+  fromSafetensors,
+  toSafetensors as serializeTensorsToSafetensors,
+} from "../../ndarray/safetensors";
 import { isContiguous, offsetFromFlatIndex } from "../../ndarray/tensor/strides";
 import { computeStrides } from "../../ndarray/tensor/Tensor";
 
@@ -155,6 +159,61 @@ function writeStateEntry(target: Tensor, entry: StateEntry): void {
     }
   }
 }
+
+/** Write a decoded contiguous CPU tensor into `target` in row-major order. */
+function writeTensorFromSource(target: Tensor, source: Tensor): void {
+  const size = source.size;
+  const srcData = source.data;
+  const dstData = target.data;
+  if (Array.isArray(srcData) || Array.isArray(dstData)) {
+    throw new DTypeError(`Cannot load safetensors into string tensor of dtype '${target.dtype}'`);
+  }
+  const contiguous = isContiguous(target.shape, target.strides);
+  if (contiguous && target.offset === 0 && dstData.length === size && srcData.length === size) {
+    if (dstData instanceof BigInt64Array && srcData instanceof BigInt64Array) {
+      dstData.set(srcData);
+      return;
+    }
+    if (!(dstData instanceof BigInt64Array) && !(srcData instanceof BigInt64Array)) {
+      dstData.set(srcData);
+      return;
+    }
+  }
+  const logicalStrides = computeStrides(target.shape);
+  if (dstData instanceof BigInt64Array && srcData instanceof BigInt64Array) {
+    for (let i = 0; i < size; i++) {
+      const dstOffset = contiguous
+        ? target.offset + i
+        : offsetFromFlatIndex(i, logicalStrides, target.strides, target.offset);
+      dstData[dstOffset] = srcData[source.offset + i] ?? 0n;
+    }
+    return;
+  }
+  const numDst = dstData as Exclude<typeof dstData, BigInt64Array>;
+  const numSrc = srcData as Exclude<typeof srcData, BigInt64Array>;
+  for (let i = 0; i < size; i++) {
+    const dstOffset = contiguous
+      ? target.offset + i
+      : offsetFromFlatIndex(i, logicalStrides, target.strides, target.offset);
+    numDst[dstOffset] = numSrc[source.offset + i] ?? 0;
+  }
+}
+
+/** Options for {@link Module.loadSafetensors}. */
+export type LoadSafetensorsOptions = {
+  /** Require exact key match with module parameters and persistent buffers (default: true). */
+  readonly strict?: boolean;
+  /** Maximum permitted Safetensors header size in bytes. */
+  readonly maxHeaderSize?: number;
+};
+
+/** Result returned by {@link Module.loadSafetensors}. */
+export type LoadSafetensorsResult = {
+  /** Parameter or persistent buffer names expected by the module but absent from the payload. */
+  readonly missingKeys: string[];
+  /** Tensor names present in the payload but not registered on the module. */
+  readonly unexpectedKeys: string[];
+};
 
 /**
  * Hook function called before the forward pass.
@@ -912,6 +971,162 @@ export abstract class Module {
     for (const [target, entry] of writes) {
       writeStateEntry(target, entry);
     }
+  }
+
+  /**
+   * Serialize all module parameters and persistent buffers to Safetensors bytes.
+   *
+   * Parameters shared under multiple names appear under each name, and non-persistent
+   * buffers are excluded, matching {@link Module.stateDict}.
+   *
+   * @param metadata - Optional string-to-string metadata stored under `__metadata__`
+   * @returns Encoded Safetensors binary buffer
+   * @throws {InvalidParameterError} If a parameter and persistent buffer share the same name
+   * @throws {DeviceError} If any tensor resides on a non-host device such as `webgpu`
+   * @throws {DTypeError} If any tensor uses an unsupported dtype
+   *
+   * @example
+   * ```ts
+   * import { Linear } from 'deepbox/nn';
+   *
+   * const layer = new Linear(4, 2);
+   * const bytes = layer.toSafetensors({ format: 'pt' });
+   * const copy = new Linear(4, 2);
+   * copy.loadSafetensors(bytes);
+   * ```
+   */
+  toSafetensors(metadata?: Record<string, string>): Uint8Array {
+    const entries: Record<string, Tensor> = {};
+    for (const [name, param] of this.namedParameters("", true, false)) {
+      entries[name] = param.tensor;
+    }
+    for (const [name, buffer] of this.namedPersistentBuffers()) {
+      if (Object.hasOwn(entries, name)) {
+        throw new InvalidParameterError(
+          `parameter and buffer share duplicate name '${name}'`,
+          "name",
+          name
+        );
+      }
+      entries[name] = buffer;
+    }
+    return serializeTensorsToSafetensors(entries, metadata);
+  }
+
+  /**
+   * Load parameters and persistent buffers from a Safetensors binary buffer.
+   *
+   * Every entry is validated before any tensor is mutated, so a failed load leaves
+   * the module unchanged. Entries for non-persistent buffers are ignored.
+   *
+   * @param bytes - Raw Safetensors bytes
+   * @param options - Optional strictness and header size options
+   * @returns Lists of missing and unexpected keys (non-empty only when `strict: false`)
+   * @throws {InvalidParameterError} If keys mismatch under `strict: true` or options are invalid
+   * @throws {DataValidationError} If the Safetensors buffer fails validation
+   * @throws {DeviceError} If a target tensor lives on a non-host device such as `webgpu`
+   * @throws {ShapeError} If a tensor shape mismatches the target
+   * @throws {DTypeError} If a tensor dtype mismatches the target or is unsupported
+   *
+   * @example
+   * ```ts
+   * import { Linear } from 'deepbox/nn';
+   *
+   * const src = new Linear(3, 2);
+   * const dst = new Linear(3, 2);
+   * const res = dst.loadSafetensors(src.toSafetensors());
+   * console.log(res.missingKeys.length, res.unexpectedKeys.length); // 0 0
+   * ```
+   */
+  loadSafetensors(
+    bytes: Uint8Array | ArrayBuffer,
+    options?: LoadSafetensorsOptions
+  ): LoadSafetensorsResult {
+    const strict = options?.strict ?? true;
+    if (typeof strict !== "boolean") {
+      throw new InvalidParameterError(
+        `strict must be a boolean; received ${String(options?.strict)}`,
+        "strict",
+        options?.strict
+      );
+    }
+
+    const decoded = fromSafetensors(
+      bytes,
+      options?.maxHeaderSize !== undefined ? { maxHeaderSize: options.maxHeaderSize } : undefined
+    );
+    const loadedTensors = decoded.tensors;
+
+    const namedParams = new Map(this.namedParameters("", true, false));
+    const namedBuffs = new Map(this.namedPersistentBuffers());
+    const skipped = this.nonPersistentBufferNames();
+
+    const missingKeys: string[] = [];
+    for (const name of namedParams.keys()) {
+      if (!Object.hasOwn(loadedTensors, name)) {
+        missingKeys.push(name);
+      }
+    }
+    for (const name of namedBuffs.keys()) {
+      if (!Object.hasOwn(loadedTensors, name)) {
+        missingKeys.push(name);
+      }
+    }
+
+    const unexpectedKeys: string[] = [];
+    for (const name of Object.keys(loadedTensors)) {
+      if (!namedParams.has(name) && !namedBuffs.has(name) && !skipped.has(name)) {
+        unexpectedKeys.push(name);
+      }
+    }
+
+    if (strict && (missingKeys.length > 0 || unexpectedKeys.length > 0)) {
+      const parts: string[] = [];
+      if (missingKeys.length > 0) {
+        parts.push(`missing key(s): ${missingKeys.join(", ")}`);
+      }
+      if (unexpectedKeys.length > 0) {
+        parts.push(`unexpected key(s): ${unexpectedKeys.join(", ")}`);
+      }
+      throw new InvalidParameterError(
+        `Error(s) in loadSafetensors: ${parts.join("; ")}`,
+        "bytes",
+        parts.join("; ")
+      );
+    }
+
+    const writes: Array<[Tensor, Tensor]> = [];
+    for (const [name, source] of Object.entries(loadedTensors)) {
+      const param = namedParams.get(name);
+      const buffer = namedBuffs.get(name);
+      const target = param?.tensor ?? buffer;
+      if (!target) continue;
+      const kind = param ? "parameter" : "buffer";
+
+      if (target.isDeviceTensor) {
+        throw new DeviceError(
+          `Cannot load safetensors ${kind} '${name}' onto device '${target.device}'; ` +
+            "move the module to CPU first with `await module.to('cpu')`."
+        );
+      }
+      if (!shapesEqual(target.shape, source.shape)) {
+        throw new ShapeError(
+          `${kind} ${name} shape mismatch: expected [${target.shape.join(", ")}], got [${source.shape.join(", ")}]`
+        );
+      }
+      if (target.dtype !== source.dtype) {
+        throw new DTypeError(
+          `${kind} ${name} dtype mismatch: expected ${target.dtype}, got ${source.dtype}`
+        );
+      }
+      writes.push([target, source]);
+    }
+
+    for (const [target, source] of writes) {
+      writeTensorFromSource(target, source);
+    }
+
+    return { missingKeys, unexpectedKeys };
   }
 
   /**

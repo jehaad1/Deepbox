@@ -375,7 +375,7 @@ This section lists exports that exist in the 1.7.0 barrels. It is still not a re
 - Errors: `DeepboxError`, `BroadcastError`, `ConvergenceError`, `DataValidationError`, `DeviceError`, `DTypeError`, `IndexError`, `InvalidParameterError`, `MemoryError`, `NotFittedError`, `NotImplementedError`, `ShapeError`
 - Backend: `CpuBackend`, `WasmBackend`, `WebGpuBackend`, `registerBackend()`, `unregisterBackend()`, `getBackend()`, `getKernelBackend()`, `getHostAccelerator()`, `isBackendAvailable()`, `isKernelBackend()`, `isHostAcceleratorBackend()`, `listBackends()`, `WGSL_SHADERS`, `WAT_MODULES`, `WASM_BINARIES`
 - Validation and utilities: `checkArray()`, `checkXY()`, `checkIsFitted()`, `validateArray()`, `validateShape()`, `validateDtype()`, `validateDevice()`, `validateInteger()`, `validatePositive()`, `validateNonNegative()`, `validateRange()`, `validateOneOf()`, `shapeToSize()`, `shapesEqual()`, `normalizeAxis()`, `normalizeAxes()`, typed-array access helpers
-- Serialization, logging, warnings, parallelism: `save()`, `load()`, `toJSON()`, `fromJSON()`, `Logger`, `setLogHandler()`, `getLogHandler()`, `warn()`, `filterWarnings()`, `catchWarnings()`, `resetWarnings()`, `setWarningHandler()`, `WorkerPool`, `createWorkerPool()`, `availableCores()`
+- Serialization, logging, warnings, parallelism: `save()`, `load()`, `toJSON()`, `fromJSON()`, `encodeSafetensors()`, `decodeSafetensors()`, `readSafetensorsHeader()`, `Logger`, `setLogHandler()`, `getLogHandler()`, `warn()`, `filterWarnings()`, `catchWarnings()`, `resetWarnings()`, `setWarningHandler()`, `WorkerPool`, `createWorkerPool()`, `availableCores()`
 
 ### `deepbox/ndarray`
 
@@ -394,6 +394,7 @@ This section lists exports that exist in the 1.7.0 barrels. It is still not a re
 - FFT, signal, numerical: `fft`, `ifft`, `fft2`, `ifft2`, `fftn`, `ifftn`, `rfft`, `irfft`, `fftfreq`, `rfftfreq`, `fftshift`, `ifftshift`, `convolve`, `correlate`, `interp`, `trapz`, `gradient`, `diff`, window functions (`hannWindow`, `hammingWindow`, `blackmanWindow`, `bartlettWindow`, `kaiserWindow`)
 - Differentiable building blocks used by `nn`: `im2col`, `col2im`, `logSoftmaxGrad`, `softmaxGrad`, `concatGrad`, `stackGrad`, `varianceGrad`, `dropoutGrad`
 - Sparse: `CSRMatrix`
+- Safetensors I/O: `toSafetensors()`, `fromSafetensors()`, `saveSafetensors()`, `loadSafetensors()`
 
 ### `deepbox/linalg`
 
