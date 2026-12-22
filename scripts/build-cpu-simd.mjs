@@ -2384,7 +2384,8 @@ const WAT = `(module
 
   ;; max_f32 / min_f32 (n >= 1, propagates NaN cleanly!)
   (func (export "max_f32") (param $a i32) (param $n i32) (result f32)
-    (local $i i32) (local $end i32) (local $acc v128) (local $m f32)
+    (local $i i32) (local $end i32) (local $acc v128) (local $acc1 v128)
+    (local $acc2 v128) (local $acc3 v128) (local $m f32)
     (local.set $m (f32.load (local.get $a)))
     (if (i32.lt_u (local.get $n) (i32.const 4))
       (then
@@ -2402,7 +2403,23 @@ const WAT = `(module
       )
     )
     (local.set $acc (v128.load (local.get $a)))
-    (local.set $i (i32.const 16))
+    (local.set $acc1 (local.get $acc))
+    (local.set $acc2 (local.get $acc))
+    (local.set $acc3 (local.get $acc))
+    ;; Four accumulators so the loop is not limited by max latency.
+    (local.set $end (i32.shl (i32.and (local.get $n) (i32.const -16)) (i32.const 2)))
+    (block $d4
+      (loop $l4
+        (br_if $d4 (i32.ge_u (local.get $i) (local.get $end)))
+        (local.set $acc (f32x4.max (local.get $acc) (v128.load (i32.add (local.get $a) (local.get $i)))))
+        (local.set $acc1 (f32x4.max (local.get $acc1) (v128.load offset=16 (i32.add (local.get $a) (local.get $i)))))
+        (local.set $acc2 (f32x4.max (local.get $acc2) (v128.load offset=32 (i32.add (local.get $a) (local.get $i)))))
+        (local.set $acc3 (f32x4.max (local.get $acc3) (v128.load offset=48 (i32.add (local.get $a) (local.get $i)))))
+        (local.set $i (i32.add (local.get $i) (i32.const 64)))
+        (br $l4)
+      )
+    )
+    (local.set $acc (f32x4.max (f32x4.max (local.get $acc) (local.get $acc1)) (f32x4.max (local.get $acc2) (local.get $acc3))))
     (local.set $end (i32.shl (i32.and (local.get $n) (i32.const -4)) (i32.const 2)))
     (block $d
       (loop $l
@@ -2427,7 +2444,8 @@ const WAT = `(module
   )
 
   (func (export "min_f32") (param $a i32) (param $n i32) (result f32)
-    (local $i i32) (local $end i32) (local $acc v128) (local $m f32)
+    (local $i i32) (local $end i32) (local $acc v128) (local $acc1 v128)
+    (local $acc2 v128) (local $acc3 v128) (local $m f32)
     (local.set $m (f32.load (local.get $a)))
     (if (i32.lt_u (local.get $n) (i32.const 4))
       (then
@@ -2445,7 +2463,23 @@ const WAT = `(module
       )
     )
     (local.set $acc (v128.load (local.get $a)))
-    (local.set $i (i32.const 16))
+    (local.set $acc1 (local.get $acc))
+    (local.set $acc2 (local.get $acc))
+    (local.set $acc3 (local.get $acc))
+    ;; Four accumulators so the loop is not limited by min latency.
+    (local.set $end (i32.shl (i32.and (local.get $n) (i32.const -16)) (i32.const 2)))
+    (block $d4
+      (loop $l4
+        (br_if $d4 (i32.ge_u (local.get $i) (local.get $end)))
+        (local.set $acc (f32x4.min (local.get $acc) (v128.load (i32.add (local.get $a) (local.get $i)))))
+        (local.set $acc1 (f32x4.min (local.get $acc1) (v128.load offset=16 (i32.add (local.get $a) (local.get $i)))))
+        (local.set $acc2 (f32x4.min (local.get $acc2) (v128.load offset=32 (i32.add (local.get $a) (local.get $i)))))
+        (local.set $acc3 (f32x4.min (local.get $acc3) (v128.load offset=48 (i32.add (local.get $a) (local.get $i)))))
+        (local.set $i (i32.add (local.get $i) (i32.const 64)))
+        (br $l4)
+      )
+    )
+    (local.set $acc (f32x4.min (f32x4.min (local.get $acc) (local.get $acc1)) (f32x4.min (local.get $acc2) (local.get $acc3))))
     (local.set $end (i32.shl (i32.and (local.get $n) (i32.const -4)) (i32.const 2)))
     (block $d
       (loop $l
