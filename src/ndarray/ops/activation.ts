@@ -230,7 +230,7 @@ function reluKernel(t: Tensor, name: string, hi: number): Tensor {
     } else {
       for (let i = 0; i < n; i++) {
         const x = src[i] as number;
-        out[i] = Number.isNaN(x) ? x : x < 0 ? 0 : x > hi ? hi : x;
+        out[i] = x > hi ? hi : x > 0 ? x : Number.isNaN(x) ? x : 0;
       }
     }
     return floatResult(out, t.shape, dtype, t.device);
