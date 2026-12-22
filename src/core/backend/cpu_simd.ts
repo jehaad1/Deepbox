@@ -7,7 +7,8 @@
  * transcendental kernels, float classification, and reductions.
  *
  * Every function returns `false` or `null` when WebAssembly SIMD is
- * unavailable or an operation exceeds the 1 GiB scratch memory cap, so
+ * unavailable, an operation exceeds the 1 GiB scratch memory cap, or a product
+ * or factorization overflows, so
  * callers fall back transparently to pure TypeScript with identical semantics.
  *
  * @module core/backend
@@ -80,6 +81,8 @@ interface SimdExports {
   classify_f32: (a: number, out: number, n: number, mode: number) => void;
   sum_f32: RedFn;
   sum_f64: RedFn;
+  all_finite_f32: RedFn;
+  all_finite_f64: RedFn;
   max_f32: RedFn;
   min_f32: RedFn;
   sumsq_centered_f32: (a: number, n: number, mean: number) => number;
@@ -201,6 +204,8 @@ function buildState(instance: WebAssembly.Instance): SimdState {
     classify_f32: raw["classify_f32"] as SimdExports["classify_f32"],
     sum_f32: raw["sum_f32"] as RedFn,
     sum_f64: raw["sum_f64"] as RedFn,
+    all_finite_f32: raw["all_finite_f32"] as RedFn,
+    all_finite_f64: raw["all_finite_f64"] as RedFn,
     max_f32: raw["max_f32"] as RedFn,
     min_f32: raw["min_f32"] as RedFn,
     sumsq_centered_f32: raw["sumsq_centered_f32"] as SimdExports["sumsq_centered_f32"],
@@ -337,6 +342,28 @@ function copyF64In(
   }
 }
 
+/**
+ * Whether a product overflowed: the result C holds a NaN or infinity although A and B are finite.
+ *
+ * The float32 kernels accumulate in float32 and the float64 `NT` kernel adds its terms in lane
+ * order, so either can overflow where the TypeScript kernels, which accumulate in float64 in
+ * ascending order, stay finite. The callers then return `false` before writing `out`, and the
+ * TypeScript path computes the result. The inputs are read only when the result is not finite,
+ * and a product with NaN or infinite inputs keeps its SIMD result, because the TypeScript path
+ * would be many times slower and could not make it finite.
+ */
+function productOverflowed(
+  allFinite: RedFn,
+  aPtr: number,
+  aLen: number,
+  bPtr: number,
+  bLen: number,
+  cPtr: number,
+  cLen: number
+): boolean {
+  return allFinite(cPtr, cLen) === 0 && allFinite(aPtr, aLen) !== 0 && allFinite(bPtr, bLen) !== 0;
+}
+
 /** Compute C[m,n] = A[m,k] @ B[k,n] in float32 using WASM SIMD. */
 export function simdGemmF32NN(
   a: Float32Array,
@@ -362,6 +389,7 @@ export function simdGemmF32NN(
   copyF32In(s.f32, aPtr >> 2, a, aOff, aLen);
   copyF32In(s.f32, bPtr >> 2, b, bOff, bLen);
   s.exports.gemm_f32_nn(aPtr, bPtr, cPtr, m, k, n);
+  if (productOverflowed(s.exports.all_finite_f32, aPtr, aLen, bPtr, bLen, cPtr, cLen)) return false;
   out.set(s.f32.subarray(cPtr >> 2, (cPtr >> 2) + cLen), oOff);
   return true;
 }
@@ -391,6 +419,7 @@ export function simdGemmF32NT(
   copyF32In(s.f32, aPtr >> 2, a, aOff, aLen);
   copyF32In(s.f32, bPtr >> 2, b, bOff, bLen);
   s.exports.gemm_f32_nt(aPtr, bPtr, cPtr, m, k, n);
+  if (productOverflowed(s.exports.all_finite_f32, aPtr, aLen, bPtr, bLen, cPtr, cLen)) return false;
   out.set(s.f32.subarray(cPtr >> 2, (cPtr >> 2) + cLen), oOff);
   return true;
 }
@@ -420,6 +449,7 @@ export function simdGemmF32TN(
   copyF32In(s.f32, aPtr >> 2, a, aOff, aLen);
   copyF32In(s.f32, bPtr >> 2, b, bOff, bLen);
   s.exports.gemm_f32_tn(aPtr, bPtr, cPtr, m, k, n);
+  if (productOverflowed(s.exports.all_finite_f32, aPtr, aLen, bPtr, bLen, cPtr, cLen)) return false;
   out.set(s.f32.subarray(cPtr >> 2, (cPtr >> 2) + cLen), oOff);
   return true;
 }
@@ -478,6 +508,7 @@ export function simdGemmF64NT(
   copyF64In(s.f64, aPtr >> 3, a, aOff, aLen);
   copyF64In(s.f64, bPtr >> 3, b, bOff, bLen);
   s.exports.gemm_f64_nt(aPtr, bPtr, cPtr, m, k, n);
+  if (productOverflowed(s.exports.all_finite_f64, aPtr, aLen, bPtr, bLen, cPtr, cLen)) return false;
   out.set(s.f64.subarray(cPtr >> 3, (cPtr >> 3) + cLen), oOff);
   return true;
 }
@@ -561,7 +592,8 @@ export function simdLuSolveF64(
 
 /**
  * Combined square LU factorization + solve (`A @ X = B`) in one WASM memory trip!
- * Returns `+1`/`-1` on success, `0` if singular, or `null` if unavailable.
+ * Returns `+1`/`-1` on success, `0` if singular, or `null` if unavailable or if a pivot is not
+ * finite, so that the caller's TypeScript path reports the overflow.
  */
 export function simdLuFactorSolveF64(
   a: Float64Array,
@@ -583,6 +615,9 @@ export function simdLuFactorSolveF64(
   s.f64.set(a.subarray(0, nn), 0);
   const sign = s.exports.lu_factor_f64(aPtr, pivPtr, n);
   if (sign === 0) return 0;
+  for (let i = 0; i < n; i++) {
+    if (!Number.isFinite(s.f64[i * n + i] as number)) return null;
+  }
   s.f64.set(b.subarray(0, nb), bPtr >> 3);
   s.exports.lu_solve_f64(aPtr, pivPtr, bPtr, xPtr, n, nrhs);
   x.set(s.f64.subarray(xPtr >> 3, (xPtr >> 3) + nb), 0);

@@ -326,6 +326,44 @@ function guardedKernel({ name, params = "", constants, locals, guard, fast, safe
 `;
 }
 
+/**
+ * all_finite_<type>(ptr, n): 1 when none of the n values is NaN or infinite, otherwise 0.
+ * x - x is +0 for a finite x and NaN otherwise, so OR-ing the differences leaves no bit set
+ * exactly when every value is finite, with no risk of overflow.
+ */
+function allFinite(type, shift) {
+  const vec = type === "f32" ? "f32x4" : "f64x2";
+  const at = (offset, op) => `(${op} offset=${offset} (i32.add (local.get $a) (local.get $i)))`;
+  const difference = (offset) =>
+    `(${vec}.sub (local.tee $v ${at(offset, "v128.load")}) (local.get $v))`;
+  return `(func (export "all_finite_${type}") (param $a i32) (param $n i32) (result i32)
+    (local $i i32) (local $end i32) (local $v v128) (local $acc v128) (local $x ${type})
+    (local.set $end (i32.and (i32.shl (local.get $n) (i32.const ${shift})) (i32.const -64)))
+    (block $d
+      (loop $l
+        (br_if $d (i32.ge_u (local.get $i) (local.get $end)))
+        (local.set $acc (v128.or (local.get $acc)
+          (v128.or
+            (v128.or ${difference(0)} ${difference(16)})
+            (v128.or ${difference(32)} ${difference(48)}))))
+        (local.set $i (i32.add (local.get $i) (i32.const 64)))
+        (br $l)
+      )
+    )
+    (local.set $end (i32.shl (local.get $n) (i32.const ${shift})))
+    (block $dt
+      (loop $lt
+        (br_if $dt (i32.ge_u (local.get $i) (local.get $end)))
+        (local.set $x ${at(0, `${type}.load`)})
+        (local.set $acc (v128.or (local.get $acc) (${vec}.splat (${type}.sub (local.get $x) (local.get $x)))))
+        (local.set $i (i32.add (local.get $i) (i32.const ${1 << shift})))
+        (br $lt)
+      )
+    )
+    (i32.eqz (v128.any_true (local.get $acc)))
+  )`;
+}
+
 const absAtMost = (x, limit) => `(f32x4.le (f32x4.abs ${get(x)}) ${get(limit)})`;
 const LIMIT_87 = { limit: f4("87.0") };
 
@@ -2479,6 +2517,10 @@ ${guardedKernel({
     )
     (local.get $s)
   )
+
+  ;; Finiteness checks for the products and their inputs
+  ${allFinite("f32", 2)}
+  ${allFinite("f64", 3)}
 
   ;; sum_f64: returns f64 sum of n float64 values
   (func (export "sum_f64") (param $a i32) (param $n i32) (result f64)

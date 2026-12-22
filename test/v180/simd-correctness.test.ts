@@ -1,7 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { simdSumF64 } from "../../src/core/backend/cpu_simd";
+import {
+  simdGemmF32NN,
+  simdGemmF32NT,
+  simdGemmF32TN,
+  simdGemmF64NT,
+  simdSumF64,
+} from "../../src/core/backend/cpu_simd";
+import { DataValidationError } from "../../src/core/errors";
+import { inv, solve } from "../../src/linalg";
 import {
   cos,
+  dot,
   expm1,
   log1p,
   log2,
@@ -15,7 +24,9 @@ import {
   type Tensor,
   tanh,
   tensor,
+  transpose,
 } from "../../src/ndarray";
+import { Linear } from "../../src/nn";
 
 // Regression tests for results that the SIMD kernels of 1.7.0 got wrong. Expected values come
 // from exact arithmetic or from the float64 Math functions, not from the TypeScript fallback.
@@ -89,5 +100,158 @@ describe("SIMD kernel regressions", () => {
     expect(numbers(log2(tensor(Float32Array.from(twos, (e) => 2 ** e))))).toEqual(twos);
     const tens = Array.from({ length: 280 }, (_, i) => i % 39);
     expect(numbers(log10(tensor(Float32Array.from(tens, (e) => 10 ** e))))).toEqual(tens);
+  });
+
+  it("float32 products do not overflow while the float64 accumulation is finite", () => {
+    const signs = Array.from({ length: 32 }, () =>
+      Array.from({ length: 32 }, (_, j) => (j % 4 < 2 ? 1e20 : -1e20))
+    );
+    const a = tensor(signs, { dtype: "float32" });
+    const b = tensor(
+      signs.map((row) => row.map(() => 3e18)),
+      { dtype: "float32" }
+    );
+    const aT = tensor(
+      signs.map((_, i) => signs.map((row) => row[i] as number)),
+      { dtype: "float32" }
+    );
+    for (const product of [dot(a, b), dot(a, transpose(b)), dot(transpose(aT), b)]) {
+      expect(numbers(product).every((v) => v === 0)).toBe(true);
+    }
+    const layer = new Linear(32, 32, { bias: false });
+    for (const weight of layer.parameters()) {
+      (weight.tensor.data as Float32Array).set(b.data as Float32Array);
+    }
+    expect(numbers(layer.forward(a) as Tensor).every((v) => v === 0)).toBe(true);
+  });
+
+  it("float64 products by a transposed matrix do not overflow in lane order", () => {
+    // Sequentially each row cancels pair by pair. Summed lane by lane it is Infinity - Infinity.
+    const a = tensor(
+      Array.from({ length: 32 }, () =>
+        Array.from({ length: 32 }, (_, j) => (j % 2 === 0 ? 1e308 : -1e308))
+      ),
+      { dtype: "float64" }
+    );
+    const ones = tensor(
+      Array.from({ length: 32 }, () => new Array<number>(32).fill(1)),
+      { dtype: "float64" }
+    );
+    expect(numbers(dot(a, transpose(ones))).every((v) => v === 0)).toBe(true);
+  });
+
+  describe("routing of products that are not finite", () => {
+    const m = 3;
+    const k = 8;
+    // The width moves the affected column through the blocks and the tail of the finiteness check.
+    const widths = [1, 2, 3, 5, 16, 17, 33];
+    // Added in order this column cancels, but float32 sums, or float64 sums per lane, overflow.
+    const column32 = [3e38, 3e38, -3e38, -3e38, 1, 1, 1, 1];
+    const column64 = [1e308, -1e308, 1e308, -1e308, 1, 1, 1, 1];
+
+    /** A is all ones, B is all ones except column `col`. Both can be changed before the product. */
+    const cases = (["NN", "NT", "TN", "NT64"] as const).map((kind) => ({
+      kind,
+      run(
+        width: number,
+        col: number,
+        change: (a: Float32Array | Float64Array, b: Float32Array | Float64Array) => void
+      ) {
+        const wide = kind === "NT64";
+        const make = (length: number) => new (wide ? Float64Array : Float32Array)(length).fill(1);
+        const a = make(m * k);
+        const b = make(k * width);
+        (wide ? column64 : column32).forEach((v, p) => {
+          b[kind === "NN" || kind === "TN" ? p * width + col : col * k + p] = v;
+        });
+        change(a, b);
+        const out = make(m * width);
+        let used: boolean;
+        if (a instanceof Float64Array || b instanceof Float64Array || out instanceof Float64Array) {
+          used = simdGemmF64NT(
+            a as Float64Array,
+            0,
+            b as Float64Array,
+            0,
+            out as Float64Array,
+            0,
+            m,
+            k,
+            width
+          );
+        } else {
+          const gemm = { NN: simdGemmF32NN, NT: simdGemmF32NT, TN: simdGemmF32TN, NT64: null }[
+            kind
+          ];
+          if (gemm === null) throw new Error("NT64 uses float64 arrays");
+          used = gemm(a, 0, b, 0, out, 0, m, k, width);
+        }
+        return { used, out };
+      },
+    }));
+
+    for (const { kind, run } of cases) {
+      it(`${kind}: finite inputs that overflow take the TypeScript path`, () => {
+        for (const width of widths) {
+          for (let col = 0; col < width; col++) {
+            const { used, out } = run(width, col, () => undefined);
+            expect(used).toBe(false);
+            expect(out.every((v) => v === 1)).toBe(true);
+          }
+        }
+      });
+
+      it(`${kind}: a NaN or infinite input keeps the SIMD result`, () => {
+        for (const special of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+          for (const width of widths) {
+            for (let i = 0; i < m * k; i++) {
+              const { used, out } = run(width, width - 1, (a) => {
+                a[i] = special;
+              });
+              expect(used).toBe(true);
+              expect(out.some((v) => !Number.isFinite(v))).toBe(true);
+            }
+            for (let i = 0; i < k * width; i++) {
+              const { used, out } = run(width, width - 1, (_, b) => {
+                b[i] = special;
+              });
+              expect(used).toBe(true);
+              expect(out.some((v) => !Number.isFinite(v))).toBe(true);
+            }
+          }
+        }
+      });
+
+      it(`${kind}: large finite results keep the SIMD path`, () => {
+        // Every value is finite, but their float64 sum is not.
+        const large = kind === "NT64" ? 1e308 : 1e37;
+        const { used, out } = run(33, 0, (a, b) => {
+          a.fill(0);
+          for (let i = 0; i < a.length; i++) a[i] = i % k === 0 || kind === "TN" ? 1 : 0;
+          b.fill(kind === "TN" ? large / k : large);
+        });
+        expect(used).toBe(true);
+        expect(out.every((v) => Math.abs(v / large - 1) < 1e-6)).toBe(true);
+      });
+    }
+  });
+
+  it("inv and solve report overflow during the factorization", () => {
+    const size = 17;
+    // Elimination doubles the last column at every step, past the float64 range.
+    const a = tensor(
+      Array.from({ length: size }, (_, i) =>
+        Array.from({ length: size }, (_, j) =>
+          j === size - 1 ? 1.5e308 : i === j ? 1 : i > j ? -1 : 0
+        )
+      ),
+      { dtype: "float64" }
+    );
+    const b = tensor(new Array<number>(size).fill(1), { dtype: "float64" });
+    const overflow = "overflowed during LU factorization";
+    expect(() => inv(a)).toThrow(DataValidationError);
+    expect(() => inv(a)).toThrow(overflow);
+    expect(() => solve(a, b)).toThrow(overflow);
+    expect(() => solve(a, b.reshape([size, 1]))).toThrow(overflow);
   });
 });
