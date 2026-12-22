@@ -57,11 +57,6 @@ function assertNonNegativeFinite(name: string, value: number): void {
 }
 
 /**
- * Build a `rows x cols` matrix (`cols <= rows`) with orthonormal columns from
- * Gaussian draws, using Gram-Schmidt with one re-orthogonalization pass.
- * The result is column-major: column `j` occupies `[j * rows, (j + 1) * rows)`.
- */
-/**
  * Invert lower-triangular `L` (n x n, row-major) into `Linv` (n x n, row-major).
  * Returns false if any diagonal entry is non-positive or tiny.
  */
@@ -84,10 +79,68 @@ function invertLowerTriangular(L: Float64Array, Linv: Float64Array, n: number): 
   return true;
 }
 
+/** `G = X X^T` for the `n` rows of length `len` in `X`. */
+function gramOfRows(X: Float64Array, G: Float64Array, n: number, len: number): void {
+  if (simdGemmF64NT(X, 0, X, 0, G, 0, n, len, n)) return;
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j <= i; j++) {
+      let sum = 0;
+      for (let k = 0; k < len; k++) {
+        sum += (X[i * len + k] as number) * (X[j * len + k] as number);
+      }
+      G[i * n + j] = sum;
+      G[j * n + i] = sum;
+    }
+  }
+}
+
+/** Lower Cholesky factor of `G` in `L`. Returns false if `G` is not positive definite. */
+function choleskyLower(G: Float64Array, L: Float64Array, n: number): boolean {
+  const failRow = simdCholeskyF64(G, L, n);
+  if (failRow !== null) return failRow === -1;
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j <= i; j++) {
+      let v = G[i * n + j] as number;
+      for (let k = 0; k < j; k++) v -= (L[i * n + k] as number) * (L[j * n + k] as number);
+      if (i === j && !(v > 0)) return false;
+      L[i * n + j] = i === j ? Math.sqrt(v) : v / (L[j * n + j] as number);
+    }
+  }
+  return true;
+}
+
+/** `out = T X` for lower-triangular `T` (n x n) and `X` (n x len). */
+function multiplyLower(
+  T: Float64Array,
+  X: Float64Array,
+  out: Float64Array,
+  n: number,
+  len: number
+): void {
+  if (simdGemmF64NN(T, 0, X, 0, out, 0, n, n, len)) return;
+  out.fill(0);
+  for (let i = 0; i < n; i++) {
+    for (let k = 0; k <= i; k++) {
+      const t = T[i * n + k] as number;
+      for (let j = 0; j < len; j++) {
+        out[i * len + j] = (out[i * len + j] as number) + t * (X[k * len + j] as number);
+      }
+    }
+  }
+}
+
+/**
+ * Build a `rows x cols` matrix (`cols <= rows`) with orthonormal columns from
+ * Gaussian draws. The result is column-major: column `j` occupies
+ * `[j * rows, (j + 1) * rows)`.
+ *
+ * The algorithm depends only on the shape and the draws, never on whether WASM SIMD is
+ * available, so a seed gives the same matrix (up to rounding) in every runtime.
+ */
 function randomOrthonormalColumns(rows: number, cols: number, rng: DatasetRng): Float64Array {
-  // Fast path: 2-pass Cholesky-QR via WASM SIMD BLAS-3 (O(m*k^2) in 2 GEMMs instead of
-  // 2*k rank-1 steps). Gives Haar-distributed orthonormal columns to ~1e-15 precision,
-  // with automatic fallback to Modified Gram-Schmidt if a draw is ill-conditioned.
+  // 2-pass Cholesky-QR (O(m*k^2) in 2 matrix products instead of 2*k rank-1 steps). Gives
+  // Haar-distributed orthonormal columns to ~1e-15 precision. An ill-conditioned draw falls
+  // back to Gram-Schmidt with one re-orthogonalization pass.
   if (cols >= 16 && rows >= cols) {
     const out = new Float64Array(rows * cols);
     rng.fillNormal(out, 0, rows * cols);
@@ -97,19 +150,12 @@ function randomOrthonormalColumns(rows: number, cols: number, rng: DatasetRng): 
     const tmp = new Float64Array(rows * cols);
     let ok = true;
     for (let pass = 0; pass < 2; pass++) {
-      if (!simdGemmF64NT(out, 0, out, 0, G, 0, cols, rows, cols)) {
+      gramOfRows(out, G, cols, rows);
+      if (!choleskyLower(G, L, cols) || !invertLowerTriangular(L, Linv, cols)) {
         ok = false;
         break;
       }
-      const failRow = simdCholeskyF64(G, L, cols);
-      if (failRow !== -1 || !invertLowerTriangular(L, Linv, cols)) {
-        ok = false;
-        break;
-      }
-      if (!simdGemmF64NN(Linv, 0, out, 0, tmp, 0, cols, cols, rows)) {
-        ok = false;
-        break;
-      }
+      multiplyLower(Linv, out, tmp, cols, rows);
       out.set(tmp);
     }
     if (ok) return out;
