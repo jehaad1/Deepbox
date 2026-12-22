@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  simdBinaryF32,
   simdGemmF32NN,
   simdGemmF32NT,
   simdGemmF32TN,
   simdGemmF64NT,
+  simdLuFactorF64,
+  simdMaxF32,
   simdSumF64,
+  simdUnaryF32,
 } from "../../src/core/backend/cpu_simd";
 import { DataValidationError } from "../../src/core/errors";
 import { inv, solve } from "../../src/linalg";
@@ -351,5 +355,18 @@ describe("SIMD kernel regressions", () => {
         }
       }
     }
+  });
+
+  it("reports unavailable for buffers of 2 GiB and more", () => {
+    // Only the length is read before the cap check, so no such buffer is allocated.
+    const huge = (length: number) => ({ length }) as unknown as Float32Array;
+    for (const length of [2 ** 28 + 1, 2 ** 29, 2 ** 30, 2 ** 31, 2 ** 32]) {
+      expect(simdMaxF32(huge(length))).toBeNull();
+      expect(simdUnaryF32("abs", huge(length), huge(length))).toBe(false);
+      expect(simdBinaryF32("add", huge(length), huge(length), huge(length))).toBe(false);
+    }
+    const none = new Float32Array(0);
+    expect(simdGemmF32NN(none, 0, none, 0, none, 0, 2 ** 15, 2 ** 15, 1)).toBe(false);
+    expect(simdLuFactorF64(new Float64Array(0), new Int32Array(0), 2 ** 15)).toBeNull();
   });
 });

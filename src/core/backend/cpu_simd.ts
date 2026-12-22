@@ -284,8 +284,13 @@ function getState(): SimdState | null {
   }
 }
 
+/**
+ * Round a byte count up to a multiple of 16. Sizes are computed with ordinary number
+ * arithmetic, not 32-bit shifts, so requests of 2 GiB and more stay positive and reach the
+ * cap check in {@link ensureBytes}.
+ */
 function align16(bytes: number): number {
-  return (bytes + 15) & ~15;
+  return Math.ceil(bytes / 16) * 16;
 }
 
 function ensureBytes(s: SimdState, bytes: number): boolean {
