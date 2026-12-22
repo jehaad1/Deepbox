@@ -282,6 +282,29 @@ export function isCpuSimdAvailable(): boolean {
   return getState() !== null;
 }
 
+/**
+ * Run `fn` with the accelerator switched off, so every kernel reports "unavailable" and
+ * callers take their TypeScript path. For tests only: no entry point exports it, so the
+ * bundler drops it from the published package. `fn` must be synchronous, because the
+ * accelerator is restored as soon as it returns or throws.
+ *
+ * It clears the cached instance that {@link getState} already checks, so kernels need no
+ * extra test on their hot path.
+ */
+export function withCpuSimdDisabled<T>(fn: () => T): T {
+  getState();
+  const savedState = state;
+  const savedAttempted = initAttempted;
+  state = null;
+  initAttempted = true;
+  try {
+    return fn();
+  } finally {
+    state = savedState;
+    initAttempted = savedAttempted;
+  }
+}
+
 function copyF32In(
   dst: Float32Array,
   dstOff: number,
