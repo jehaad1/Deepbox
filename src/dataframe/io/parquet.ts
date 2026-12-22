@@ -1212,6 +1212,11 @@ const ENCODING_NAMES: Record<number, string> = {
 
 /** Cap on any single decompressed Parquet page (guards against decompression bombs). */
 const MAX_PARQUET_PAGE_BYTES = 256 * 1024 * 1024;
+/**
+ * Cap on the declared row count. V8 cannot append past this array length, so no file with more
+ * rows could be decoded.
+ */
+const MAX_PARQUET_ROWS = 2 ** 27;
 
 function assertValidUncompressedLength(expectedLength: number, what: string): void {
   if (!Number.isSafeInteger(expectedLength) || expectedLength < 0) {
@@ -1907,16 +1912,24 @@ export function readParquet(
     );
   }
 
+  // Runs of nulls take a few bytes for any count, so check the counts before decoding allocates.
+  if (!(numRows <= MAX_PARQUET_ROWS)) {
+    throw new DataValidationError(
+      `readParquet: the file declares ${numRows} rows, more than the ${MAX_PARQUET_ROWS} this reader can return`
+    );
+  }
+
   const columnData: unknown[][] = selected.map(() => []);
   for (const group of meta.rowGroups) {
     for (let s = 0; s < selected.length; s++) {
       const col = schema[selected[s]!]!;
-      const values = decodeColumnChunk(buffer, metaStart, group.chunks[selected[s]!]!, col);
-      if (values.length !== group.numRows) {
+      const chunk = group.chunks[selected[s]!]!;
+      if (col.unsupported === undefined && chunk.numValues !== group.numRows) {
         throw new DataValidationError(
-          `readParquet: column "${col.name}" has ${values.length} values but its row group has ${group.numRows} rows`
+          `readParquet: column "${col.name}" has ${chunk.numValues} values but its row group has ${group.numRows} rows`
         );
       }
+      const values = decodeColumnChunk(buffer, metaStart, chunk, col);
       const target = columnData[s]!;
       for (let i = 0; i < values.length; i++) target.push(values[i]);
     }
