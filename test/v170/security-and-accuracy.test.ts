@@ -76,8 +76,8 @@ describe("Security and accuracy hardening", () => {
     buf.set(new TextEncoder().encode("evil.txt"), 0);
     buf.set(new TextEncoder().encode("-1000\0"), 124);
     buf[156] = 48; // '0' regular file
-    const files = extractTarFiles(buf);
-    expect(files).toEqual([]);
+    // Since 1.8.0 an unreadable size is an error; before, the entry was dropped without notice.
+    expect(() => extractTarFiles(buf)).toThrow(DataValidationError);
   });
 
   it("Kaggle fetch rejects path traversal filenames and non-HTTP apiBaseUrl", async () => {

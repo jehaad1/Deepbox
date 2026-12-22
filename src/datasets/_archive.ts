@@ -7,7 +7,7 @@
  * @see {@link https://deepbox.dev/docs/datasets-builtin | Deepbox documentation}
  */
 
-import { DeepboxError, MemoryError } from "../core/errors";
+import { DataValidationError, DeepboxError, MemoryError } from "../core/errors";
 
 /**
  * Decompress gzip data using DecompressionStream (available in Node 18+ and modern browsers).
@@ -75,8 +75,38 @@ function readTarString(tarData: Uint8Array, start: number, length: number): stri
 }
 
 /**
+ * Read the size field of the tar header at `offset`: octal digits, or the GNU base-256 form
+ * (first byte 0x80) used for sizes that octal cannot hold. An empty field means 0.
+ *
+ * @throws {DataValidationError} If the field holds anything else, including a negative size
+ */
+function readTarSize(tarData: Uint8Array, offset: number, name: string): number {
+  const start = offset + 124;
+  let size = Number.NaN;
+  if (tarData[start] === 0x80) {
+    size = 0;
+    for (let i = start + 1; i < start + 12; i++) size = size * 256 + (tarData[i] as number);
+  } else {
+    const text = readTarString(tarData, start, 12).trim();
+    if (/^[0-7]*$/.test(text)) size = text === "" ? 0 : Number.parseInt(text, 8);
+  }
+  if (!Number.isSafeInteger(size)) {
+    throw new DataValidationError(`Tar entry "${name}" has an invalid size field`);
+  }
+  return size;
+}
+
+/** Whether entries of this type (hard link to FIFO, '1' to '6') carry no data block. */
+function isTarTypeWithoutData(typeFlag: number): boolean {
+  return typeFlag >= 49 && typeFlag <= 54;
+}
+
+/**
  * Minimal tar file extraction (ustar format). File contents are returned as
- * views into `tarData`, not copies.
+ * views into `tarData`, not copies. Empty files, folders and links are left out.
+ *
+ * @throws {DataValidationError} If the archive ends inside a header or an entry, or a header has
+ *   an unreadable size
  */
 export function extractTarFiles(tarData: Uint8Array): { name: string; data: Uint8Array }[] {
   const files: { name: string; data: Uint8Array }[] = [];
@@ -112,37 +142,32 @@ export function extractTarFiles(tarData: Uint8Array): { name: string; data: Uint
       pendingName = undefined;
     }
 
-    // File size (octal, bytes 124-135). Reject negative or non-octal values so a
-    // malformed header cannot rewind `offset` and stall the reader.
-    let sizeStr = "";
-    for (let i = 124; i < 136; i++) {
-      const ch = tarData[offset + i] ?? 0;
-      if (ch === 0) break;
-      if (ch === 32) {
-        if (sizeStr.length > 0) break;
-        continue;
-      }
-      sizeStr += String.fromCharCode(ch);
-    }
-    const fileSize = /^[0-7]+$/.test(sizeStr) ? parseInt(sizeStr, 8) : 0;
-    if (!Number.isSafeInteger(fileSize) || fileSize < 0) break;
+    // An unreadable size is an error: the position of every later entry depends on it.
+    const fileSize = readTarSize(tarData, offset, name);
 
     // Type flag (byte 156)
     const typeFlag = tarData[offset + 156] ?? 0;
 
     offset += 512; // Move past header
 
-    if (typeFlag === 76 && offset + fileSize <= tarData.length) {
+    if (offset + fileSize > tarData.length && !isTarTypeWithoutData(typeFlag)) {
+      throw new DataValidationError(
+        `Tar archive is truncated: entry "${name}" needs ${fileSize} bytes but only ` +
+          `${tarData.length - offset} remain`
+      );
+    }
+
+    if (typeFlag === 76) {
       // GNU long name: the data block holds the path of the next entry.
       pendingName = readTarString(tarData, offset, fileSize);
-    } else if (typeFlag === 120 && offset + fileSize <= tarData.length) {
+    } else if (typeFlag === 120) {
       // pax extended header: "<length> path=<value>\n" records.
       const text = readTarString(tarData, offset, fileSize);
       const match = /(?:^|\n)\d+ path=([^\n]*)/.exec(text);
       if (match?.[1] !== undefined) pendingName = match[1];
     } else if (typeFlag === 48 || typeFlag === 0) {
       // Regular file ('0' or null)
-      if (fileSize > 0 && offset + fileSize <= tarData.length) {
+      if (fileSize > 0) {
         files.push({
           name,
           data: tarData.subarray(offset, offset + fileSize),
@@ -152,6 +177,10 @@ export function extractTarFiles(tarData: Uint8Array): { name: string; data: Uint
 
     // Move past file data (padded to 512 bytes)
     offset += Math.ceil(fileSize / 512) * 512;
+  }
+
+  if (offset + 512 > tarData.length && tarData.subarray(offset).some((byte) => byte !== 0)) {
+    throw new DataValidationError("Tar archive is truncated: it ends inside an entry header");
   }
 
   return files;
