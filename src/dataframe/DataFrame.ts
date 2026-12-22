@@ -1,5 +1,6 @@
 import { type Axis, normalizeAxis } from "../core";
 import { DataValidationError, IndexError, InvalidParameterError } from "../core/errors/index";
+import { fetchText, validateDownloadLimits } from "../core/utils/fetch";
 import { reshape, type Tensor, tensor } from "../ndarray/index";
 import { Generator } from "../random/Generator";
 import { __random, __randomBelow } from "../random/random";
@@ -2948,8 +2949,23 @@ export class DataFrame {
   /**
    * Read CSV file - environment-aware (Node.js fs or browser fetch).
    * Time complexity: O(n) for file read + O(m) for parsing.
+   *
+   * Without a Node.js file system `path` is fetched as a URL. The response is then limited in size
+   * and time, so a wrong or hostile address cannot fill memory or wait forever.
+   *
+   * @param path - File path, or a URL where there is no Node.js file system
+   * @param options - Parsing options of {@link DataFrame.fromCsvString} and the limits below
+   * @param options.maxBytes - Largest response accepted, in bytes (default: 1 GB). Not used for files.
+   * @param options.timeout - Time limit for the request in milliseconds (default: 600 000; `0`
+   *   disables it). Not used for files.
+   * @throws {InvalidParameterError} If an option is invalid
+   * @throws {DataValidationError} If the file or URL cannot be read, exceeds a limit, or is malformed
    */
-  static async readCsv(path: string, options: CsvReadOptions = {}): Promise<DataFrame> {
+  static async readCsv(
+    path: string,
+    options: CsvReadOptions & { readonly maxBytes?: number; readonly timeout?: number } = {}
+  ): Promise<DataFrame> {
+    validateDownloadLimits(options);
     let csvString: string;
 
     if (typeof process !== "undefined" && process.versions?.node) {
@@ -2963,11 +2979,7 @@ export class DataFrame {
       }
     } else if (typeof fetch !== "undefined") {
       try {
-        const response = await fetch(path);
-        if (!response.ok) {
-          throw new DataValidationError(`HTTP ${response.status}: ${response.statusText}`);
-        }
-        csvString = await response.text();
+        csvString = await fetchText(path, options);
       } catch (error) {
         throw new DataValidationError(
           `Failed to fetch CSV: ${error instanceof Error ? error.message : String(error)}`
@@ -3203,8 +3215,22 @@ export class DataFrame {
   /**
    * Read JSON file - environment-aware.
    * Time complexity: O(n) for file read + O(m) for parsing.
+   *
+   * Without a Node.js file system `path` is fetched as a URL. The response is then limited in size
+   * and time, so a wrong or hostile address cannot fill memory or wait forever.
+   *
+   * @param path - File path, or a URL where there is no Node.js file system
+   * @param options.maxBytes - Largest response accepted, in bytes (default: 1 GB). Not used for files.
+   * @param options.timeout - Time limit for the request in milliseconds (default: 600 000; `0`
+   *   disables it). Not used for files.
+   * @throws {InvalidParameterError} If an option is invalid
+   * @throws {DataValidationError} If the file or URL cannot be read, exceeds a limit, or is malformed
    */
-  static async readJson(path: string): Promise<DataFrame> {
+  static async readJson(
+    path: string,
+    options: { readonly maxBytes?: number; readonly timeout?: number } = {}
+  ): Promise<DataFrame> {
+    validateDownloadLimits(options);
     let jsonString: string;
 
     if (typeof process !== "undefined" && process.versions?.node) {
@@ -3218,11 +3244,7 @@ export class DataFrame {
       }
     } else if (typeof fetch !== "undefined") {
       try {
-        const response = await fetch(path);
-        if (!response.ok) {
-          throw new DataValidationError(`HTTP ${response.status}: ${response.statusText}`);
-        }
-        jsonString = await response.text();
+        jsonString = await fetchText(path, options);
       } catch (error) {
         throw new DataValidationError(
           `Failed to fetch JSON: ${error instanceof Error ? error.message : String(error)}`

@@ -16,6 +16,7 @@ import { decompressGzip, extractTarFiles } from "./_archive";
 import {
   DEFAULT_ARCHIVE_TIMEOUT_MS,
   DEFAULT_MAX_DECOMPRESSED_BYTES,
+  DEFAULT_TEXT_MAX_BYTES,
   DEFAULT_TIMEOUT_MS,
   downloadBytes,
   validateChecksum,
@@ -68,7 +69,8 @@ export type TextFetchOptions = {
   readonly timeout?: number;
   /**
    * Largest archive download accepted, in bytes. A larger response is rejected before it is held
-   * in memory. Default: 512 MB. Applies to the archive, not to a `baseUrl` JSON mirror.
+   * in memory. Default: 512 MB. A `baseUrl` JSON mirror is not held to a smaller value: it may
+   * always be up to 1 GB, and a larger `maxBytes` raises that limit.
    */
   readonly maxBytes?: number;
   /**
@@ -87,8 +89,6 @@ export type TextFetchOptions = {
 const NEWSGROUPS_ARCHIVE_URL = "https://ndownloader.figshare.com/files/5975967";
 /** The Stanford large movie review archive. */
 const IMDB_ARCHIVE_URL = "https://ai.stanford.edu/~amaas/data/sentiment/aclImdb_v1.tar.gz";
-/** Largest delay (about 24.8 days) that timers accept without overflowing. */
-const MAX_TIMEOUT_MS = 2_147_483_647;
 const SUBSETS: readonly string[] = ["train", "test", "all"];
 
 const NEWSGROUP_CATEGORIES: readonly string[] = [
@@ -172,14 +172,20 @@ type TextJson = {
  */
 async function fetchTextJson(
   url: string,
-  timeoutMs: number,
+  options: TextFetchOptions,
   nClasses: number | undefined
 ): Promise<TextJson> {
-  const resp = await fetch(url, timeoutSignal(timeoutMs));
-  if (!resp.ok) {
-    throw new DeepboxError(`HTTP ${resp.status} ${resp.statusText}`.trim());
-  }
-  const json = (await resp.json()) as Partial<TextJson> | null;
+  const bytes = await downloadBytes(
+    url,
+    url,
+    {
+      timeout: options.timeout,
+      defaultTimeout: DEFAULT_TIMEOUT_MS,
+      maxBytes: Math.max(options.maxBytes ?? 0, DEFAULT_TEXT_MAX_BYTES),
+    },
+    (status, statusText) => `HTTP ${status} ${statusText}`.trim()
+  );
+  const json = JSON.parse(new TextDecoder().decode(bytes)) as Partial<TextJson> | null;
   if (json === null || typeof json !== "object") {
     throw new DataValidationError("response is not a JSON object");
   }
@@ -214,15 +220,6 @@ async function fetchTextJson(
     }
   }
   return json as TextJson;
-}
-
-function timeoutSignal(timeoutMs: number): { signal?: AbortSignal } {
-  const init: { signal?: AbortSignal } = {};
-  if (timeoutMs > 0 && typeof AbortSignal.timeout === "function") {
-    // AbortSignal.timeout only accepts integers up to 2^32 - 1 in some runtimes.
-    init.signal = AbortSignal.timeout(Math.min(Math.ceil(timeoutMs), MAX_TIMEOUT_MS));
-  }
-  return init;
 }
 
 /** Download a `.tar.gz` archive and return the unpacked tar entries. */
@@ -448,10 +445,7 @@ export async function fetch20Newsgroups(options: TextFetchOptions = {}): Promise
   try {
     let parsed: ParsedText;
     if (useJson) {
-      const json = takeFirst(
-        await fetchTextJson(url, options.timeout ?? DEFAULT_TIMEOUT_MS, undefined),
-        options.maxSamples
-      );
+      const json = takeFirst(await fetchTextJson(url, options, undefined), options.maxSamples);
       parsed = {
         data: json.data,
         target: json.target,
@@ -557,7 +551,7 @@ export async function fetchIMDB(options: TextFetchOptions = {}): Promise<TextDat
     let parsed: ParsedText;
     if (useJson) {
       const json = takeFirst(
-        await fetchTextJson(url, options.timeout ?? DEFAULT_TIMEOUT_MS, IMDB_CLASSES.length),
+        await fetchTextJson(url, options, IMDB_CLASSES.length),
         options.maxSamples
       );
       parsed = { data: json.data, target: json.target, classNames: [...IMDB_CLASSES] };
