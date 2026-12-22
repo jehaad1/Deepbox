@@ -225,7 +225,8 @@ function parseRecords(text: string, separator: string): CSVRecord[] {
   return records;
 }
 
-const DECIMAL_NUMBER = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+// Each digit can match in one way only, so a long run of digits before text fails in linear time.
+const DECIMAL_NUMBER = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 function parseCell(cell: string, line: number, column: number): number {
   if (cell === "") {

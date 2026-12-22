@@ -683,12 +683,14 @@ function resolveSheetXml(zip: ZipArchive, sheet?: string | number): Uint8Array |
 
 /** Zero-based index of the last row of a range reference such as "A1:C7", or -1 when invalid. */
 function lastRowOfRange(ref: string): number {
-  const last = ref.split(":").pop() ?? "";
-  const match = /(\d+)$/.exec(last);
-  return match ? parseInt(match[1]!, 10) - 1 : -1;
+  // Scanned from the end: an unanchored `\d+$` would rescan a long digit run from every digit.
+  let start = ref.length;
+  while (start > 0 && ref.charCodeAt(start - 1) >= 48 && ref.charCodeAt(start - 1) <= 57) start--;
+  return start < ref.length ? parseInt(ref.slice(start), 10) - 1 : -1;
 }
 
-const NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+// Each digit can match in one way only, so a long run of digits before text fails in linear time.
+const NUMBER_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 function parseCellValue(
   type: string | undefined,

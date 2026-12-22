@@ -214,7 +214,7 @@ export function normalizeColor(c: Color | undefined, fallback: Color): Color {
   return `#${r}${g}${b}${a}`;
 }
 
-const NUMBER_TOKEN = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/;
+const NUMBER_TOKEN = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/;
 
 /** Parses "12", "12.5" or "50%"; percentages are scaled so 100% equals `percentBase`. */
 function parseComponent(token: string, percentBase: number): number | null {
@@ -261,10 +261,13 @@ const clampByte = (value: number): number => Math.min(255, Math.max(0, Math.roun
 const clampUnit = (value: number): number => Math.min(1, Math.max(0, value));
 
 function parseFunctional(s: string): RGBA | null {
-  const m = s.match(/^(rgba?|hsla?)\(\s*([^()]*?)\s*\)$/);
+  const m = s.match(/^(rgba?|hsla?)\(([^()]*)\)$/);
   if (!m) return null;
   const kind = m[1] ?? "";
-  const args = (m[2] ?? "").split(/\s*[,/]\s*|\s+/).filter((a) => a.length > 0);
+  const args = (m[2] ?? "")
+    .trim()
+    .split(/\s*[,/]\s*|\s+/)
+    .filter((a) => a.length > 0);
   if (args.length !== 3 && args.length !== 4) return null;
 
   let alpha = 1;

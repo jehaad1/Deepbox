@@ -126,8 +126,11 @@ type AstypeDtype = "number" | "string" | "boolean";
 /** Options of `DataFrame.astype`. */
 type AstypeOptions = { readonly errors?: "raise" | "coerce" };
 
-/** Decimal numbers accepted by `astype("number")`: no hex, octal or binary forms. */
-const DECIMAL_NUMBER = /^[+-]?(?:(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?|Infinity)$/;
+/**
+ * Decimal numbers accepted by `astype("number")`: no hex, octal or binary forms. Each digit can
+ * match in one way only, so a long run of digits followed by text fails in linear time.
+ */
+const DECIMAL_NUMBER = /^[+-]?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|Infinity)$/;
 
 /**
  * Normalize a join key option (a column name or an array of names) to a list.
