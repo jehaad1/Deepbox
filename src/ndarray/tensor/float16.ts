@@ -109,7 +109,7 @@ function float16BitsToFloat64(bits: number): number {
 // ─── BFloat16 Conversion ─────────────────────────────────────────────────────
 
 /**
- * Convert a JavaScript number to bfloat16 (truncated float32 upper 16 bits).
+ * Convert a JavaScript number to bfloat16 (float32 upper 16 bits), rounding to nearest even.
  *
  * BFloat16 has the same exponent range as float32 (8 bits) but only 7
  * mantissa bits, making it ideal for deep learning where range matters
@@ -119,9 +119,15 @@ function float64ToBFloat16Bits(value: number): number {
   if (Number.isNaN(value)) return 0x7fc0; // NaN
   float32View[0] = value;
   const f32bits = int32View[0]!;
-  // Round to nearest even (add 0x7fff + LSB of result)
-  const roundingBias = ((f32bits >> 16) & 1) + 0x7fff;
-  return (f32bits + roundingBias) >>> 16;
+  const bits = f32bits >>> 16;
+  const dropped = f32bits & 0xffff;
+  if (dropped !== 0x8000) return dropped > 0x8000 ? bits + 1 : bits;
+  // The float32 value is halfway between two bfloat16 values. Storing it as float32 may
+  // already have rounded the input onto that midpoint, so compare with the original first.
+  const stored = Math.abs(float32View[0]!);
+  const original = Math.abs(value);
+  if (original !== stored) return original > stored ? bits + 1 : bits;
+  return bits + (bits & 1);
 }
 
 /**
