@@ -5985,6 +5985,12 @@ export class DataFrame {
         quote = ch;
         continue;
       }
+      // A connector starts at the first space of a run or at the symbol itself. Trying the
+      // later spaces of a run cannot match and would make long runs quadratic.
+      const isSpace = /\s/.test(ch);
+      if (isSpace ? i > start && /\s/.test(expr[i - 1] as string) : ch !== "&" && ch !== "|") {
+        continue;
+      }
       connectorRe.lastIndex = i;
       const m = connectorRe.exec(expr);
       if (m) {
@@ -6037,7 +6043,7 @@ export class DataFrame {
 
     const tests: Test[] = parts.map((part) => {
       const t = part.trim();
-      const match = t.match(/^(`[^`]+`|\w+)\s*(==|!=|>=|<=|>|<)\s*(.+)$/);
+      const match = t.match(/^(`[^`]+`|\w+)\s*(==|!=|>=|<=|>|<)\s*(\S.*)$/);
       if (!match) {
         throw new InvalidParameterError(`Invalid query expression: '${t}'`, "expr", expr);
       }
@@ -6642,7 +6648,7 @@ export class DataFrame {
     // The `=` must be a lone assignment, NOT part of ==, >=, <=, or !=, the
     // negative lookahead/lookbehind prevents `eval("a == 3")` from being
     // parsed as `a = (= 3)` and silently overwriting column `a`.
-    const assignMatch = trimmed.match(/^([a-zA-Z_]\w*)\s*(?<![=<>!])=(?!=)\s*(.+)$/);
+    const assignMatch = trimmed.match(/^([a-zA-Z_]\w*)\s*(?<![=<>!])=(?!=)\s*(\S.*)$/);
     if (assignMatch) {
       const newColName = assignMatch[1]!;
       const rhsExpr = assignMatch[2]!;
