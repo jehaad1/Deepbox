@@ -56,7 +56,8 @@ function contiguousSum(raw: NumericTypedArray, off: number, n: number): number {
     if (n >= 512) {
       const sub = off === 0 && raw.length === n ? raw : raw.subarray(off, off + n);
       const s = simdSumF32(sub);
-      if (s !== null) return s;
+      // The loops below start at +0, so a sum of negative zeros is +0 here too.
+      if (s !== null) return s + 0;
     }
     for (let start = 0; start < n; start += SUM_BLOCK) {
       const end = Math.min(n, start + SUM_BLOCK);

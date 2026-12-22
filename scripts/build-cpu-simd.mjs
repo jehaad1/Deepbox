@@ -187,6 +187,148 @@ function unF64(name, simdOp, scalarOp) {
   )`;
 }
 
+// Helpers for the transcendental f32x4 kernels. Each kernel keeps its constants in locals, set
+// once before the loop, because V8 builds a splat constant again at every use.
+const get = (name) => `(local.get $${name})`;
+const set = (name, value) => `(local.set $${name} ${value})`;
+const f4 = (value) => `(f32x4.splat (f32.const ${value}))`;
+const i4 = (value) => `(i32x4.splat (i32.const ${value}))`;
+const add = (a, b) => `(f32x4.add ${a} ${b})`;
+const sub = (a, b) => `(f32x4.sub ${a} ${b})`;
+const mul = (a, b) => `(f32x4.mul ${a} ${b})`;
+const div = (a, b) => `(f32x4.div ${a} ${b})`;
+const orSign = (value, x) => `(v128.or ${value} (v128.and ${get(x)} ${get("signBit")}))`;
+const declare = (names) => names.map((name) => `(local $${name} v128)`).join(" ");
+const init = (constants) =>
+  Object.entries(constants)
+    .map(([name, value]) => set(name, value))
+    .join("\n    ");
+/** Polynomial in `x` with the named coefficients, lowest order first. */
+const poly = (x, names) =>
+  names
+    .slice(0, -1)
+    .reduceRight((sum, name) => add(get(name), mul(get(x), sum)), get(names.at(-1)));
+
+// exp(x) = 2^k * exp(r) with |r| <= ln(2) / 2. Uses the locals k and r.
+const EXP_REDUCTION = {
+  log2e: f4("1.4426950408889634"),
+  ln2Hi: f4("0.693145751953125"),
+  ln2Lo: f4("1.428606765330187e-6"),
+  bias: i4(127),
+  one: f4("1.0"),
+  e2: f4("0.5"),
+  e3: f4("0.16666667"),
+  e4: f4("0.041666668"),
+  e5: f4("0.008333334"),
+  e6: f4("0.0013888889"),
+};
+const reduceExp = (x) => `${set("k", `(f32x4.nearest ${mul(x, get("log2e"))})`)}
+    ${set("r", sub(sub(x, mul(get("k"), get("ln2Hi"))), mul(get("k"), get("ln2Lo"))))}`;
+const POW2K = `(i32x4.shl (i32x4.add (i32x4.trunc_sat_f32x4_s ${get("k")}) ${get("bias")}) (i32.const 23))`;
+
+/** Set the local e to exp(x) for |x| <= 87. */
+const setExp = (x) => `${reduceExp(x)}
+    ${set("e", mul(poly("r", ["one", "one", "e2", "e3", "e4", "e5", "e6"]), POW2K))}`;
+
+/**
+ * Set the local t to exp(x) - 1 for |x| <= 87, as 2^k * (exp(r) - 1) + (2^k - 1), which has no
+ * cancellation for small x. Also uses the local e.
+ */
+const EXPM1_CONSTANTS = { ...EXP_REDUCTION, e7: f4("1.984127e-4") };
+const setExpm1 = (x) => `${reduceExp(x)}
+    ${set("t", add(get("r"), mul(mul(get("r"), get("r")), poly("r", ["e2", "e3", "e4", "e5", "e6", "e7"]))))}
+    ${set("e", POW2K)}
+    ${set("t", add(mul(get("e"), get("t")), sub(get("e"), get("one"))))}`;
+
+/**
+ * log_b(x) for positive normal x, from x = 2^e * m with m in [sqrt(0.5), sqrt(2)) and the artanh
+ * series of ln(m). hi + lo is log_b(2), with hi short enough that e * hi is exact, and scale is
+ * log_b(e), left out for the natural logarithm. Powers of two are therefore exact for base 2.
+ * Uses the locals adj, m, t and t2.
+ */
+const LOG_CONSTANTS = {
+  rootHalf: i4("0x3f3504f3"),
+  mantissa: i4("0x007fffff"),
+  one: f4("1.0"),
+  l1: f4("0.33333334"),
+  l2: f4("0.2"),
+  l3: f4("0.14285715"),
+  l4: f4("0.11111111"),
+};
+const LOG_LOCALS = ["adj", "m", "t", "t2"];
+const logOf = (x, hi, lo, scale) => {
+  const series = mul(add(get("t"), get("t")), poly("t2", ["one", "l1", "l2", "l3", "l4"]));
+  return {
+    steps: `${set("adj", `(i32x4.sub ${x} ${get("rootHalf")})`)}
+    ${set("m", `(i32x4.add (v128.and ${get("adj")} ${get("mantissa")}) ${get("rootHalf")})`)}
+    ${set("t", div(sub(get("m"), get("one")), add(get("m"), get("one"))))}
+    ${set("t2", mul(get("t"), get("t")))}
+    ${set("adj", `(f32x4.convert_i32x4_s (i32x4.shr_s ${get("adj")} (i32.const 23)))`)}`,
+    value: add(
+      mul(get("adj"), get(hi)),
+      add(mul(get("adj"), get(lo)), scale === undefined ? series : mul(series, get(scale)))
+    ),
+  };
+};
+
+const LN2 = { hi: f4("0.693145751953125"), lo: f4("1.428606765330187e-6") };
+const SIGN_BIT = { signBit: i4("0x80000000") };
+const LOG1P = {
+  steps: `${logOf(get("u"), "hi", "lo").steps}
+    ${set("b", sub(get("u"), get("one")))}`,
+  value: orSign(
+    add(
+      logOf(get("u"), "hi", "lo").value,
+      div(add(sub(get("one"), sub(get("u"), get("b"))), sub(get("x"), get("b"))), get("u"))
+    ),
+    "x"
+  ),
+};
+
+/**
+ * Guarded unary f32x4 kernel: `fast` runs on four values when `guard` holds for all of them,
+ * otherwise `safe` runs on each. `fast.value` may read `x` and every local set by `fast.steps`.
+ */
+function guardedKernel({ name, params = "", constants, locals, guard, fast, safe }) {
+  const lane = (offset) =>
+    `(f32.store offset=${offset} (i32.add (local.get $out) (local.get $i)) ${safe(`(f32.load offset=${offset} (i32.add (local.get $a) (local.get $i)))`)})`;
+  return `  (func (export "${name}") (param $a i32) (param $out i32) (param $n i32) ${params}
+    (local $i i32) (local $end i32) (local $x v128) ${declare([...locals, ...Object.keys(constants)])}
+    ${init(constants)}
+    (local.set $end (i32.shl (i32.and (local.get $n) (i32.const -4)) (i32.const 2)))
+    (block $d
+      (loop $l
+        (br_if $d (i32.ge_u (local.get $i) (local.get $end)))
+        (local.set $x (v128.load (i32.add (local.get $a) (local.get $i))))
+        (if (i32x4.all_true ${guard})
+          (then
+            ${fast.steps}
+            (v128.store (i32.add (local.get $out) (local.get $i)) ${fast.value})
+          )
+          (else
+            ${[0, 4, 8, 12].map(lane).join("\n            ")}
+          )
+        )
+        (local.set $i (i32.add (local.get $i) (i32.const 16)))
+        (br $l)
+      )
+    )
+    (local.set $end (i32.shl (local.get $n) (i32.const 2)))
+    (block $dt
+      (loop $lt
+        (br_if $dt (i32.ge_u (local.get $i) (local.get $end)))
+        ${lane(0)}
+        (local.set $i (i32.add (local.get $i) (i32.const 4)))
+        (br $lt)
+      )
+    )
+  )
+`;
+}
+
+const absAtMost = (x, limit) => `(f32x4.le (f32x4.abs ${get(x)}) ${get(limit)})`;
+const LIMIT_87 = { limit: f4("87.0") };
+
 const WAT = `(module
   (memory (export "memory") 16 16384)
 
@@ -1919,10 +2061,10 @@ const WAT = `(module
   )
 
   ;; ════════════════════════════════════════════════════════════════════════
-  ;; 4. VECTORIZED f32x4 TRANSCENDENTALS (<1 ULP, exact edge cases)
+  ;; 4. VECTORIZED f32x4 TRANSCENDENTALS (within 4 ULP, exact edge cases)
   ;; ════════════════════════════════════════════════════════════════════════
 
-  ;; Internal helper: fast f32x4 exp(x) for |x| <= 87 (degree-6 polynomial, <0.5 ULP)
+  ;; Internal helper: fast f32x4 exp(x) for |x| <= 87 (degree-6 polynomial)
   (func $exp4_fast (param $x v128) (result v128)
     (local $k v128) (local $r v128) (local $p v128) (local $pow2k v128)
     (local.set $k (f32x4.nearest (f32x4.mul (local.get $x) (f32x4.splat (f32.const 1.4426950408889634)))))
@@ -1936,6 +2078,14 @@ const WAT = `(module
     (local.set $p (f32x4.add (f32x4.splat (f32.const 1.0)) (f32x4.mul (local.get $r) (local.get $p))))
     (local.set $pow2k (i32x4.shl (i32x4.add (i32x4.trunc_sat_f32x4_s (local.get $k)) (i32x4.splat (i32.const 127))) (i32.const 23)))
     (f32x4.mul (local.get $p) (local.get $pow2k))
+  )
+
+  ;; exp(x) - 1 for |x| <= 87. The sign bit of x is copied so that -0 stays -0.
+  (func $expm14 (param $x v128) (result v128)
+    ${declare(["k", "r", "e", "t", "signBit", ...Object.keys(EXPM1_CONSTANTS)])}
+    ${init({ ...SIGN_BIT, ...EXPM1_CONSTANTS })}
+    ${setExpm1(get("x"))}
+    ${orSign(get("t"), "x")}
   )
 
   ;; Scalar safe exp_f32 for any float32 (handles subnormals, overflow, underflow, NaN, +-Inf)
@@ -2054,7 +2204,7 @@ const WAT = `(module
     )
   )
 
-  ;; tanh_f32: accurate <1 ULP everywhere (Taylor for |x|<0.25, (1-exp(-2|x|))/(1+exp(-2|x|)) for 0.25<=|x|<9.5, +-1 for >=9.5)
+  ;; tanh_f32: (Taylor for |x|<0.25, (1-exp(-2|x|))/(1+exp(-2|x|)) for 0.25<=|x|<9.5, +-1 for >=9.5)
   (func $tanh1_safe (param $x f32) (result f32)
     (local $ax f32) (local $x2 f32) (local $e f32) (local $r f32)
     (if (f32.ne (local.get $x) (local.get $x)) (then (return (local.get $x))))
@@ -2063,151 +2213,124 @@ const WAT = `(module
     (if (f32.lt (local.get $ax) (f32.const 0.25))
       (then
         (local.set $x2 (f32.mul (local.get $x) (local.get $x)))
-        (local.set $r (f32.add (f32.const 0.13333334) (f32.mul (local.get $x2) (f32.const -0.053968254))))
+        (local.set $r (f32.add (f32.const -0.053968254) (f32.mul (local.get $x2) (f32.const 0.021869488))))
+        (local.set $r (f32.add (f32.const 0.13333334) (f32.mul (local.get $x2) (local.get $r))))
         (local.set $r (f32.add (f32.const -0.33333334) (f32.mul (local.get $x2) (local.get $r))))
-        (return (f32.add (local.get $x) (f32.mul (f32.mul (local.get $x) (local.get $x2)) (local.get $r))))
+        (return (f32.copysign (f32.add (local.get $x) (f32.mul (f32.mul (local.get $x) (local.get $x2)) (local.get $r))) (local.get $x)))
       )
     )
     (local.set $e (call $exp1_safe (f32.mul (f32.const -2.0) (local.get $ax))))
     (f32.copysign (f32.div (f32.sub (f32.const 1.0) (local.get $e)) (f32.add (f32.const 1.0) (local.get $e))) (local.get $x))
   )
 
-  (func (export "tanh_f32") (param $a i32) (param $out i32) (param $n i32)
-    (local $i i32) (local $end i32) (local $x v128) (local $ax v128) (local $e v128)
-    (local $one v128) (local $small v128) (local $x2 v128) (local $poly v128) (local $expRes v128)
-    (local $signMask v128) (local $res v128)
-    (local.set $one (f32x4.splat (f32.const 1.0)))
-    (local.set $signMask (i32x4.splat (i32.const 0x80000000)))
-    (local.set $end (i32.shl (i32.and (local.get $n) (i32.const -4)) (i32.const 2)))
-    (block $d
-      (loop $l
-        (br_if $d (i32.ge_u (local.get $i) (local.get $end)))
-        (local.set $x (v128.load (i32.add (local.get $a) (local.get $i))))
-        (local.set $ax (f32x4.abs (local.get $x)))
-        (if (i32x4.all_true (f32x4.le (local.get $ax) (f32x4.splat (f32.const 40.0))))
-          (then
-            ;; exp branch for |x| >= 0.25 (clamped to 9.5 so exp(-19) = 5e-9 -> result 1.0)
-            (local.set $e (call $exp4_fast (f32x4.mul (f32x4.splat (f32.const -2.0)) (f32x4.min (local.get $ax) (f32x4.splat (f32.const 9.5))))))
-            (local.set $expRes (v128.or (f32x4.div (f32x4.sub (local.get $one) (local.get $e)) (f32x4.add (local.get $one) (local.get $e))) (v128.and (local.get $x) (local.get $signMask))))
-            ;; Taylor branch for |x| < 0.25
-            (local.set $x2 (f32x4.mul (local.get $x) (local.get $x)))
-            (local.set $poly (f32x4.add (f32x4.splat (f32.const 0.13333334)) (f32x4.mul (local.get $x2) (f32x4.splat (f32.const -0.053968254)))))
-            (local.set $poly (f32x4.add (f32x4.splat (f32.const -0.33333334)) (f32x4.mul (local.get $x2) (local.get $poly))))
-            (local.set $poly (f32x4.add (local.get $x) (f32x4.mul (f32x4.mul (local.get $x) (local.get $x2)) (local.get $poly))))
-            (local.set $small (f32x4.lt (local.get $ax) (f32x4.splat (f32.const 0.25))))
-            (local.set $res (v128.bitselect (local.get $poly) (local.get $expRes) (local.get $small)))
-            (v128.store (i32.add (local.get $out) (local.get $i)) (local.get $res))
-          )
-          (else
-            (f32.store (i32.add (local.get $out) (local.get $i)) (call $tanh1_safe (f32.load (i32.add (local.get $a) (local.get $i)))))
-            (f32.store offset=4 (i32.add (local.get $out) (local.get $i)) (call $tanh1_safe (f32.load offset=4 (i32.add (local.get $a) (local.get $i)))))
-            (f32.store offset=8 (i32.add (local.get $out) (local.get $i)) (call $tanh1_safe (f32.load offset=8 (i32.add (local.get $a) (local.get $i)))))
-            (f32.store offset=12 (i32.add (local.get $out) (local.get $i)) (call $tanh1_safe (f32.load offset=12 (i32.add (local.get $a) (local.get $i)))))
-          )
-        )
-        (local.set $i (i32.add (local.get $i) (i32.const 16)))
-        (br $l)
-      )
-    )
-    (local.set $end (i32.shl (local.get $n) (i32.const 2)))
-    (block $dt
-      (loop $lt
-        (br_if $dt (i32.ge_u (local.get $i) (local.get $end)))
-        (f32.store (i32.add (local.get $out) (local.get $i)) (call $tanh1_safe (f32.load (i32.add (local.get $a) (local.get $i)))))
-        (local.set $i (i32.add (local.get $i) (i32.const 4)))
-        (br $lt)
-      )
-    )
+${guardedKernel({
+  name: "tanh_f32",
+  constants: {
+    ...EXP_REDUCTION,
+    ...SIGN_BIT,
+    limit: f4("40.0"),
+    flat: f4("9.5"),
+    minusTwo: f4("-2.0"),
+    quarter: f4("0.25"),
+    t1: f4("-0.33333334"),
+    t2: f4("0.13333334"),
+    t3: f4("-0.053968254"),
+    t4: f4("0.021869488"),
+  },
+  locals: ["k", "r", "e", "ax", "xx"],
+  guard: absAtMost("x", "limit"),
+  fast: {
+    // |x| >= 0.25: (1 - e) / (1 + e) with e = exp(-2 |x|), clamped where the result is 1.
+    // |x| < 0.25: the Taylor series. Both take the sign of x, which also keeps tanh(-0) = -0.
+    steps: `${set("ax", `(f32x4.abs ${get("x")})`)}
+            ${setExp(mul(get("minusTwo"), `(f32x4.min ${get("ax")} ${get("flat")})`))}
+            ${set("xx", mul(get("x"), get("x")))}`,
+    value: orSign(
+      `(v128.bitselect
+              ${add(get("x"), mul(mul(get("x"), get("xx")), poly("xx", ["t1", "t2", "t3", "t4"])))}
+              ${div(sub(get("one"), get("e")), add(get("one"), get("e")))}
+              (f32x4.lt ${get("ax")} ${get("quarter")}))`,
+      "x"
+    ),
+  },
+  safe: (x) => `(call $tanh1_safe ${x})`,
+})}
+  ;; log_b(x) of four positive normal values, for the scalar paths
+  (func $log4_fast (param $x v128) (param $hi v128) (param $lo v128) (param $scale v128) (result v128)
+    ${declare([...LOG_LOCALS, ...Object.keys(LOG_CONSTANTS)])}
+    ${init(LOG_CONSTANTS)}
+    ${logOf(get("x"), "hi", "lo", "scale").steps}
+    ${logOf(get("x"), "hi", "lo", "scale").value}
   )
 
-  ;; log_f32: ln(x) via rational artanh series on [sqrt(0.5), sqrt(2)), <0.5 ULP for all positive normals!
-  (func $log4_fast (param $x v128) (result v128)
-    (local $adj v128) (local $e v128) (local $m v128) (local $t v128) (local $t2 v128) (local $p v128)
-    (local.set $adj (i32x4.sub (local.get $x) (i32x4.splat (i32.const 0x3f3504f3))))
-    (local.set $e (f32x4.convert_i32x4_s (i32x4.shr_s (local.get $adj) (i32.const 23))))
-    (local.set $m (i32x4.add (v128.and (local.get $adj) (i32x4.splat (i32.const 0x007fffff))) (i32x4.splat (i32.const 0x3f3504f3))))
-    (local.set $t (f32x4.div (f32x4.sub (local.get $m) (f32x4.splat (f32.const 1.0))) (f32x4.add (local.get $m) (f32x4.splat (f32.const 1.0)))))
-    (local.set $t2 (f32x4.mul (local.get $t) (local.get $t)))
-    (local.set $p (f32x4.add (f32x4.splat (f32.const 0.14285715)) (f32x4.mul (local.get $t2) (f32x4.splat (f32.const 0.11111111)))))
-    (local.set $p (f32x4.add (f32x4.splat (f32.const 0.2)) (f32x4.mul (local.get $t2) (local.get $p))))
-    (local.set $p (f32x4.add (f32x4.splat (f32.const 0.33333334)) (f32x4.mul (local.get $t2) (local.get $p))))
-    (local.set $p (f32x4.mul (f32x4.add (local.get $t) (local.get $t)) (f32x4.add (f32x4.splat (f32.const 1.0)) (f32x4.mul (local.get $t2) (local.get $p)))))
-    (f32x4.add (f32x4.mul (local.get $e) (f32x4.splat (f32.const 0.693145751953125)))
-               (f32x4.add (f32x4.mul (local.get $e) (f32x4.splat (f32.const 1.428606765330187e-6))) (local.get $p)))
-  )
-
-  (func $log1_safe (param $x f32) (result f32)
-    (local $adj i32) (local $e f32) (local $m f32) (local $t f32) (local $t2 f32) (local $p f32) (local $subShift f32)
+  ;; Scalar log_b(x) for any float32 (handles zero, negative, subnormal, infinite and NaN input)
+  (func $log1_safe (param $x f32) (param $hi f32) (param $lo f32) (param $scale f32) (result f32)
+    (local $shift f32)
     (if (f32.ne (local.get $x) (local.get $x)) (then (return (local.get $x))))
     (if (f32.lt (local.get $x) (f32.const 0)) (then (return (f32.const nan))))
     (if (f32.eq (local.get $x) (f32.const 0)) (then (return (f32.const -inf))))
     (if (f32.eq (local.get $x) (f32.const inf)) (then (return (f32.const inf))))
-    (local.set $subShift (f32.const 0))
     (if (f32.lt (local.get $x) (f32.const 1.1754943508222875e-38))
       (then
         (local.set $x (f32.mul (local.get $x) (f32.const 16777216.0)))
-        (local.set $subShift (f32.const -16.635532333438686))
+        (local.set $shift (f32.const 24.0))
       )
     )
-    (local.set $adj (i32.sub (i32.reinterpret_f32 (local.get $x)) (i32.const 0x3f3504f3)))
-    (local.set $e (f32.convert_i32_s (i32.shr_s (local.get $adj) (i32.const 23))))
-    (local.set $m (f32.reinterpret_i32 (i32.add (i32.and (local.get $adj) (i32.const 0x007fffff)) (i32.const 0x3f3504f3))))
-    (local.set $t (f32.div (f32.sub (local.get $m) (f32.const 1.0)) (f32.add (local.get $m) (f32.const 1.0))))
-    (local.set $t2 (f32.mul (local.get $t) (local.get $t)))
-    (local.set $p (f32.add (f32.const 0.14285715) (f32.mul (local.get $t2) (f32.const 0.11111111))))
-    (local.set $p (f32.add (f32.const 0.2) (f32.mul (local.get $t2) (local.get $p))))
-    (local.set $p (f32.add (f32.const 0.33333334) (f32.mul (local.get $t2) (local.get $p))))
-    (local.set $p (f32.mul (f32.add (local.get $t) (local.get $t)) (f32.add (f32.const 1.0) (f32.mul (local.get $t2) (local.get $p)))))
-    (f32.add (local.get $subShift)
-      (f32.add (f32.mul (local.get $e) (f32.const 0.693145751953125))
-               (f32.add (f32.mul (local.get $e) (f32.const 1.428606765330187e-6)) (local.get $p))))
+    (f32.sub
+      (f32x4.extract_lane 0 (call $log4_fast (f32x4.splat (local.get $x)) (f32x4.splat (local.get $hi)) (f32x4.splat (local.get $lo)) (f32x4.splat (local.get $scale))))
+      (f32.add (f32.mul (local.get $shift) (local.get $hi)) (f32.mul (local.get $shift) (local.get $lo))))
   )
 
-  (func (export "log_f32") (param $a i32) (param $out i32) (param $n i32)
-    (local $i i32) (local $end i32) (local $x v128) (local $minNorm v128) (local $infV v128)
-    (local.set $minNorm (f32x4.splat (f32.const 1.1754943508222875e-38)))
-    (local.set $infV (f32x4.splat (f32.const inf)))
-    (local.set $end (i32.shl (i32.and (local.get $n) (i32.const -4)) (i32.const 2)))
-    (block $d
-      (loop $l
-        (br_if $d (i32.ge_u (local.get $i) (local.get $end)))
-        (local.set $x (v128.load (i32.add (local.get $a) (local.get $i))))
-        (if (i32x4.all_true (v128.and (f32x4.ge (local.get $x) (local.get $minNorm)) (f32x4.lt (local.get $x) (local.get $infV))))
-          (then
-            (v128.store (i32.add (local.get $out) (local.get $i)) (call $log4_fast (local.get $x)))
-          )
-          (else
-            (f32.store (i32.add (local.get $out) (local.get $i)) (call $log1_safe (f32.load (i32.add (local.get $a) (local.get $i)))))
-            (f32.store offset=4 (i32.add (local.get $out) (local.get $i)) (call $log1_safe (f32.load offset=4 (i32.add (local.get $a) (local.get $i)))))
-            (f32.store offset=8 (i32.add (local.get $out) (local.get $i)) (call $log1_safe (f32.load offset=8 (i32.add (local.get $a) (local.get $i)))))
-            (f32.store offset=12 (i32.add (local.get $out) (local.get $i)) (call $log1_safe (f32.load offset=12 (i32.add (local.get $a) (local.get $i)))))
-          )
-        )
-        (local.set $i (i32.add (local.get $i) (i32.const 16)))
-        (br $l)
-      )
-    )
-    (local.set $end (i32.shl (local.get $n) (i32.const 2)))
-    (block $dt
-      (loop $lt
-        (br_if $dt (i32.ge_u (local.get $i) (local.get $end)))
-        (f32.store (i32.add (local.get $out) (local.get $i)) (call $log1_safe (f32.load (i32.add (local.get $a) (local.get $i)))))
-        (local.set $i (i32.add (local.get $i) (i32.const 4)))
-        (br $lt)
-      )
-    )
-  )
-
-  ;; sin_cos_f32: mode 0 = sin, mode 1 = cos. Returns 1 if all inputs were in [-8192, 8192] (fast Cody-Waite exact),
+  ;; log_f32: log_b(x) for the base described by hi + lo = log_b(2) and scale = log_b(e)
+${guardedKernel({
+  name: "log_f32",
+  params: "(param $hi f32) (param $lo f32) (param $scale f32)",
+  constants: {
+    ...LOG_CONSTANTS,
+    minNormal: f4("1.1754943508222875e-38"),
+    infinity: f4("inf"),
+    his: "(f32x4.splat (local.get $hi))",
+    los: "(f32x4.splat (local.get $lo))",
+    scales: "(f32x4.splat (local.get $scale))",
+  },
+  locals: LOG_LOCALS,
+  guard: `(v128.and (f32x4.ge ${get("x")} ${get("minNormal")}) (f32x4.lt ${get("x")} ${get("infinity")}))`,
+  fast: logOf(get("x"), "his", "los", "scales"),
+  safe: (x) => `(call $log1_safe ${x} (local.get $hi) (local.get $lo) (local.get $scale))`,
+})}
+  ;; sin_cos_f32: mode 0 = sin, mode 1 = cos. Returns 1 if all inputs were in [-8192, 8192] (Cody-Waite reduction),
   ;; or 0 if any input exceeded 8192 or was NaN/Inf (caller falls back to Math.sin/Math.cos for exact Payne-Hanek).
   (func (export "sincos_f32") (param $a i32) (param $out i32) (param $n i32) (param $isCos i32) (result i32)
     (local $i i32) (local $end i32) (local $x v128) (local $lim v128)
     (local $q v128) (local $ni v128) (local $r v128) (local $r2 v128) (local $sr v128) (local $cr v128)
     (local $useCos v128) (local $negMask v128) (local $res v128)
     (local $xs f32) (local $qs f32) (local $ns i32) (local $rs f32) (local $r2s f32) (local $val f32)
+    (local $twoOverPi v128) (local $p1 v128) (local $p2 v128) (local $p3 v128) (local $p4 v128) (local $s3 v128) (local $s4 v128) (local $s2 v128) (local $s1 v128) (local $c3 v128) (local $c4 v128) (local $c2 v128) (local $c1 v128) (local $one v128) (local $quarter v128) (local $oneBit v128) (local $twoBit v128) (local $none v128)
+    (local $zero f32) (local $zeroV v128)
 
+    ;; sin(x) returns x itself for x = +-0. In cos mode the NaN never compares equal.
+    (local.set $zero (select (f32.const nan) (f32.const 0) (local.get $isCos)))
+    (local.set $zeroV (f32x4.splat (local.get $zero)))
     (local.set $lim (f32x4.splat (f32.const 8192.0)))
     (local.set $end (i32.shl (i32.and (local.get $n) (i32.const -4)) (i32.const 2)))
+    (local.set $twoOverPi (f32x4.splat (f32.const 0.6366197723675814)))
+    (local.set $p1 (f32x4.splat (f32.const 1.5703125)))
+    (local.set $p2 (f32x4.splat (f32.const 0.0004837512969970703)))
+    (local.set $p3 (f32x4.splat (f32.const 7.549533620476723e-8)))
+    (local.set $p4 (f32x4.splat (f32.const 2.5633440682570896e-12)))
+    (local.set $s3 (f32x4.splat (f32.const -1.984127e-4)))
+    (local.set $s4 (f32x4.splat (f32.const 2.7557319e-6)))
+    (local.set $s2 (f32x4.splat (f32.const 8.3333338e-3)))
+    (local.set $s1 (f32x4.splat (f32.const -1.6666667e-1)))
+    (local.set $c3 (f32x4.splat (f32.const -1.3888889e-3)))
+    (local.set $c4 (f32x4.splat (f32.const 2.4801588e-5)))
+    (local.set $c2 (f32x4.splat (f32.const 4.1666668e-2)))
+    (local.set $c1 (f32x4.splat (f32.const -0.5)))
+    (local.set $one (f32x4.splat (f32.const 1.0)))
+    (local.set $quarter (i32x4.splat (local.get $isCos)))
+    (local.set $oneBit (i32x4.splat (i32.const 1)))
+    (local.set $twoBit (i32x4.splat (i32.const 2)))
+    (local.set $none (i32x4.splat (i32.const 0)))
     (block $d
       (loop $l
         (br_if $d (i32.ge_u (local.get $i) (local.get $end)))
@@ -2215,28 +2338,31 @@ const WAT = `(module
         (if (i32.eqz (i32x4.all_true (f32x4.le (f32x4.abs (local.get $x)) (local.get $lim))))
           (then (return (i32.const 0)))
         )
-        (local.set $q (f32x4.nearest (f32x4.mul (local.get $x) (f32x4.splat (f32.const 0.6366197723675814)))))
-        (local.set $ni (i32x4.add (i32x4.trunc_sat_f32x4_s (local.get $q)) (i32x4.splat (local.get $isCos))))
-        ;; 3-part Cody-Waite reduction mod pi/2 (exact float32 constants)
-        (local.set $r (f32x4.sub (local.get $x) (f32x4.mul (local.get $q) (f32x4.splat (f32.const 1.570796251296997)))))
-        (local.set $r (f32x4.sub (local.get $r) (f32x4.mul (local.get $q) (f32x4.splat (f32.const 7.549789415861596e-8)))))
-        (local.set $r (f32x4.sub (local.get $r) (f32x4.mul (local.get $q) (f32x4.splat (f32.const 5.390302529957765e-15)))))
+        (local.set $q (f32x4.nearest (f32x4.mul (local.get $x) (local.get $twoOverPi))))
+        (local.set $ni (i32x4.add (i32x4.trunc_sat_f32x4_s (local.get $q)) (local.get $quarter)))
+        ;; 4-part Cody-Waite reduction mod pi/2. The first three parts have at most 11 significant
+        ;; bits and |q| < 2^13, so their products with q are exact in float32.
+        (local.set $r (f32x4.sub (local.get $x) (f32x4.mul (local.get $q) (local.get $p1))))
+        (local.set $r (f32x4.sub (local.get $r) (f32x4.mul (local.get $q) (local.get $p2))))
+        (local.set $r (f32x4.sub (local.get $r) (f32x4.mul (local.get $q) (local.get $p3))))
+        (local.set $r (f32x4.sub (local.get $r) (f32x4.mul (local.get $q) (local.get $p4))))
         (local.set $r2 (f32x4.mul (local.get $r) (local.get $r)))
         ;; sin(r)
-        (local.set $sr (f32x4.add (f32x4.splat (f32.const -1.984127e-4)) (f32x4.mul (local.get $r2) (f32x4.splat (f32.const 2.7557319e-6)))))
-        (local.set $sr (f32x4.add (f32x4.splat (f32.const 8.3333338e-3)) (f32x4.mul (local.get $r2) (local.get $sr))))
-        (local.set $sr (f32x4.add (f32x4.splat (f32.const -1.6666667e-1)) (f32x4.mul (local.get $r2) (local.get $sr))))
+        (local.set $sr (f32x4.add (local.get $s3) (f32x4.mul (local.get $r2) (local.get $s4))))
+        (local.set $sr (f32x4.add (local.get $s2) (f32x4.mul (local.get $r2) (local.get $sr))))
+        (local.set $sr (f32x4.add (local.get $s1) (f32x4.mul (local.get $r2) (local.get $sr))))
         (local.set $sr (f32x4.add (local.get $r) (f32x4.mul (f32x4.mul (local.get $r) (local.get $r2)) (local.get $sr))))
         ;; cos(r)
-        (local.set $cr (f32x4.add (f32x4.splat (f32.const -1.3888889e-3)) (f32x4.mul (local.get $r2) (f32x4.splat (f32.const 2.4801588e-5)))))
-        (local.set $cr (f32x4.add (f32x4.splat (f32.const 4.1666668e-2)) (f32x4.mul (local.get $r2) (local.get $cr))))
-        (local.set $cr (f32x4.add (f32x4.splat (f32.const -0.5)) (f32x4.mul (local.get $r2) (local.get $cr))))
-        (local.set $cr (f32x4.add (f32x4.splat (f32.const 1.0)) (f32x4.mul (local.get $r2) (local.get $cr))))
+        (local.set $cr (f32x4.add (local.get $c3) (f32x4.mul (local.get $r2) (local.get $c4))))
+        (local.set $cr (f32x4.add (local.get $c2) (f32x4.mul (local.get $r2) (local.get $cr))))
+        (local.set $cr (f32x4.add (local.get $c1) (f32x4.mul (local.get $r2) (local.get $cr))))
+        (local.set $cr (f32x4.add (local.get $one) (f32x4.mul (local.get $r2) (local.get $cr))))
         ;; Select cos when (ni & 1) != 0, flip sign when (ni & 2) != 0
-        (local.set $useCos (i32x4.ne (v128.and (local.get $ni) (i32x4.splat (i32.const 1))) (i32x4.splat (i32.const 0))))
+        (local.set $useCos (i32x4.ne (v128.and (local.get $ni) (local.get $oneBit)) (local.get $none)))
         (local.set $res (v128.bitselect (local.get $cr) (local.get $sr) (local.get $useCos)))
-        (local.set $negMask (i32x4.shl (v128.and (local.get $ni) (i32x4.splat (i32.const 2))) (i32.const 30)))
-        (v128.store (i32.add (local.get $out) (local.get $i)) (v128.xor (local.get $res) (local.get $negMask)))
+        (local.set $negMask (i32x4.shl (v128.and (local.get $ni) (local.get $twoBit)) (i32.const 30)))
+        (v128.store (i32.add (local.get $out) (local.get $i))
+          (v128.bitselect (local.get $x) (v128.xor (local.get $res) (local.get $negMask)) (f32x4.eq (local.get $x) (local.get $zeroV))))
         (local.set $i (i32.add (local.get $i) (i32.const 16)))
         (br $l)
       )
@@ -2249,7 +2375,7 @@ const WAT = `(module
         (if (i32.eqz (f32.le (f32.abs (local.get $xs)) (f32.const 8192.0))) (then (return (i32.const 0))))
         (local.set $qs (f32.nearest (f32.mul (local.get $xs) (f32.const 0.6366197723675814))))
         (local.set $ns (i32.add (i32.trunc_sat_f32_s (local.get $qs)) (local.get $isCos)))
-        (local.set $rs (f32.sub (f32.sub (f32.sub (local.get $xs) (f32.mul (local.get $qs) (f32.const 1.570796251296997))) (f32.mul (local.get $qs) (f32.const 7.549789415861596e-8))) (f32.mul (local.get $qs) (f32.const 5.390302529957765e-15))))
+        (local.set $rs (f32.sub (f32.sub (f32.sub (f32.sub (local.get $xs) (f32.mul (local.get $qs) (f32.const 1.5703125))) (f32.mul (local.get $qs) (f32.const 0.0004837512969970703))) (f32.mul (local.get $qs) (f32.const 7.549533620476723e-8))) (f32.mul (local.get $qs) (f32.const 2.5633440682570896e-12))))
         (local.set $r2s (f32.mul (local.get $rs) (local.get $rs)))
         (if (i32.and (local.get $ns) (i32.const 1))
           (then
@@ -2260,7 +2386,7 @@ const WAT = `(module
           )
         )
         (if (i32.and (local.get $ns) (i32.const 2)) (then (local.set $val (f32.neg (local.get $val)))))
-        (f32.store (i32.add (local.get $out) (local.get $i)) (local.get $val))
+        (f32.store (i32.add (local.get $out) (local.get $i)) (select (local.get $xs) (local.get $val) (f32.eq (local.get $xs) (local.get $zero))))
         (local.set $i (i32.add (local.get $i) (i32.const 4)))
         (br $lt)
       )
@@ -2323,11 +2449,12 @@ const WAT = `(module
   ;; 6. REDUCTIONS (zero output copy! exact f64 accumulation)
   ;; ════════════════════════════════════════════════════════════════════════
 
-  ;; sum_f32: returns f64 sum of n float32 values (exact f64x2 accumulation)
+  ;; sum_f32: returns f64 sum of n float32 values (f64x2 accumulation). The accumulators start at
+  ;; -0, the identity of IEEE addition, so a sum of negative zeros is -0 as in the scalar code.
   (func (export "sum_f32") (param $a i32) (param $n i32) (result f64)
     (local $i i32) (local $end i32) (local $v v128) (local $acc0 v128) (local $acc1 v128) (local $s f64)
-    (local.set $acc0 (f64x2.splat (f64.const 0)))
-    (local.set $acc1 (f64x2.splat (f64.const 0)))
+    (local.set $acc0 (f64x2.splat (f64.const -0)))
+    (local.set $acc1 (f64x2.splat (f64.const -0)))
     (local.set $end (i32.shl (i32.and (local.get $n) (i32.const -4)) (i32.const 2)))
     (block $d
       (loop $l
@@ -2356,8 +2483,8 @@ const WAT = `(module
   ;; sum_f64: returns f64 sum of n float64 values
   (func (export "sum_f64") (param $a i32) (param $n i32) (result f64)
     (local $i i32) (local $end i32) (local $acc0 v128) (local $acc1 v128) (local $s f64)
-    (local.set $acc0 (f64x2.splat (f64.const 0)))
-    (local.set $acc1 (f64x2.splat (f64.const 0)))
+    (local.set $acc0 (f64x2.splat (f64.const -0)))
+    (local.set $acc1 (f64x2.splat (f64.const -0)))
     (local.set $end (i32.shl (i32.and (local.get $n) (i32.const -4)) (i32.const 3)))
     (block $d
       (loop $l
@@ -2574,249 +2701,100 @@ const WAT = `(module
   ;; 7. EXTRA TRANSCENDENTALS, COMPARISONS & ARANGE
   ;; ════════════════════════════════════════════════════════════════════════
 
-  ;; expm1_f32: accurate exp(x) - 1 (Taylor for |x| < 0.05, exp(x) - 1 otherwise)
+  ;; expm1_f32: exp(x) - 1 without cancellation
   (func $expm1_1_safe (param $x f32) (result f32)
-    (local $ax f32) (local $x2 f32)
-    (if (f32.ne (local.get $x) (local.get $x)) (then (return (local.get $x))))
-    (local.set $ax (f32.abs (local.get $x)))
-    (if (f32.lt (local.get $ax) (f32.const 0.05))
-      (then
-        (local.set $x2 (f32.mul (local.get $x) (local.get $x)))
-        (return (f32.add (local.get $x) (f32.mul (local.get $x2)
-          (f32.add (f32.const 0.5) (f32.mul (local.get $x)
-            (f32.add (f32.const 0.16666667) (f32.mul (local.get $x) (f32.const 0.041666668))))))))
-      )
-    )
+    (if (f32.le (f32.abs (local.get $x)) (f32.const 87.0))
+      (then (return (f32x4.extract_lane 0 (call $expm14 (f32x4.splat (local.get $x)))))))
     (f32.sub (call $exp1_safe (local.get $x)) (f32.const 1.0))
   )
 
-  (func (export "expm1_f32") (param $a i32) (param $out i32) (param $n i32)
-    (local $i i32) (local $end i32) (local $x v128) (local $ax v128) (local $lim v128)
-    (local $poly v128) (local $e v128) (local $small v128)
-    (local.set $lim (f32x4.splat (f32.const 87.0)))
-    (local.set $end (i32.shl (i32.and (local.get $n) (i32.const -4)) (i32.const 2)))
-    (block $d
-      (loop $l
-        (br_if $d (i32.ge_u (local.get $i) (local.get $end)))
-        (local.set $x (v128.load (i32.add (local.get $a) (local.get $i))))
-        (local.set $ax (f32x4.abs (local.get $x)))
-        (if (i32x4.all_true (f32x4.le (local.get $ax) (local.get $lim)))
-          (then
-            (local.set $e (f32x4.sub (call $exp4_fast (local.get $x)) (f32x4.splat (f32.const 1.0))))
-            (local.set $poly (f32x4.add (local.get $x) (f32x4.mul (f32x4.mul (local.get $x) (local.get $x))
-              (f32x4.add (f32x4.splat (f32.const 0.5)) (f32x4.mul (local.get $x)
-                (f32x4.add (f32x4.splat (f32.const 0.16666667)) (f32x4.mul (local.get $x) (f32x4.splat (f32.const 0.041666668)))))))))
-            (local.set $small (f32x4.lt (local.get $ax) (f32x4.splat (f32.const 0.05))))
-            (v128.store (i32.add (local.get $out) (local.get $i)) (v128.bitselect (local.get $poly) (local.get $e) (local.get $small)))
-          )
-          (else
-            (f32.store (i32.add (local.get $out) (local.get $i)) (call $expm1_1_safe (f32.load (i32.add (local.get $a) (local.get $i)))))
-            (f32.store offset=4 (i32.add (local.get $out) (local.get $i)) (call $expm1_1_safe (f32.load offset=4 (i32.add (local.get $a) (local.get $i)))))
-            (f32.store offset=8 (i32.add (local.get $out) (local.get $i)) (call $expm1_1_safe (f32.load offset=8 (i32.add (local.get $a) (local.get $i)))))
-            (f32.store offset=12 (i32.add (local.get $out) (local.get $i)) (call $expm1_1_safe (f32.load offset=12 (i32.add (local.get $a) (local.get $i)))))
-          )
-        )
-        (local.set $i (i32.add (local.get $i) (i32.const 16)))
-        (br $l)
-      )
-    )
-    (local.set $end (i32.shl (local.get $n) (i32.const 2)))
-    (block $dt
-      (loop $lt
-        (br_if $dt (i32.ge_u (local.get $i) (local.get $end)))
-        (f32.store (i32.add (local.get $out) (local.get $i)) (call $expm1_1_safe (f32.load (i32.add (local.get $a) (local.get $i)))))
-        (local.set $i (i32.add (local.get $i) (i32.const 4)))
-        (br $lt)
-      )
-    )
+${guardedKernel({
+  name: "expm1_f32",
+  constants: { ...EXPM1_CONSTANTS, ...SIGN_BIT, ...LIMIT_87 },
+  locals: ["k", "r", "e", "t"],
+  guard: absAtMost("x", "limit"),
+  fast: { steps: setExpm1(get("x")), value: orSign(get("t"), "x") },
+  safe: (x) => `(call $expm1_1_safe ${x})`,
+})}
+  ;; log1p_f32: ln(u) + c / u, where u = 1 + x is rounded and c = (1 + x) - u is its exact rounding
+  ;; error, so small x keeps full precision. Needs 0 < u < inf. The sign bit of x is copied so that
+  ;; -0 stays -0.
+  (func $log1p4 (param $x v128) (param $u v128) (result v128)
+    ${declare(["b", ...LOG_LOCALS, ...Object.keys({ ...LOG_CONSTANTS, ...LN2, ...SIGN_BIT })])}
+    ${init({ ...LOG_CONSTANTS, ...LN2, ...SIGN_BIT })}
+    ${LOG1P.steps}
+    ${LOG1P.value}
   )
 
-  ;; log1p_f32: accurate ln(1 + x) (Taylor for |x| < 0.05, log(u) * (x / (u - 1)) otherwise)
   (func $log1p_1_safe (param $x f32) (result f32)
-    (local $u f32) (local $ax f32)
-    (if (f32.ne (local.get $x) (local.get $x)) (then (return (local.get $x))))
-    (local.set $ax (f32.abs (local.get $x)))
-    (if (f32.lt (local.get $ax) (f32.const 0.05))
-      (then
-        (return (f32.mul (local.get $x) (f32.sub (f32.const 1.0) (f32.mul (local.get $x)
-          (f32.sub (f32.const 0.5) (f32.mul (local.get $x)
-            (f32.sub (f32.const 0.33333334) (f32.mul (local.get $x) (f32.const 0.25)))))))))
-      )
-    )
+    (local $u f32)
     (local.set $u (f32.add (f32.const 1.0) (local.get $x)))
-    (if (f32.le (local.get $u) (f32.const 0.0)) (then (return (call $log1_safe (local.get $u)))))
-    (if (f32.eq (local.get $x) (f32.const inf)) (then (return (f32.const inf))))
-    (call $log1_safe (local.get $u))
+    (if (i32.and (f32.gt (local.get $u) (f32.const 0)) (f32.lt (local.get $u) (f32.const inf)))
+      (then (return (f32x4.extract_lane 0 (call $log1p4 (f32x4.splat (local.get $x)) (f32x4.splat (local.get $u)))))))
+    (call $log1_safe (local.get $u) (f32.const 0.693145751953125) (f32.const 1.428606765330187e-6) (f32.const 1.0))
   )
 
-  (func (export "log1p_f32") (param $a i32) (param $out i32) (param $n i32)
-    (local $i i32) (local $end i32) (local $x v128) (local $u v128) (local $one v128)
-    (local $poly v128) (local $lv v128) (local $small v128) (local $minU v128) (local $infV v128)
-    (local.set $one (f32x4.splat (f32.const 1.0)))
-    (local.set $minU (f32x4.splat (f32.const 1.1754943508222875e-38)))
-    (local.set $infV (f32x4.splat (f32.const inf)))
-    (local.set $end (i32.shl (i32.and (local.get $n) (i32.const -4)) (i32.const 2)))
-    (block $d
-      (loop $l
-        (br_if $d (i32.ge_u (local.get $i) (local.get $end)))
-        (local.set $x (v128.load (i32.add (local.get $a) (local.get $i))))
-        (local.set $u (f32x4.add (local.get $one) (local.get $x)))
-        (if (i32x4.all_true (v128.and (f32x4.ge (local.get $u) (local.get $minU)) (f32x4.lt (local.get $u) (local.get $infV))))
-          (then
-            (local.set $lv (call $log4_fast (local.get $u)))
-            (local.set $poly (f32x4.mul (local.get $x) (f32x4.sub (local.get $one) (f32x4.mul (local.get $x)
-              (f32x4.sub (f32x4.splat (f32.const 0.5)) (f32x4.mul (local.get $x)
-                (f32x4.sub (f32x4.splat (f32.const 0.33333334)) (f32x4.mul (local.get $x) (f32x4.splat (f32.const 0.25))))))))))
-            (local.set $small (f32x4.lt (f32x4.abs (local.get $x)) (f32x4.splat (f32.const 0.05))))
-            (v128.store (i32.add (local.get $out) (local.get $i)) (v128.bitselect (local.get $poly) (local.get $lv) (local.get $small)))
-          )
-          (else
-            (f32.store (i32.add (local.get $out) (local.get $i)) (call $log1p_1_safe (f32.load (i32.add (local.get $a) (local.get $i)))))
-            (f32.store offset=4 (i32.add (local.get $out) (local.get $i)) (call $log1p_1_safe (f32.load offset=4 (i32.add (local.get $a) (local.get $i)))))
-            (f32.store offset=8 (i32.add (local.get $out) (local.get $i)) (call $log1p_1_safe (f32.load offset=8 (i32.add (local.get $a) (local.get $i)))))
-            (f32.store offset=12 (i32.add (local.get $out) (local.get $i)) (call $log1p_1_safe (f32.load offset=12 (i32.add (local.get $a) (local.get $i)))))
-          )
-        )
-        (local.set $i (i32.add (local.get $i) (i32.const 16)))
-        (br $l)
-      )
-    )
-    (local.set $end (i32.shl (local.get $n) (i32.const 2)))
-    (block $dt
-      (loop $lt
-        (br_if $dt (i32.ge_u (local.get $i) (local.get $end)))
-        (f32.store (i32.add (local.get $out) (local.get $i)) (call $log1p_1_safe (f32.load (i32.add (local.get $a) (local.get $i)))))
-        (local.set $i (i32.add (local.get $i) (i32.const 4)))
-        (br $lt)
-      )
-    )
-  )
-
-  ;; log_scaled_f32: ln(x) * scale (scale = LOG2E for log2, LOG10E for log10)
-  (func (export "log_scaled_f32") (param $a i32) (param $out i32) (param $n i32) (param $scale f32)
-    (local $i i32) (local $end i32) (local $x v128) (local $minNorm v128) (local $infV v128) (local $sV v128)
-    (local.set $minNorm (f32x4.splat (f32.const 1.1754943508222875e-38)))
-    (local.set $infV (f32x4.splat (f32.const inf)))
-    (local.set $sV (f32x4.splat (local.get $scale)))
-    (local.set $end (i32.shl (i32.and (local.get $n) (i32.const -4)) (i32.const 2)))
-    (block $d
-      (loop $l
-        (br_if $d (i32.ge_u (local.get $i) (local.get $end)))
-        (local.set $x (v128.load (i32.add (local.get $a) (local.get $i))))
-        (if (i32x4.all_true (v128.and (f32x4.ge (local.get $x) (local.get $minNorm)) (f32x4.lt (local.get $x) (local.get $infV))))
-          (then
-            (v128.store (i32.add (local.get $out) (local.get $i)) (f32x4.mul (call $log4_fast (local.get $x)) (local.get $sV)))
-          )
-          (else
-            (f32.store (i32.add (local.get $out) (local.get $i)) (f32.mul (call $log1_safe (f32.load (i32.add (local.get $a) (local.get $i)))) (local.get $scale)))
-            (f32.store offset=4 (i32.add (local.get $out) (local.get $i)) (f32.mul (call $log1_safe (f32.load offset=4 (i32.add (local.get $a) (local.get $i)))) (local.get $scale)))
-            (f32.store offset=8 (i32.add (local.get $out) (local.get $i)) (f32.mul (call $log1_safe (f32.load offset=8 (i32.add (local.get $a) (local.get $i)))) (local.get $scale)))
-            (f32.store offset=12 (i32.add (local.get $out) (local.get $i)) (f32.mul (call $log1_safe (f32.load offset=12 (i32.add (local.get $a) (local.get $i)))) (local.get $scale)))
-          )
-        )
-        (local.set $i (i32.add (local.get $i) (i32.const 16)))
-        (br $l)
-      )
-    )
-    (local.set $end (i32.shl (local.get $n) (i32.const 2)))
-    (block $dt
-      (loop $lt
-        (br_if $dt (i32.ge_u (local.get $i) (local.get $end)))
-        (f32.store (i32.add (local.get $out) (local.get $i)) (f32.mul (call $log1_safe (f32.load (i32.add (local.get $a) (local.get $i)))) (local.get $scale)))
-        (local.set $i (i32.add (local.get $i) (i32.const 4)))
-        (br $lt)
-      )
-    )
-  )
-
-  ;; sinh_f32 and cosh_f32 (mode 0 = sinh, mode 1 = cosh)
+${guardedKernel({
+  name: "log1p_f32",
+  constants: { ...LOG_CONSTANTS, ...LN2, ...SIGN_BIT, zero: f4("0"), infinity: f4("inf") },
+  locals: ["u", "b", ...LOG_LOCALS],
+  guard: `(v128.and
+            (f32x4.gt (local.tee $u ${add(get("one"), get("x"))}) ${get("zero")})
+            (f32x4.lt ${get("u")} ${get("infinity")}))`,
+  fast: LOG1P,
+  safe: (x) => `(call $log1p_1_safe ${x})`,
+})}
+  ;; sinh (mode 0) and cosh (mode 1) of any float32
   (func $hyp1_safe (param $x f32) (param $isCosh i32) (result f32)
-    (local $ax f32) (local $x2 f32) (local $t f32) (local $r f32)
+    (local $ax f32) (local $t f32)
     (if (f32.ne (local.get $x) (local.get $x)) (then (return (local.get $x))))
     (local.set $ax (f32.abs (local.get $x)))
-    (if (f32.gt (local.get $ax) (f32.const 89.415985))
-      (then
-        (if (local.get $isCosh) (then (return (f32.const inf))))
-        (return (f32.copysign (f32.const inf) (local.get $x)))
-      )
-    )
-    (if (i32.and (i32.eqz (local.get $isCosh)) (f32.lt (local.get $ax) (f32.const 0.05)))
-      (then
-        (local.set $x2 (f32.mul (local.get $x) (local.get $x)))
-        (return (f32.add (local.get $x) (f32.mul (f32.mul (local.get $x) (local.get $x2))
-          (f32.add (f32.const 0.16666667) (f32.mul (local.get $x2) (f32.const 0.008333334))))))
-      )
-    )
     (if (f32.gt (local.get $ax) (f32.const 87.0))
       (then
-        ;; exp(|x| - ln(2)) avoids premature overflow between 88.7 and 89.4
-        (local.set $t (call $exp1_safe (f32.sub (local.get $ax) (f32.const 0.69314718))))
-        (if (local.get $isCosh) (then (return (local.get $t))))
-        (return (f32.copysign (local.get $t) (local.get $x)))
+        ;; exp(|x| / 2)^2 / 2 is finite up to the overflow limit near 89.4, and |x| / 2 is exact
+        (local.set $t (call $exp1_safe (f32.mul (local.get $ax) (f32.const 0.5))))
+        (local.set $t (f32.mul (f32.mul (local.get $t) (f32.const 0.5)) (local.get $t)))
       )
-    )
-    (local.set $t (call $exp1_safe (local.get $ax)))
-    (if (local.get $isCosh)
-      (then (return (f32.mul (f32.const 0.5) (f32.add (local.get $t) (f32.div (f32.const 1.0) (local.get $t))))))
-    )
-    (local.set $r (f32.mul (f32.const 0.5) (f32.sub (local.get $t) (f32.div (f32.const 1.0) (local.get $t)))))
-    (f32.copysign (local.get $r) (local.get $x))
-  )
-
-  (func (export "hyp_f32") (param $a i32) (param $out i32) (param $n i32) (param $isCosh i32)
-    (local $i i32) (local $end i32) (local $x v128) (local $ax v128) (local $t v128) (local $invT v128)
-    (local $lim v128) (local $half v128) (local $one v128) (local $signMask v128)
-    (local $x2 v128) (local $poly v128) (local $val v128)
-    (local.set $lim (f32x4.splat (f32.const 87.0)))
-    (local.set $half (f32x4.splat (f32.const 0.5)))
-    (local.set $one (f32x4.splat (f32.const 1.0)))
-    (local.set $signMask (i32x4.splat (i32.const 0x80000000)))
-    (local.set $end (i32.shl (i32.and (local.get $n) (i32.const -4)) (i32.const 2)))
-    (block $d
-      (loop $l
-        (br_if $d (i32.ge_u (local.get $i) (local.get $end)))
-        (local.set $x (v128.load (i32.add (local.get $a) (local.get $i))))
-        (local.set $ax (f32x4.abs (local.get $x)))
-        (if (i32x4.all_true (f32x4.le (local.get $ax) (local.get $lim)))
+      (else
+        (if (local.get $isCosh)
           (then
-            (local.set $t (call $exp4_fast (local.get $ax)))
-            (local.set $invT (f32x4.div (local.get $one) (local.get $t)))
-            (if (local.get $isCosh)
-              (then
-                (v128.store (i32.add (local.get $out) (local.get $i)) (f32x4.mul (local.get $half) (f32x4.add (local.get $t) (local.get $invT))))
-              )
-              (else
-                (local.set $val (v128.or (f32x4.mul (local.get $half) (f32x4.sub (local.get $t) (local.get $invT))) (v128.and (local.get $x) (local.get $signMask))))
-                (local.set $x2 (f32x4.mul (local.get $x) (local.get $x)))
-                (local.set $poly (f32x4.add (local.get $x) (f32x4.mul (f32x4.mul (local.get $x) (local.get $x2))
-                  (f32x4.add (f32x4.splat (f32.const 0.16666667)) (f32x4.mul (local.get $x2) (f32x4.splat (f32.const 0.008333334)))))))
-                (v128.store (i32.add (local.get $out) (local.get $i))
-                  (v128.bitselect (local.get $poly) (local.get $val) (f32x4.lt (local.get $ax) (f32x4.splat (f32.const 0.05)))))
-              )
-            )
+            (local.set $t (call $exp1_safe (local.get $ax)))
+            (local.set $t (f32.mul (f32.const 0.5) (f32.add (local.get $t) (f32.div (f32.const 1.0) (local.get $t)))))
           )
           (else
-            (f32.store (i32.add (local.get $out) (local.get $i)) (call $hyp1_safe (f32.load (i32.add (local.get $a) (local.get $i))) (local.get $isCosh)))
-            (f32.store offset=4 (i32.add (local.get $out) (local.get $i)) (call $hyp1_safe (f32.load offset=4 (i32.add (local.get $a) (local.get $i))) (local.get $isCosh)))
-            (f32.store offset=8 (i32.add (local.get $out) (local.get $i)) (call $hyp1_safe (f32.load offset=8 (i32.add (local.get $a) (local.get $i))) (local.get $isCosh)))
-            (f32.store offset=12 (i32.add (local.get $out) (local.get $i)) (call $hyp1_safe (f32.load offset=12 (i32.add (local.get $a) (local.get $i))) (local.get $isCosh)))
+            (local.set $t (f32x4.extract_lane 0 (call $expm14 (f32x4.splat (local.get $ax)))))
+            (local.set $t (f32.mul (f32.const 0.5) (f32.add (local.get $t) (f32.div (local.get $t) (f32.add (local.get $t) (f32.const 1.0))))))
           )
         )
-        (local.set $i (i32.add (local.get $i) (i32.const 16)))
-        (br $l)
       )
     )
-    (local.set $end (i32.shl (local.get $n) (i32.const 2)))
-    (block $dt
-      (loop $lt
-        (br_if $dt (i32.ge_u (local.get $i) (local.get $end)))
-        (f32.store (i32.add (local.get $out) (local.get $i)) (call $hyp1_safe (f32.load (i32.add (local.get $a) (local.get $i))) (local.get $isCosh)))
-        (local.set $i (i32.add (local.get $i) (i32.const 4)))
-        (br $lt)
-      )
-    )
+    (if (local.get $isCosh) (then (return (local.get $t))))
+    (f32.copysign (local.get $t) (local.get $x))
   )
 
+${guardedKernel({
+  name: "cosh_f32",
+  constants: { ...EXP_REDUCTION, ...LIMIT_87 },
+  locals: ["k", "r", "e"],
+  guard: absAtMost("x", "limit"),
+  fast: {
+    steps: setExp(`(f32x4.abs ${get("x")})`),
+    value: mul(get("e2"), add(get("e"), div(get("one"), get("e")))),
+  },
+  safe: (x) => `(call $hyp1_safe ${x} (i32.const 1))`,
+})}
+  ;; sinh = (t + t / (t + 1)) / 2 with t = exp(|x|) - 1
+${guardedKernel({
+  name: "sinh_f32",
+  constants: { ...EXPM1_CONSTANTS, ...SIGN_BIT, ...LIMIT_87 },
+  locals: ["k", "r", "e", "t"],
+  guard: absAtMost("x", "limit"),
+  fast: {
+    steps: setExpm1(`(f32x4.abs ${get("x")})`),
+    value: orSign(mul(get("e2"), add(get("t"), div(get("t"), add(get("t"), get("one"))))), "x"),
+  },
+  safe: (x) => `(call $hyp1_safe ${x} (i32.const 0))`,
+})}
   ;; arange_f32: writes f32(start + i * step) for i = 0..n-1 using exact f64x2 arithmetic
   (func (export "arange_f32") (param $out i32) (param $start f64) (param $step f64) (param $n i32)
     (local $i i32) (local $end4 i32) (local $stV v128) (local $spV v128) (local $idx0 v128) (local $idx1 v128) (local $inc v128)

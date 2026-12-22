@@ -21,6 +21,10 @@ const PAGE_BYTES = 65536;
 const MAX_PAGES = 16384; // 1 GiB cap so every byte pointer stays in positive i32 range
 const MAX_MEMORY_BYTES = MAX_PAGES * PAGE_BYTES;
 
+// log10(2) split so that the float32 product of any float32 exponent with the first part is exact.
+const LOG10_2_HI = 0.301025390625;
+const LOG10_2_LO = 4.6050389811980175e-6;
+
 type GemmFn = (a: number, b: number, c: number, m: number, k: number, n: number) => void;
 type BinFn = (a: number, b: number, out: number, n: number) => void;
 type UnFn = (a: number, out: number, n: number) => void;
@@ -71,7 +75,7 @@ interface SimdExports {
   exp_f32: UnFn;
   sigmoid_f32: UnFn;
   tanh_f32: UnFn;
-  log_f32: UnFn;
+  log_f32: (a: number, out: number, n: number, hi: number, lo: number, scale: number) => void;
   sincos_f32: (a: number, out: number, n: number, isCos: number) => number;
   classify_f32: (a: number, out: number, n: number, mode: number) => void;
   sum_f32: RedFn;
@@ -82,8 +86,8 @@ interface SimdExports {
   sumsq_f64: RedFn;
   expm1_f32: UnFn;
   log1p_f32: UnFn;
-  log_scaled_f32: (a: number, out: number, n: number, scale: number) => void;
-  hyp_f32: (a: number, out: number, n: number, isCosh: number) => void;
+  sinh_f32: UnFn;
+  cosh_f32: UnFn;
   arange_f32: (out: number, start: number, step: number, n: number) => void;
   cmp_f32: (a: number, b: number, out: number, n: number, mode: number) => void;
 }
@@ -192,7 +196,7 @@ function buildState(instance: WebAssembly.Instance): SimdState {
     exp_f32: raw["exp_f32"] as UnFn,
     sigmoid_f32: raw["sigmoid_f32"] as UnFn,
     tanh_f32: raw["tanh_f32"] as UnFn,
-    log_f32: raw["log_f32"] as UnFn,
+    log_f32: raw["log_f32"] as SimdExports["log_f32"],
     sincos_f32: raw["sincos_f32"] as SimdExports["sincos_f32"],
     classify_f32: raw["classify_f32"] as SimdExports["classify_f32"],
     sum_f32: raw["sum_f32"] as RedFn,
@@ -203,8 +207,8 @@ function buildState(instance: WebAssembly.Instance): SimdState {
     sumsq_f64: raw["sumsq_f64"] as RedFn,
     expm1_f32: raw["expm1_f32"] as UnFn,
     log1p_f32: raw["log1p_f32"] as UnFn,
-    log_scaled_f32: raw["log_scaled_f32"] as SimdExports["log_scaled_f32"],
-    hyp_f32: raw["hyp_f32"] as SimdExports["hyp_f32"],
+    sinh_f32: raw["sinh_f32"] as UnFn,
+    cosh_f32: raw["cosh_f32"] as UnFn,
     arange_f32: raw["arange_f32"] as SimdExports["arange_f32"],
     cmp_f32: raw["cmp_f32"] as SimdExports["cmp_f32"],
   };
@@ -351,9 +355,9 @@ export function simdGemmF32NN(
   const bLen = k * n;
   const cLen = m * n;
   const aPtr = 0;
-  const bPtr = align16(aLen << 2);
-  const cPtr = align16(bPtr + (bLen << 2));
-  const total = cPtr + (cLen << 2);
+  const bPtr = align16(aLen * 4);
+  const cPtr = align16(bPtr + bLen * 4);
+  const total = cPtr + cLen * 4;
   if (!ensureBytes(s, total)) return false;
   copyF32In(s.f32, aPtr >> 2, a, aOff, aLen);
   copyF32In(s.f32, bPtr >> 2, b, bOff, bLen);
@@ -380,9 +384,9 @@ export function simdGemmF32NT(
   const bLen = n * k;
   const cLen = m * n;
   const aPtr = 0;
-  const bPtr = align16(aLen << 2);
-  const cPtr = align16(bPtr + (bLen << 2));
-  const total = cPtr + (cLen << 2);
+  const bPtr = align16(aLen * 4);
+  const cPtr = align16(bPtr + bLen * 4);
+  const total = cPtr + cLen * 4;
   if (!ensureBytes(s, total)) return false;
   copyF32In(s.f32, aPtr >> 2, a, aOff, aLen);
   copyF32In(s.f32, bPtr >> 2, b, bOff, bLen);
@@ -409,9 +413,9 @@ export function simdGemmF32TN(
   const bLen = k * n;
   const cLen = m * n;
   const aPtr = 0;
-  const bPtr = align16(aLen << 2);
-  const cPtr = align16(bPtr + (bLen << 2));
-  const total = cPtr + (cLen << 2);
+  const bPtr = align16(aLen * 4);
+  const cPtr = align16(bPtr + bLen * 4);
+  const total = cPtr + cLen * 4;
   if (!ensureBytes(s, total)) return false;
   copyF32In(s.f32, aPtr >> 2, a, aOff, aLen);
   copyF32In(s.f32, bPtr >> 2, b, bOff, bLen);
@@ -438,9 +442,9 @@ export function simdGemmF64NN(
   const bLen = k * n;
   const cLen = m * n;
   const aPtr = 0;
-  const bPtr = align16(aLen << 3);
-  const cPtr = align16(bPtr + (bLen << 3));
-  const total = cPtr + (cLen << 3);
+  const bPtr = align16(aLen * 8);
+  const cPtr = align16(bPtr + bLen * 8);
+  const total = cPtr + cLen * 8;
   if (!ensureBytes(s, total)) return false;
   copyF64In(s.f64, aPtr >> 3, a, aOff, aLen);
   copyF64In(s.f64, bPtr >> 3, b, bOff, bLen);
@@ -467,9 +471,9 @@ export function simdGemmF64NT(
   const bLen = n * k;
   const cLen = m * n;
   const aPtr = 0;
-  const bPtr = align16(aLen << 3);
-  const cPtr = align16(bPtr + (bLen << 3));
-  const total = cPtr + (cLen << 3);
+  const bPtr = align16(aLen * 8);
+  const cPtr = align16(bPtr + bLen * 8);
+  const total = cPtr + cLen * 8;
   if (!ensureBytes(s, total)) return false;
   copyF64In(s.f64, aPtr >> 3, a, aOff, aLen);
   copyF64In(s.f64, bPtr >> 3, b, bOff, bLen);
@@ -496,9 +500,9 @@ export function simdGemmF64TN(
   const bLen = k * n;
   const cLen = m * n;
   const aPtr = 0;
-  const bPtr = align16(aLen << 3);
-  const cPtr = align16(bPtr + (bLen << 3));
-  const total = cPtr + (cLen << 3);
+  const bPtr = align16(aLen * 8);
+  const cPtr = align16(bPtr + bLen * 8);
+  const total = cPtr + cLen * 8;
   if (!ensureBytes(s, total)) return false;
   copyF64In(s.f64, aPtr >> 3, a, aOff, aLen);
   copyF64In(s.f64, bPtr >> 3, b, bOff, bLen);
@@ -516,8 +520,8 @@ export function simdLuFactorF64(a: Float64Array, piv: Int32Array, n: number): nu
   if (s === null) return null;
   const nn = n * n;
   const aPtr = 0;
-  const pivPtr = align16(nn << 3);
-  const total = pivPtr + (n << 2);
+  const pivPtr = align16(nn * 8);
+  const total = pivPtr + n * 4;
   if (!ensureBytes(s, total)) return null;
   s.f64.set(a.subarray(0, nn), 0);
   const sign = s.exports.lu_factor_f64(aPtr, pivPtr, n);
@@ -542,10 +546,10 @@ export function simdLuSolveF64(
   const nn = n * n;
   const nb = n * nrhs;
   const luPtr = 0;
-  const pivPtr = align16(nn << 3);
-  const bPtr = align16(pivPtr + (n << 2));
-  const xPtr = align16(bPtr + (nb << 3));
-  const total = xPtr + (nb << 3);
+  const pivPtr = align16(nn * 8);
+  const bPtr = align16(pivPtr + n * 4);
+  const xPtr = align16(bPtr + nb * 8);
+  const total = xPtr + nb * 8;
   if (!ensureBytes(s, total)) return false;
   s.f64.set(lu.subarray(0, nn), 0);
   s.i32.set(piv.subarray(0, n), pivPtr >> 2);
@@ -571,10 +575,10 @@ export function simdLuFactorSolveF64(
   const nn = n * n;
   const nb = n * nrhs;
   const aPtr = 0;
-  const pivPtr = align16(nn << 3);
-  const bPtr = align16(pivPtr + (n << 2));
-  const xPtr = align16(bPtr + (nb << 3));
-  const total = xPtr + (nb << 3);
+  const pivPtr = align16(nn * 8);
+  const bPtr = align16(pivPtr + n * 4);
+  const xPtr = align16(bPtr + nb * 8);
+  const total = xPtr + nb * 8;
   if (!ensureBytes(s, total)) return null;
   s.f64.set(a.subarray(0, nn), 0);
   const sign = s.exports.lu_factor_f64(aPtr, pivPtr, n);
@@ -595,8 +599,8 @@ export function simdCholeskyF64(a: Float64Array, l: Float64Array, n: number): nu
   if (s === null) return null;
   const nn = n * n;
   const aPtr = 0;
-  const lPtr = align16(nn << 3);
-  const total = lPtr + (nn << 3);
+  const lPtr = align16(nn * 8);
+  const total = lPtr + nn * 8;
   if (!ensureBytes(s, total)) return null;
   s.f64.set(a.subarray(0, nn), 0);
   const failRow = s.exports.cholesky_f64(aPtr, lPtr, n);
@@ -617,8 +621,8 @@ export function simdBinaryF32(
   if (s === null) return false;
   const n = a.length;
   const aPtr = 0;
-  const bPtr = align16(n << 2);
-  const total = bPtr + (n << 2);
+  const bPtr = align16(n * 4);
+  const total = bPtr + n * 4;
   if (!ensureBytes(s, total)) return false;
   s.f32.set(a, 0);
   s.f32.set(b, bPtr >> 2);
@@ -644,8 +648,8 @@ export function simdBinaryF64(
   if (s === null) return false;
   const n = a.length;
   const aPtr = 0;
-  const bPtr = align16(n << 3);
-  const total = bPtr + (n << 3);
+  const bPtr = align16(n * 8);
+  const total = bPtr + n * 8;
   if (!ensureBytes(s, total)) return false;
   s.f64.set(a, 0);
   s.f64.set(b, bPtr >> 3);
@@ -665,7 +669,7 @@ export function simdUnaryF32(op: SimdUnaryF32Op, a: Float32Array, out: Float32Ar
   const s = getState();
   if (s === null) return false;
   const n = a.length;
-  if (!ensureBytes(s, n << 2)) return false;
+  if (!ensureBytes(s, n * 4)) return false;
   s.f32.set(a, 0);
   const ex = s.exports;
   switch (op) {
@@ -712,7 +716,7 @@ export function simdUnaryF32(op: SimdUnaryF32Op, a: Float32Array, out: Float32Ar
       ex.tanh_f32(0, 0, n);
       break;
     case "log":
-      ex.log_f32(0, 0, n);
+      ex.log_f32(0, 0, n, 0.693145751953125, 1.428606765330187e-6, 1);
       break;
     case "expm1":
       ex.expm1_f32(0, 0, n);
@@ -721,16 +725,16 @@ export function simdUnaryF32(op: SimdUnaryF32Op, a: Float32Array, out: Float32Ar
       ex.log1p_f32(0, 0, n);
       break;
     case "log2":
-      ex.log_scaled_f32(0, 0, n, Math.LOG2E);
+      ex.log_f32(0, 0, n, 1, 0, Math.LOG2E);
       break;
     case "log10":
-      ex.log_scaled_f32(0, 0, n, Math.LOG10E);
+      ex.log_f32(0, 0, n, LOG10_2_HI, LOG10_2_LO, Math.LOG10E);
       break;
     case "sinh":
-      ex.hyp_f32(0, 0, n, 0);
+      ex.sinh_f32(0, 0, n);
       break;
     case "cosh":
-      ex.hyp_f32(0, 0, n, 1);
+      ex.cosh_f32(0, 0, n);
       break;
   }
   out.set(s.f32.subarray(0, n));
@@ -742,7 +746,7 @@ export function simdUnaryF64(op: SimdUnaryF64Op, a: Float64Array, out: Float64Ar
   const s = getState();
   if (s === null) return false;
   const n = a.length;
-  if (!ensureBytes(s, n << 3)) return false;
+  if (!ensureBytes(s, n * 8)) return false;
   s.f64.set(a, 0);
   const ex = s.exports;
   switch (op) {
@@ -777,7 +781,7 @@ export function simdClipF32(a: Float32Array, out: Float32Array, lo: number, hi: 
   const s = getState();
   if (s === null) return false;
   const n = a.length;
-  if (!ensureBytes(s, n << 2)) return false;
+  if (!ensureBytes(s, n * 4)) return false;
   s.f32.set(a, 0);
   s.exports.clip_f32(0, 0, n, lo, hi);
   out.set(s.f32.subarray(0, n));
@@ -789,7 +793,7 @@ export function simdSinCosF32(a: Float32Array, out: Float32Array, isCos: boolean
   const s = getState();
   if (s === null) return false;
   const n = a.length;
-  if (!ensureBytes(s, n << 2)) return false;
+  if (!ensureBytes(s, n * 4)) return false;
   s.f32.set(a, 0);
   const ok = s.exports.sincos_f32(0, 0, n, isCos ? 1 : 0);
   if (ok === 0) return false;
@@ -803,7 +807,7 @@ export function simdClassifyF32(a: Float32Array, out: Uint8Array, mode: 0 | 1 | 
   if (s === null) return false;
   const n = a.length;
   const aPtr = 0;
-  const outPtr = align16(n << 2);
+  const outPtr = align16(n * 4);
   const total = outPtr + n;
   if (!ensureBytes(s, total)) return false;
   s.f32.set(a, 0);
@@ -817,7 +821,8 @@ export function simdSumF32(a: Float32Array): number | null {
   const s = getState();
   if (s === null) return null;
   const n = a.length;
-  if (!ensureBytes(s, n << 2)) return null;
+  if (n === 0) return 0;
+  if (!ensureBytes(s, n * 4)) return null;
   s.f32.set(a, 0);
   return s.exports.sum_f32(0, n);
 }
@@ -827,7 +832,8 @@ export function simdSumF64(a: Float64Array): number | null {
   const s = getState();
   if (s === null) return null;
   const n = a.length;
-  if (!ensureBytes(s, n << 3)) return null;
+  if (n === 0) return 0;
+  if (!ensureBytes(s, n * 8)) return null;
   s.f64.set(a, 0);
   return s.exports.sum_f64(0, n);
 }
@@ -837,7 +843,7 @@ export function simdMaxF32(a: Float32Array): number | null {
   const s = getState();
   if (s === null || a.length === 0) return null;
   const n = a.length;
-  if (!ensureBytes(s, n << 2)) return null;
+  if (!ensureBytes(s, n * 4)) return null;
   s.f32.set(a, 0);
   return s.exports.max_f32(0, n);
 }
@@ -847,7 +853,7 @@ export function simdMinF32(a: Float32Array): number | null {
   const s = getState();
   if (s === null || a.length === 0) return null;
   const n = a.length;
-  if (!ensureBytes(s, n << 2)) return null;
+  if (!ensureBytes(s, n * 4)) return null;
   s.f32.set(a, 0);
   return s.exports.min_f32(0, n);
 }
@@ -857,7 +863,7 @@ export function simdSumSqCenteredF32(a: Float32Array, mean: number): number | nu
   const s = getState();
   if (s === null) return null;
   const n = a.length;
-  if (!ensureBytes(s, n << 2)) return null;
+  if (!ensureBytes(s, n * 4)) return null;
   s.f32.set(a, 0);
   return s.exports.sumsq_centered_f32(0, n, mean);
 }
@@ -867,7 +873,7 @@ export function simdSumSqF64(a: Float64Array): number | null {
   const s = getState();
   if (s === null) return null;
   const n = a.length;
-  if (!ensureBytes(s, n << 3)) return null;
+  if (!ensureBytes(s, n * 8)) return null;
   s.f64.set(a, 0);
   return s.exports.sumsq_f64(0, n);
 }
@@ -877,7 +883,7 @@ export function simdArangeF32(out: Float32Array, start: number, step: number): b
   const s = getState();
   if (s === null) return false;
   const n = out.length;
-  if (!ensureBytes(s, n << 2)) return false;
+  if (!ensureBytes(s, n * 4)) return false;
   s.exports.arange_f32(0, start, step, n);
   out.set(s.f32.subarray(0, n));
   return true;
@@ -893,7 +899,7 @@ export function simdCompareF32(
   const s = getState();
   if (s === null) return false;
   const n = a.length;
-  const aBytes = n << 2;
+  const aBytes = n * 4;
   const aPtr = 0;
   const bPtr = align16(aBytes);
   const outPtr = align16(bPtr + aBytes);
