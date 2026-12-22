@@ -8,6 +8,7 @@ import {
 } from "../../src/core/backend/cpu_simd";
 import { DataValidationError } from "../../src/core/errors";
 import { inv, solve } from "../../src/linalg";
+import { pairwiseEuclidean } from "../../src/metrics";
 import {
   cos,
   dot,
@@ -253,5 +254,102 @@ describe("SIMD kernel regressions", () => {
     expect(() => inv(a)).toThrow(overflow);
     expect(() => solve(a, b)).toThrow(overflow);
     expect(() => solve(a, b.reshape([size, 1]))).toThrow(overflow);
+  });
+
+  it("pairwiseEuclidean keeps its accuracy for rows far from the origin", () => {
+    const offset = 2 ** 30;
+    const near = Array.from({ length: 40 }, (_, i) =>
+      Array.from({ length: 9 }, (_, j) => ((i * 7 + j * 5) % 11) / 8)
+    );
+    const shifted = tensor(
+      near.map((row) => row.map((v) => v + offset)),
+      { dtype: "float64" }
+    );
+    const d = pairwiseEuclidean(shifted).toArray() as number[][];
+    // The shift is exact in float64, so the distances are those of the unshifted rows.
+    near.forEach((row, i) => {
+      near.forEach((other, j) => {
+        const want = Math.sqrt(row.reduce((s, v, k) => s + (v - (other[k] as number)) ** 2, 0));
+        expect(d[i]?.[j]).toBeCloseTo(want, 12);
+      });
+    });
+    const same = pairwiseEuclidean(shifted, shifted).toArray() as number[][];
+    for (let i = 0; i < 40; i++) expect(same[i]?.[i]).toBe(0);
+  });
+
+  it("pairwiseEuclidean is accurate for every block size, spread or close rows", () => {
+    const rows = (count: number, d: number, seed: number, offset: number): number[][] =>
+      Array.from({ length: count }, (_, i) =>
+        Array.from({ length: d }, (_, j) => offset + (((i + seed) * 37 + j * 11) % 101) / 64 - 0.75)
+      );
+    const check = (x: number[][], y?: number[][]): void => {
+      const tx = tensor(x, { dtype: "float64" });
+      const got =
+        y === undefined
+          ? pairwiseEuclidean(tx)
+          : pairwiseEuclidean(tx, tensor(y, { dtype: "float64" }));
+      const values = got.toArray() as number[][];
+      const others = y ?? x;
+      expect(got.shape).toEqual([x.length, others.length]);
+      x.forEach((row, i) => {
+        others.forEach((other, j) => {
+          const want = Math.hypot(...row.map((v, k) => v - (other[k] as number)));
+          const v = values[i]?.[j] as number;
+          expect(Math.abs(v - want)).toBeLessThanOrEqual(want * 1e-11);
+          if (y === undefined) expect(v).toBe(values[j]?.[i]);
+        });
+      });
+    };
+    // 40 or more features with two inputs use the matrix product, everything else the differences.
+    for (const [n, m, d] of [
+      [1, 1, 2049],
+      [1, 7, 300],
+      [2, 3, 401],
+      [3, 5, 257],
+      [5, 9, 64],
+      [9, 6, 41],
+      [30, 31, 39],
+      [33, 34, 3],
+      [50, 47, 1],
+    ] as const) {
+      // Offset 2^20 leaves the matrix product no correct digits, so every pair is close.
+      for (const offset of [0, 2 ** 20]) {
+        check(rows(n, d, 0, offset), rows(m, d, 5, offset));
+        check(rows(Math.max(n, m), d, 0, offset));
+      }
+    }
+    // A few close pairs among spread rows, equal rows and a row of zeros.
+    const x = rows(20, 48, 0, 0).map((row, i) => row.map((v) => v * (i + 1)));
+    const y = x.map((row, i) => row.map((v) => (i % 5 === 0 ? v * (1 + 2 ** -30) : v + i + 1)));
+    check(x, y);
+    check(
+      x,
+      x.map((row) => [...row])
+    );
+    check([...x, new Array<number>(48).fill(0)], y);
+  });
+
+  it("pairwiseEuclidean scales values whose squares overflow or underflow", () => {
+    for (const scale of [1e200, 1e-200, 1e-160]) {
+      for (const d of [6, 48]) {
+        const x = Array.from({ length: 24 }, (_, i) =>
+          Array.from({ length: d }, (_, j) => (((i * 7 + j * 5) % 11) - 5) * scale)
+        );
+        // With small values, also rows of ordinary size next to the small ones.
+        if (scale < 1) x[3] = x[4] = new Array<number>(d).fill(1);
+        const tx = tensor(x, { dtype: "float64" });
+        const ty = tensor(x, { dtype: "float64" });
+        for (const got of [pairwiseEuclidean(tx), pairwiseEuclidean(tx, ty)]) {
+          const values = got.toArray() as number[][];
+          x.forEach((row, i) => {
+            x.forEach((other, j) => {
+              const want =
+                Math.hypot(...row.map((v, k) => v / scale - (other[k] as number) / scale)) * scale;
+              expect(Math.abs((values[i]?.[j] as number) - want)).toBeLessThanOrEqual(want * 1e-12);
+            });
+          });
+        }
+      }
+    }
   });
 });

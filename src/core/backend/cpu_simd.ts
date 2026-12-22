@@ -81,6 +81,22 @@ interface SimdExports {
   classify_f32: (a: number, out: number, n: number, mode: number) => void;
   sum_f32: RedFn;
   sum_f64: RedFn;
+  euclidean_f64: (
+    a: number,
+    b: number,
+    out: number,
+    n: number,
+    k: number,
+    m: number,
+    symmetric: number
+  ) => void;
+  product_to_euclidean_f64: (
+    c: number,
+    xNorms: number,
+    yNorms: number,
+    n: number,
+    m: number
+  ) => number;
   all_finite_f32: RedFn;
   all_finite_f64: RedFn;
   max_f32: RedFn;
@@ -204,6 +220,10 @@ function buildState(instance: WebAssembly.Instance): SimdState {
     classify_f32: raw["classify_f32"] as SimdExports["classify_f32"],
     sum_f32: raw["sum_f32"] as RedFn,
     sum_f64: raw["sum_f64"] as RedFn,
+    euclidean_f64: raw["euclidean_f64"] as SimdExports["euclidean_f64"],
+    product_to_euclidean_f64: raw[
+      "product_to_euclidean_f64"
+    ] as SimdExports["product_to_euclidean_f64"],
     all_finite_f32: raw["all_finite_f32"] as RedFn,
     all_finite_f64: raw["all_finite_f64"] as RedFn,
     max_f32: raw["max_f32"] as RedFn,
@@ -540,6 +560,73 @@ export function simdGemmF64TN(
   s.exports.gemm_f64_tn(aPtr, bPtr, cPtr, m, k, n);
   out.set(s.f64.subarray(cPtr >> 3, (cPtr >> 3) + cLen), oOff);
   return true;
+}
+
+/**
+ * Euclidean distances between the rows of A[n,k] and B[m,k] in float64, summed from the
+ * differences. When `a` and `b` are the same array the result is symmetric with a zero diagonal.
+ * The squares are not scaled, so they must not overflow or underflow.
+ */
+export function simdEuclideanF64(
+  a: Float64Array,
+  b: Float64Array,
+  out: Float64Array,
+  n: number,
+  k: number,
+  m: number
+): boolean {
+  const s = getState();
+  if (s === null) return false;
+  const aLen = n * k;
+  const cLen = n * m;
+  const symmetric = a === b;
+  const bPtr = symmetric ? 0 : align16(aLen * 8);
+  const cPtr = align16(bPtr + m * k * 8);
+  if (!ensureBytes(s, cPtr + cLen * 8)) return false;
+  copyF64In(s.f64, 0, a, 0, aLen);
+  if (!symmetric) copyF64In(s.f64, bPtr >> 3, b, 0, m * k);
+  s.exports.euclidean_f64(0, bPtr, cPtr, n, k, m, symmetric ? 1 : 0);
+  out.set(s.f64.subarray(cPtr >> 3, (cPtr >> 3) + cLen));
+  return true;
+}
+
+/**
+ * Euclidean distances like {@link simdEuclideanF64}, but from the matrix product, which is faster
+ * for many columns. Returns the number of distances that this method cannot compute accurately,
+ * which are NaN in `out`, or `null` when unavailable or when a row is too large or too small to
+ * square (an all-zero row included).
+ */
+export function simdEuclideanFromProductF64(
+  a: Float64Array,
+  b: Float64Array,
+  out: Float64Array,
+  n: number,
+  k: number,
+  m: number
+): number | null {
+  const s = getState();
+  if (s === null) return null;
+  const bPtr = align16(n * k * 8);
+  const cPtr = align16(bPtr + m * k * 8);
+  const xNorms = align16(cPtr + n * m * 8);
+  const yNorms = align16(xNorms + n * 8);
+  if (!ensureBytes(s, yNorms + m * 8)) return null;
+  copyF64In(s.f64, 0, a, 0, n * k);
+  copyF64In(s.f64, bPtr >> 3, b, 0, m * k);
+  for (const [rows, count, norms] of [
+    [0, n, xNorms],
+    [bPtr, m, yNorms],
+  ] as const) {
+    for (let i = 0; i < count; i++) {
+      const norm = s.exports.sumsq_f64(rows + i * k * 8, k);
+      if (!(norm < 1e280 && norm > 1e-280)) return null;
+      s.f64[(norms >> 3) + i] = norm;
+    }
+  }
+  s.exports.gemm_f64_nt(0, bPtr, cPtr, n, k, m);
+  const kept = s.exports.product_to_euclidean_f64(cPtr, xNorms, yNorms, n, m);
+  out.set(s.f64.subarray(cPtr >> 3, (cPtr >> 3) + n * m));
+  return n * m - kept;
 }
 
 /**

@@ -5,10 +5,17 @@
  * @see {@link https://deepbox.dev/docs/metrics-clustering | Deepbox Metrics}
  */
 
-import { simdGemmF64NT } from "../core/backend/cpu_simd";
+import {
+  simdEuclideanF64,
+  simdEuclideanFromProductF64,
+  simdGemmF64NT,
+} from "../core/backend/cpu_simd";
 import { InvalidParameterError, ShapeError } from "../core/errors";
 import { type Tensor, Tensor as TensorClass } from "../ndarray";
 import { euclideanDistance, readFiniteFloat64 } from "./_internal";
+
+/** From this many features on, a matrix product is faster than summing squared differences. */
+const PRODUCT_MIN_FEATURES = 40;
 
 type Matrix = { readonly data: Float64Array; readonly rows: number; readonly cols: number };
 
@@ -64,6 +71,56 @@ function distanceMatrix(
 }
 
 /**
+ * Fill `out` with distances summed from the squared differences. Returns false when the kernel is
+ * unavailable or when a square could overflow.
+ */
+function euclideanFromDifferences(x: Matrix, y: Matrix, out: Float64Array): boolean {
+  let max = 0;
+  let min = Number.POSITIVE_INFINITY;
+  for (const { data } of x === y ? [x] : [x, y]) {
+    for (let i = 0; i < data.length; i++) {
+      const v = Math.abs(data[i] as number);
+      if (v > max) max = v;
+      if (v < min && v !== 0) min = v;
+    }
+  }
+  const d = x.cols;
+  if (max >= 1e140 || !simdEuclideanF64(x.data, y.data, out, x.rows, d, y.rows)) return false;
+  // Between values that are 0 or at least 1e-130 in magnitude, a difference is 0 or at least
+  // 1e-146, so its square keeps all digits. Only smaller values can need the scaled sum.
+  if (min < 1e-130) {
+    for (let i = 0; i < out.length; i++) {
+      if ((out[i] as number) < 1e-145) {
+        const row = Math.floor(i / y.rows);
+        out[i] = euclideanDistance(x.data, row * d, y.data, (i - row * y.rows) * d, d);
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * Fill `out` with distances from the matrix product, and from the differences where that is
+ * inaccurate. Returns false when the kernel cannot be used, or when more than 1 in 16 pairs need
+ * the differences, because the direct kernel is then faster for the whole matrix.
+ */
+function euclideanFromProduct(x: Matrix, y: Matrix, out: Float64Array): boolean {
+  const n = x.rows;
+  const m = y.rows;
+  const d = x.cols;
+  const inaccurate = simdEuclideanFromProductF64(x.data, y.data, out, n, d, m);
+  if (inaccurate === null || inaccurate * 16 > n * m) return false;
+  for (let i = 0; i < n && inaccurate > 0; i++) {
+    for (let j = 0; j < m; j++) {
+      if (Number.isNaN(out[i * m + j])) {
+        out[i * m + j] = euclideanDistance(x.data, i * d, y.data, j * d, d);
+      }
+    }
+  }
+  return true;
+}
+
+/**
  * Compute pairwise Euclidean distances between rows.
  *
  * Without `Y` the result is the symmetric [n, n] matrix of distances between the
@@ -92,58 +149,14 @@ export function pairwiseEuclidean(X: Tensor, Y?: Tensor): Tensor {
   const n = x.rows;
   const m = y.rows;
   const d = x.cols;
-  // Use GEMM identity ||x - y||^2 = ||x||^2 + ||y||^2 - 2 x.y when safe from
-  // squaring overflow/underflow and large enough to amortize WASM SIMD GEMM.
-  if (n * m * d >= 2048 && n > 0 && m > 0 && d > 0) {
-    const xNorm2 = new Float64Array(n);
-    let maxAbs = 0;
-    const xd = x.data;
-    for (let i = 0; i < n; i++) {
-      const base = i * d;
-      let s = 0;
-      for (let k = 0; k < d; k++) {
-        const v = xd[base + k] as number;
-        const av = Math.abs(v);
-        if (av > maxAbs) maxAbs = av;
-        s += v * v;
-      }
-      xNorm2[i] = s;
-    }
-    let yNorm2: Float64Array;
-    if (symmetric) {
-      yNorm2 = xNorm2;
-    } else {
-      yNorm2 = new Float64Array(m);
-      const yd = y.data;
-      for (let j = 0; j < m; j++) {
-        const base = j * d;
-        let s = 0;
-        for (let k = 0; k < d; k++) {
-          const v = yd[base + k] as number;
-          const av = Math.abs(v);
-          if (av > maxAbs) maxAbs = av;
-          s += v * v;
-        }
-        yNorm2[j] = s;
-      }
-    }
-    if (maxAbs < 1e140 && (maxAbs === 0 || maxAbs > 1e-140)) {
-      const out = new Float64Array(n * m);
-      if (simdGemmF64NT(x.data, 0, y.data, 0, out, 0, n, d, m)) {
-        for (let i = 0; i < n; i++) {
-          const xi = xNorm2[i] as number;
-          const row = i * m;
-          for (let j = 0; j < m; j++) {
-            if (symmetric && i === j) {
-              out[row + j] = 0;
-            } else {
-              const d2 = xi + (yNorm2[j] as number) - 2 * (out[row + j] as number);
-              out[row + j] = d2 > 0 ? Math.sqrt(d2) : 0;
-            }
-          }
-        }
-        return wrapMatrix(out, n, m);
-      }
+  // Large enough to amortize the copies into WASM memory.
+  if (n * m * d >= 2048) {
+    const out = new Float64Array(n * m);
+    if (
+      (!symmetric && d >= PRODUCT_MIN_FEATURES && euclideanFromProduct(x, y, out)) ||
+      euclideanFromDifferences(x, y, out)
+    ) {
+      return wrapMatrix(out, n, m);
     }
   }
   return distanceMatrix(x, y, symmetric, euclideanDistance);

@@ -364,6 +364,100 @@ function allFinite(type, shift) {
   )`;
 }
 
+/**
+ * euclidean_f64(a, b, out, n, k, m, symmetric): out[i, j] = |a_i - b_j| for the rows of A[n, k]
+ * and B[m, k], summed from the squared differences, two rows of A by four rows of B at a time.
+ * The indexes of a block are clamped to the last row, so the edges compute a row again instead of
+ * needing blocks of other sizes. When symmetric is 1, A and B are the same matrix: only the
+ * blocks from the diagonal on are computed, and each distance is stored twice.
+ */
+function euclideanF64() {
+  const rows = [0, 1];
+  const cols = [0, 1, 2, 3];
+  const pairs = rows.flatMap((r) => cols.map((c) => [r, c]));
+  const each = (list, fn) => list.map(fn).join("\n            ");
+  const vectors = [...pairs.map(([r, c]) => `s${r}${c}`), "x0", "x1", "y", "d"];
+  const ints = "i i1 j p end a0 a1 o0 o1 b0 b1 b2 b3 j1 j2 j3".split(" ");
+  const addI = (a, b) => `(i32.add ${a} ${b})`;
+  const int = (value) => `(i32.const ${value})`;
+  const clamp = (value, count) => {
+    const last = `(i32.sub ${get(count)} ${int(1)})`;
+    return `(select ${value} ${last} (i32.lt_s ${value} ${last}))`;
+  };
+  const rowBytes = `(i32.shl ${get("k")} ${int(3)})`;
+  const column = (c) => (c === 0 ? "j" : `j${c}`);
+  const startRow = (r, index) => `${set(`a${r}`, addI(get("a"), `(i32.mul ${index} ${rowBytes})`))}
+        ${set(`o${r}`, outRow(index))}`;
+  const accumulate = (r, c) => `${set("d", `(f64x2.sub ${get(`x${r}`)} ${get("y")})`)}
+            ${set(`s${r}${c}`, `(f64x2.add ${get(`s${r}${c}`)} (f64x2.mul ${get("d")} ${get("d")}))`)}`;
+  const step = (load) => {
+    const at = (base) => `(${load} ${addI(get(base), get("p"))})`;
+    return `${each(rows, (r) => set(`x${r}`, at(`a${r}`)))}
+            ${each(cols, (c) => `${set("y", at(`b${c}`))} ${each(rows, (r) => accumulate(r, c))}`)}`;
+  };
+  const LOW_LANES = "0 1 2 3 4 5 6 7 16 17 18 19 20 21 22 23";
+  const HIGH_LANES = "8 9 10 11 12 13 14 15 24 25 26 27 28 29 30 31";
+  const cell = (row, col) => addI(row, `(i32.shl ${col} ${int(3)})`);
+  const finish = (r, c) => {
+    const both = `${get(`s${r}${c}`)} ${get(`s${r}${c + 1}`)}`;
+    const store = (lane) =>
+      `(v128.store64_lane ${lane} ${cell(get(`o${r}`), get(column(c + lane)))} ${get(`s${r}${c}`)})`;
+    return `${set(`s${r}${c}`, `(f64x2.sqrt (f64x2.add (i8x16.shuffle ${LOW_LANES} ${both}) (i8x16.shuffle ${HIGH_LANES} ${both})))`)}
+            ${store(0)}
+            ${store(1)}`;
+  };
+  const outRow = (index) => addI(get("out"), `(i32.mul ${index} (i32.shl ${get("m")} ${int(3)}))`);
+  const mirror = (r, c) =>
+    `(v128.store64_lane ${c & 1} ${cell(outRow(get(column(c))), get(r === 0 ? "i" : "i1"))} ${get(`s${r}${c & 2}`)})`;
+  return `(func (export "euclidean_f64") (param $a i32) (param $b i32) (param $out i32) (param $n i32) (param $k i32) (param $m i32) (param $symmetric i32)
+    ${ints.map((name) => `(local $${name} i32)`).join(" ")}
+    ${declare(vectors)}
+    ${set("end", `(i32.shl (i32.and ${get("k")} ${int(-2)}) ${int(3)})`)}
+    (block $di
+      (loop $li
+        (br_if $di (i32.ge_s ${get("i")} ${get("n")}))
+        ${startRow(0, get("i"))}
+        ${set("i1", clamp(addI(get("i"), int(1)), "n"))}
+        ${startRow(1, get("i1"))}
+        ${set("j", `(i32.mul (i32.and ${get("i")} ${int(-4)}) ${get("symmetric")})`)}
+        (block $dj
+          (loop $lj
+            (br_if $dj (i32.ge_s ${get("j")} ${get("m")}))
+            ${each([1, 2, 3], (c) => set(column(c), clamp(addI(get("j"), int(c)), "m")))}
+            ${each(cols, (c) => set(`b${c}`, addI(get("b"), `(i32.mul ${get(column(c))} ${rowBytes})`)))}
+            ${each(pairs, ([r, c]) => set(`s${r}${c}`, "(v128.const i64x2 0 0)"))}
+            ${set("p", int(0))}
+            (block $dp
+              (loop $lp
+                (br_if $dp (i32.ge_u ${get("p")} ${get("end")}))
+                ${step("v128.load")}
+                ${set("p", addI(get("p"), int(16)))}
+                (br $lp)
+              )
+            )
+            (if (i32.and ${get("k")} ${int(1)}) (then ${step("v128.load64_zero")}))
+            ${each(rows, (r) => each([0, 2], (c) => finish(r, c)))}
+            (if ${get("symmetric")} (then ${each(pairs, ([r, c]) => mirror(r, c))}))
+            ${set("j", addI(get("j"), int(4)))}
+            (br $lj)
+          )
+        )
+        ${set("i", addI(get("i"), int(2)))}
+        (br $li)
+      )
+    )
+  )`;
+}
+
+/** Two distances of product_to_euclidean_f64, in the local square; keep is set where they are kept. */
+const distanceFromProduct = (
+  load
+) => `(local.set $scale (f64x2.add (local.get $x) (${load} (i32.add (local.get $yNorms) (local.get $j)))))
+            (local.set $square (${load} (i32.add (local.get $c) (local.get $j))))
+            (local.set $square (f64x2.sub (local.get $scale) (f64x2.add (local.get $square) (local.get $square))))
+            (local.set $keep (f64x2.gt (local.get $square) (f64x2.mul (local.get $limit) (local.get $scale))))
+            (local.set $square (v128.bitselect (f64x2.sqrt (local.get $square)) (local.get $nan) (local.get $keep)))`;
+
 const absAtMost = (x, limit) => `(f32x4.le (f32x4.abs ${get(x)}) ${get(limit)})`;
 const LIMIT_87 = { limit: f4("87.0") };
 
@@ -2516,6 +2610,53 @@ ${guardedKernel({
       )
     )
     (local.get $s)
+  )
+
+  ;; Pairwise Euclidean distances
+  ${euclideanF64()}
+
+  ;; product_to_euclidean_f64(c, xNorms, yNorms, n, m): replaces the products C[n, m] = X @ Y^T by
+  ;; sqrt(|x|^2 + |y|^2 - 2 x.y). That loses its accuracy when two rows are close together relative
+  ;; to their length, so distances whose square is at most 2^-10 of |x|^2 + |y|^2 become NaN
+  ;; instead. The result is the number of the others, whose relative error is near 1e3 * k * 2^-53.
+  (func (export "product_to_euclidean_f64")
+    (param $c i32) (param $xNorms i32) (param $yNorms i32) (param $n i32) (param $m i32) (result i32)
+    (local $j i32) (local $even i32) (local $width i32) (local $endX i32) (local $exact i64)
+    ${declare(["x", "limit", "nan", "scale", "square", "keep", "count"])}
+    (local.set $limit (f64x2.splat (f64.const 0.0009765625)))
+    (local.set $nan (f64x2.splat (f64.const nan)))
+    (local.set $width (i32.shl (local.get $m) (i32.const 3)))
+    (local.set $even (i32.and (local.get $width) (i32.const -16)))
+    (local.set $endX (i32.add (local.get $xNorms) (i32.shl (local.get $n) (i32.const 3))))
+    (block $di
+      (loop $li
+        (br_if $di (i32.ge_u (local.get $xNorms) (local.get $endX)))
+        (local.set $x (v128.load64_splat (local.get $xNorms)))
+        (local.set $j (i32.const 0))
+        (block $dj
+          (loop $lj
+            (br_if $dj (i32.ge_u (local.get $j) (local.get $even)))
+            ${distanceFromProduct("v128.load")}
+            (local.set $count (i64x2.sub (local.get $count) (local.get $keep)))
+            (v128.store (i32.add (local.get $c) (local.get $j)) (local.get $square))
+            (local.set $j (i32.add (local.get $j) (i32.const 16)))
+            (br $lj)
+          )
+        )
+        (if (i32.and (local.get $m) (i32.const 1))
+          (then
+            ${distanceFromProduct("v128.load64_splat")}
+            (local.set $exact (i64.sub (local.get $exact) (i64x2.extract_lane 0 (local.get $keep))))
+            (v128.store64_lane 0 (i32.add (local.get $c) (local.get $j)) (local.get $square))
+          )
+        )
+        (local.set $c (i32.add (local.get $c) (local.get $width)))
+        (local.set $xNorms (i32.add (local.get $xNorms) (i32.const 8)))
+        (br $li)
+      )
+    )
+    (i32.wrap_i64 (i64.add (local.get $exact)
+      (i64.add (i64x2.extract_lane 0 (local.get $count)) (i64x2.extract_lane 1 (local.get $count)))))
   )
 
   ;; Finiteness checks for the products and their inputs
