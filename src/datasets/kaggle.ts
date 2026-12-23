@@ -38,9 +38,16 @@ export type KaggleFetchOptions = {
    * bytes have been read, so `totalBytes` is at most `maxBytes`.
    */
   readonly maxBytes?: number;
-  /** API base URL override (mirrors, proxies, tests). Default: the Kaggle v1 API. */
+  /**
+   * API base URL override (mirrors, proxies, tests). Default: the Kaggle v1 API. The API key is
+   * sent to this address, so it must use https unless it is on this machine (`localhost`,
+   * `127.0.0.1` or `[::1]`).
+   */
   readonly apiBaseUrl?: string;
-  /** Abort signal forwarded to `fetch`. */
+  /**
+   * Abort signal forwarded to `fetch`. There is no default time limit, because datasets can be
+   * large. Pass `AbortSignal.timeout(ms)` to set one.
+   */
   readonly signal?: AbortSignal;
 };
 
@@ -74,6 +81,9 @@ export type KaggleDownloadResult = {
 
 const KAGGLE_API_BASE = "https://www.kaggle.com/api/v1";
 
+/** Hosts that never leave this machine, where http does not expose the API key. */
+const LOCAL_HOST = /^(?:localhost|127\.0\.0\.1|\[::1\])$/;
+
 function apiBase(options: KaggleFetchOptions): string {
   const base = (options.apiBaseUrl ?? KAGGLE_API_BASE).replace(/\/+$/, "");
   if (options.apiBaseUrl !== undefined) {
@@ -90,6 +100,13 @@ function apiBase(options: KaggleFetchOptions): string {
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
       throw new InvalidParameterError(
         `apiBaseUrl must use http or https protocol; received "${parsed.protocol}"`,
+        "apiBaseUrl",
+        options.apiBaseUrl
+      );
+    }
+    if (parsed.protocol === "http:" && !LOCAL_HOST.test(parsed.hostname)) {
+      throw new InvalidParameterError(
+        "apiBaseUrl must use https, because the Kaggle API key is sent with every request; http is accepted only for localhost",
         "apiBaseUrl",
         options.apiBaseUrl
       );

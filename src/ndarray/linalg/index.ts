@@ -680,9 +680,10 @@ function contractKernel(a: Tensor, b: Tensor, op: ContractionOp): Tensor {
  *   (b,m,k) x (k,) -> (b,m) and (k,) x (b,k,n) -> (b,n).
  *
  * Both operands must have the same dtype. The only mixed case allowed is
- * float32 with float64, which gives float64. Float products are accumulated in
- * float64. int32 results wrap around like NumPy, bool results are the logical
- * product (OR of ANDs), and int64 results throw if they leave the int64 range.
+ * float32 with float64, which gives float64. Large float32 products are accumulated
+ * in float32, and all other float products in float64. int32 results wrap around like
+ * NumPy, bool results are the logical product (OR of ANDs), and int64 results throw if
+ * they leave the int64 range.
  * `0 * Infinity` and `0 * NaN` give NaN as usual.
  *
  * Unlike `numpy.dot`, 0-d operands are rejected (use `mul`), and N-D operands are

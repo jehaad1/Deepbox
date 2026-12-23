@@ -9,10 +9,7 @@ Security fixes are issued for supported release lines only.
 | `1.8.x` | Yes |
 | `1.7.x` | Security fixes only |
 | `1.6.x` | Security fixes only |
-| `1.5.x` | Security fixes only |
-| `1.0.x` | Yes |
-| `0.2.x` | No |
-| `< 0.2.0` | No |
+| `< 1.6.0` | No |
 
 ## Reporting a Vulnerability
 
@@ -77,6 +74,9 @@ When using these features:
 - Pin Deepbox to a supported version in production systems.
 - Validate shapes, dtypes, paths, URLs, and untrusted payloads before passing them into your own application logic.
 - Prefer Deepbox custom errors and strict TypeScript checks when building extensions around the library.
+- Do not pass regular expressions from untrusted users to string methods such as `str.contains` and `str.replace`. JavaScript regular expressions have no time limit, and some patterns never finish.
+- Do not fetch a URL chosen by an untrusted user without checking its host first. The dataset and `DataFrame` loaders do not block private network addresses.
+- Set `maxBytes` or `timeout` when you load files from sources you do not control.
 - Review file-system interactions around serialization and figure export when paths are influenced by user input.
 
 ## Disclosure
@@ -96,4 +96,4 @@ Public disclosure happens after a fix is available or a coordinated disclosure w
 - Repository: [https://github.com/jehaad1/Deepbox](https://github.com/jehaad1/Deepbox)
 - Website: [https://deepbox.dev](https://deepbox.dev)
 
-Last updated: October 3, 2026
+Last updated: December 23, 2026

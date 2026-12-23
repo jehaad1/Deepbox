@@ -25,6 +25,9 @@ exports were removed or renamed.
   stop at 1 GB or 10 minutes when they fetch a URL. Set `maxBytes` or `timeout` to
   change that. Files read through Node.js are not affected.
 
+- **Kaggle over plain HTTP.** `apiBaseUrl` must use https, except on this machine, because
+  the API key is sent to it.
+
 ### Fixed
 
 - **Element-wise `maximum` and `minimum` on float32 tensors.** In 1.7.0, for two
@@ -57,6 +60,8 @@ exports were removed or renamed.
   rejected before memory is allocated.
 - **Download limits.** `readCsv` and `readJson` over a URL, and the JSON mirrors of
   the text datasets, are limited in size, and the readers in time as well.
+- **Kaggle API key.** The key is no longer sent to a remote `http:` address given as
+  `apiBaseUrl`, where others on the network could read it.
 
 ### Performance
 
