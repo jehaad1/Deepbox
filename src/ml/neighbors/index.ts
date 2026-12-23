@@ -107,8 +107,11 @@ abstract class KNeighborsBase {
 
   /** Row-major snapshot of the training samples (taken at fit time). */
   protected xTrain_?: Float64Array;
-  /** Buffer for the squared distances of one query to all training samples. */
-  private distances_ = new Float64Array(0);
+  /** Squared distances of one query to all training samples, made when needed. */
+  private distances_: Float64Array | null = null;
+  private queries_ = 0;
+  /** Whether the latest probe found that most samples need most of their features. */
+  private allFeatures_ = false;
   protected nTrain_ = 0;
   protected nFeaturesIn_ = 0;
   protected fitted = false;
@@ -153,7 +156,8 @@ abstract class KNeighborsBase {
     this.xTrain_ = new Float64Array(toFloat64View(X));
     this.nTrain_ = X.shape[0] ?? 0;
     this.nFeaturesIn_ = X.shape[1] ?? 0;
-    this.distances_ = new Float64Array(this.nTrain_);
+    this.distances_ = null;
+    this.queries_ = 0;
   }
 
   /**
@@ -179,19 +183,28 @@ abstract class KNeighborsBase {
     let limit = Number.POSITIVE_INFINITY;
 
     if (euclidean) {
-      // With many features it pays off to stop inside a row that is already too far away.
-      const all = nF <= 32 ? this.distances_ : null;
-      if (all !== null) squaredDistances(query, offset, train, nTrain, nF, all);
+      // Sums only grow, so a sample that is too far away needs no more features. Few features
+      // decide in clustered data, but in spread out data it is faster to add all of them, several
+      // samples at a time. One query in 64 starts with few features and counts what the others
+      // cost, where a sample that needs them costs about 8 more, for the branch that was not
+      // expected. The result is the same either way.
+      if (this.distances_ === null) this.distances_ = new Float64Array(nTrain);
+      const sums = this.distances_;
+      const probe = this.queries_++ % 64 === 0;
+      const first = probe || !this.allFeatures_ ? Math.min(3, nF) : nF;
+      squaredDistances(query, offset, train, nTrain, nF, sums, first);
+      let more = 0;
       for (let i = 0; i < nTrain; i++) {
-        if (all !== null && (all[i] as number) >= limit) continue;
-        if (i === exclude) continue;
+        let acc = sums[i] as number;
+        if (acc >= limit || i === exclude) continue;
         const base = i * nF;
-        let acc = all === null ? 0 : (all[i] as number);
-        for (let f = all === null ? 0 : nF; f < nF; f++) {
+        let f = first;
+        for (; f < nF; f++) {
           const diff = (query[offset + f] as number) - (train[base + f] as number);
           acc += diff * diff;
           if (acc >= limit) break;
         }
+        more += f - first + 8;
         if (acc >= limit) continue;
 
         let pos = count;
@@ -209,6 +222,7 @@ abstract class KNeighborsBase {
         bestIdx[pos] = i;
         if (count === k) limit = bestKey[k - 1] as number;
       }
+      if (probe) this.allFeatures_ = more > 0.4 * nTrain * nF;
       for (let j = 0; j < count; j++) bestKey[j] = Math.sqrt(bestKey[j] as number);
     } else {
       for (let i = 0; i < nTrain; i++) {

@@ -9,14 +9,18 @@
  * @see {@link https://deepbox.dev/docs/ml-overview | Machine learning}
  */
 
-/** `out[i] = |q - row i|²` for the vector of `d` elements at `q[at]` and `n` rows of `rows`. */
+/**
+ * `out[i] = |q - row i|²` for the vector of `d` elements at `q[at]` and `n` rows of `rows`. With
+ * `used`, only the first `used` elements count.
+ */
 export function squaredDistances(
   q: Float64Array,
   at: number,
   rows: Float64Array,
   n: number,
   d: number,
-  out: Float64Array
+  out: Float64Array,
+  used = d
 ): void {
   let i = 0;
   for (; i + 3 < n; i += 4) {
@@ -28,7 +32,7 @@ export function squaredDistances(
     let s1 = 0;
     let s2 = 0;
     let s3 = 0;
-    for (let k = 0; k < d; k++) {
+    for (let k = 0; k < used; k++) {
       const v = q[at + k] as number;
       const d0 = v - (rows[p0 + k] as number);
       const d1 = v - (rows[p1 + k] as number);
@@ -46,7 +50,7 @@ export function squaredDistances(
   }
   for (; i < n; i++) {
     let s = 0;
-    for (let k = 0, p = i * d; k < d; k++) {
+    for (let k = 0, p = i * d; k < used; k++) {
       const diff = (q[at + k] as number) - (rows[p + k] as number);
       s += diff * diff;
     }
