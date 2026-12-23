@@ -21,12 +21,12 @@ import {
   simdMinF32,
   simdSinCosF32,
   simdSumF32,
-  simdSumF64,
   simdSumSqCenteredF32,
   simdSumSqF64,
   simdUnaryF32,
   simdUnaryF64,
 } from "../../src/core/backend/cpu_simd";
+import { sum, tensor } from "../../src/ndarray";
 
 function seededArray(n: number, seed = 42, scale = 2): number[] {
   let s = seed >>> 0;
@@ -321,7 +321,7 @@ describe("CPU WASM SIMD accelerator kernels", () => {
       refSum64 += v;
       refSq64 += v * v;
     }
-    expect(simdSumF64(a64)).toBeCloseTo(refSum64, 11);
+    expect(sum(tensor(a64)).item()).toBeCloseTo(refSum64, 11);
     expect(simdSumSqF64(a64)).toBeCloseTo(refSq64, 11);
   });
 

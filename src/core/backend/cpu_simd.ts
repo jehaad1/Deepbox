@@ -91,7 +91,6 @@ interface SimdExports {
   sincos_f32: (a: number, out: number, n: number, isCos: number) => number;
   classify_f32: (a: number, out: number, n: number, mode: number) => void;
   sum_f32: RedFn;
-  sum_f64: RedFn;
   euclidean_f64: (
     a: number,
     b: number,
@@ -253,7 +252,6 @@ function buildState(instance: WebAssembly.Instance): SimdState {
     sincos_f32: raw["sincos_f32"] as SimdExports["sincos_f32"],
     classify_f32: raw["classify_f32"] as SimdExports["classify_f32"],
     sum_f32: raw["sum_f32"] as RedFn,
-    sum_f64: raw["sum_f64"] as RedFn,
     euclidean_f64: raw["euclidean_f64"] as SimdExports["euclidean_f64"],
     product_to_euclidean_f64: raw[
       "product_to_euclidean_f64"
@@ -1285,17 +1283,6 @@ export function simdSumF32(a: Float32Array): number | null {
   if (!ensureBytes(s, n * 4)) return null;
   s.f32.set(a, 0);
   return s.exports.sum_f32(0, n);
-}
-
-/** Exact float64 sum of float64 array. */
-export function simdSumF64(a: Float64Array): number | null {
-  const s = getState();
-  if (s === null) return null;
-  const n = a.length;
-  if (n === 0) return 0;
-  if (!ensureBytes(s, n * 8)) return null;
-  s.f64.set(a, 0);
-  return s.exports.sum_f64(0, n);
 }
 
 /** Maximum of non-empty float32 array (NaN-propagating). */

@@ -786,29 +786,22 @@ function trapezoids(type) {
 }
 
 /**
- * sum_<type>(a, n) -> f64, accumulated in f64. Four accumulators, because two leave the loop
+ * sum_f32(a, n) -> f64, accumulated in f64. Four accumulators, because two leave the loop
  * waiting for the latency of the additions. They start at -0, the identity of IEEE addition, so
  * a sum of negative zeros is -0 as in the scalar code.
  */
-function sumOf(type) {
-  const { bytes } = elementType(type);
+function sumF32() {
   const at = (offset) => `offset=${offset} (i32.add ${get("a")} ${get("i")})`;
-  const pair = (i) =>
-    type === "f64"
-      ? `(v128.load ${at(16 * i)})`
-      : `(f64x2.promote_low_f32x4 (v128.load64_zero ${at(8 * i)}))`;
-  const one = type === "f64" ? `(f64.load ${at(0)})` : `(f64.promote_f32 (f32.load ${at(0)}))`;
+  const pair = (i) => `(f64x2.promote_low_f32x4 (v128.load64_zero ${at(8 * i)}))`;
+  const one = `(f64.promote_f32 (f32.load ${at(0)}))`;
   const plus = (a, b) => `(f64x2.add ${a} ${b})`;
-  const loop = (
-    count,
-    body
-  ) => `${set("end", mulI(`(i32.and ${get("n")} ${int(-count)})`, int(bytes)))}
+  const loop = (count, body) => `${set("end", mulI(`(i32.and ${get("n")} ${int(-count)})`, int(4)))}
     (block $d (loop $l
       (br_if $d (i32.ge_u ${get("i")} ${get("end")}))
       ${body}
-      ${step("i", count * bytes)}
+      ${step("i", count * 4)}
       (br $l)))`;
-  return `(func (export "sum_${type}") (param $a i32) (param $n i32) (result f64)
+  return `(func (export "sum_f32") (param $a i32) (param $n i32) (result f64)
     ${locals("i32", ["i", "end"])} ${declare(range(4).map((i) => `s${i}`))} ${locals("f64", ["s"])}
     ${lines(range(4), (i) => set(`s${i}`, "(f64x2.splat (f64.const -0))"))}
     ${loop(
@@ -2070,7 +2063,7 @@ ${guardedKernel({
   ;; 6. REDUCTIONS (zero output copy! exact f64 accumulation)
   ;; ════════════════════════════════════════════════════════════════════════
 
-  ${["f32", "f64"].map(sumOf).join("\n")}
+  ${sumF32()}
 
   ;; Pairwise Euclidean distances
   ${euclideanF64()}

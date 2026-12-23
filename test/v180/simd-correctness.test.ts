@@ -7,7 +7,6 @@ import {
   simdGemmF64NT,
   simdLuFactorF64,
   simdMaxF32,
-  simdSumF64,
   simdUnaryF32,
 } from "../../src/core/backend/cpu_simd";
 import { DataValidationError } from "../../src/core/errors";
@@ -97,7 +96,7 @@ describe("SIMD kernel regressions", () => {
     expect(Object.is(sum(negative).item(), -0)).toBe(true);
     expect(Object.is(mean(negative).item(), -0)).toBe(true);
     expect(Object.is(sum(zeros).item(), 0)).toBe(true);
-    expect(Object.is(simdSumF64(new Float64Array(0)), 0)).toBe(true);
+    expect(Object.is(sum(tensor(new Float64Array(0))).item(), 0)).toBe(true);
   });
 
   it("log2 of a power of two and log10 of a power of ten are integers", () => {
