@@ -103,8 +103,8 @@ exports were removed or renamed.
   layers, attention projections, `LayerNorm`, `GroupNorm` and `mseLoss` record one graph node
   instead of many.
 - **Linear algebra.** `svd`, `svdvals`, `qr`, `lstsq`, `pinv`, `hessenberg`, `schur`, `eig`
-  and `eigh` of 100 by 100 matrices are 2.4 to 4.8 times faster, and `cholesky`, `lu`, `solve`,
-  `inv` and `det` 1.4 to 2.3 times. Results are the same bits as before, except that a zero in
+  and `eigh` of 100 by 100 matrices are 2.5 to 4.3 times faster, and `cholesky`, `lu`, `solve`,
+  `inv` and `det` 1.2 to 2 times. Results are the same bits as before, except that a zero in
   the factors of `lu` can have the other sign.
 - **Random and statistics.** Normal, gamma, chi-squared and beta samples, `bootstrap`,
   `gaussian_kde`, shuffling and the solvers that shuffle (`LinearSVC`, `LinearSVR`) are
@@ -112,6 +112,9 @@ exports were removed or renamed.
 - **Machine learning.** `KNeighborsClassifier`, `KNeighborsRegressor`, `LinearRegression`
   and `PCA` are about twice as fast, and `SVC`, `NuSVC`, `SVR` and `LocalOutlierFactor` 1.2 to
   1.5 times, with identical models and predictions.
+- **Fairer benchmarks.** The Deepbox and Python cases now time the same work, on the same
+  data types and with the same model settings, and inputs are built before the timer starts.
+  Win counts from 1.7.0 and earlier are not comparable with new ones.
 - **Package size and startup.** The package is 4% smaller to download and 7% smaller on
   disk than 1.7.0, and imports about 10% faster.
 
