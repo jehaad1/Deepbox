@@ -9,6 +9,41 @@ import { DEVICES, type Device, isDevice } from "../types/device";
 import { DTYPES, type DType, isDType } from "../types/dtype";
 
 /**
+ * Check a shape like {@link validateShape} and return its total size, or -1 when the size exceeds
+ * the safe integer range. Allocates nothing, because every new tensor runs it.
+ *
+ * @internal
+ */
+export function checkedSize(shape: unknown, name = "shape"): number {
+  if (!Array.isArray(shape)) {
+    throw new DataValidationError(`${name} must be an array of integers`);
+  }
+  let size = 1;
+  let tooLarge = false;
+  for (let i = 0; i < shape.length; i++) {
+    const dim: unknown = shape[i];
+    if (typeof dim !== "number" || !Number.isInteger(dim)) {
+      throw new DataValidationError(
+        `${name}[${i}] must be a finite integer; received ${String(dim)}`
+      );
+    }
+    if (dim < 0) {
+      throw new DataValidationError(`${name}[${i}] must be >= 0; received ${dim}`);
+    }
+    if (dim > Number.MAX_SAFE_INTEGER) {
+      throw new DataValidationError(
+        `${name}[${i}] must be a safe integer (<= ${Number.MAX_SAFE_INTEGER}); received ${dim}`
+      );
+    }
+    // A 0 before the limit is reached makes the size 0 whatever follows. It may be a -0.
+    if (dim === 0) size = 0;
+    else if (size > Number.MAX_SAFE_INTEGER / dim) tooLarge = true;
+    else size *= dim;
+  }
+  return tooLarge ? -1 : size;
+}
+
+/**
  * Calculate the total number of elements from a shape.
  *
  * @param shape - The shape to calculate size from
@@ -19,18 +54,11 @@ import { DTYPES, type DType, isDType } from "../types/dtype";
 export function shapeToSize(shape: Shape): number;
 export function shapeToSize(shape: unknown, name?: string): number;
 export function shapeToSize(shape: unknown, name = "shape"): number {
-  const validated = validateShape(shape, name);
-  let size = 1;
-
-  for (const dim of validated) {
-    if (dim === 0) return 0;
-
-    if (size > Number.MAX_SAFE_INTEGER / dim) {
-      throw new DataValidationError(
-        `${name} is too large; total size exceeds ${Number.MAX_SAFE_INTEGER}`
-      );
-    }
-    size *= dim;
+  const size = checkedSize(shape, name);
+  if (size < 0) {
+    throw new DataValidationError(
+      `${name} is too large; total size exceeds ${Number.MAX_SAFE_INTEGER}`
+    );
   }
   return size;
 }
@@ -51,31 +79,8 @@ export function shapeToSize(shape: unknown, name = "shape"): number {
 export function validateShape(shape: Shape, name?: string): Shape;
 export function validateShape(shape: unknown, name?: string): Shape;
 export function validateShape(shape: unknown, name = "shape"): Shape {
-  if (!Array.isArray(shape)) {
-    throw new DataValidationError(`${name} must be an array of integers`);
-  }
-
-  const validated: number[] = [];
-  for (let i = 0; i < shape.length; i++) {
-    const dim: unknown = shape[i];
-
-    if (typeof dim !== "number" || !Number.isFinite(dim) || !Number.isInteger(dim)) {
-      throw new DataValidationError(
-        `${name}[${i}] must be a finite integer; received ${String(dim)}`
-      );
-    }
-    if (dim < 0) {
-      throw new DataValidationError(`${name}[${i}] must be >= 0; received ${dim}`);
-    }
-    if (!Number.isSafeInteger(dim)) {
-      throw new DataValidationError(
-        `${name}[${i}] must be a safe integer (<= ${Number.MAX_SAFE_INTEGER}); received ${dim}`
-      );
-    }
-    validated.push(dim);
-  }
-
-  return validated;
+  checkedSize(shape, name);
+  return (shape as Shape).slice();
 }
 
 /**

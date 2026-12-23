@@ -9,7 +9,6 @@ import {
   InvalidParameterError,
   ShapeError,
   shapeToSize,
-  validateShape,
 } from "../../core";
 import type { DeviceBuffer, KernelBackend } from "../../core/backend/kernels";
 import {
@@ -17,6 +16,7 @@ import {
   getKernelBackend,
   requireKernelBackend,
 } from "../../core/backend/registry";
+import { checkedSize } from "../../core/utils/validation";
 import { matmul as matmulOp } from "../linalg/basic";
 import { dot as dotOp } from "../linalg/index";
 import {
@@ -135,7 +135,8 @@ function validateStrides(
   shape: Shape,
   strides: readonly number[],
   offset: number,
-  dataLength: number
+  dataLength: number,
+  size: number
 ): void {
   if (strides.length !== shape.length) {
     throw new ShapeError(
@@ -143,7 +144,8 @@ function validateStrides(
     );
   }
 
-  for (const stride of strides) {
+  for (let i = 0; i < strides.length; i++) {
+    const stride = strides[i] as number;
     if (!Number.isInteger(stride)) {
       throw new InvalidParameterError(
         `stride must be an integer; received ${String(stride)}`,
@@ -171,7 +173,9 @@ function validateStrides(
     throw new InvalidParameterError(`offset must be >= 0; received ${offset}`, "offset", offset);
   }
 
-  if (shapeToSize(shape) === 0) {
+  // Throws for a shape that is too large.
+  if (size < 0) shapeToSize(shape);
+  if (size === 0) {
     if (offset > dataLength) {
       throw new ShapeError(`offset ${offset} is out of bounds for buffer length ${dataLength}`);
     }
@@ -370,7 +374,9 @@ export function narrowIntRange(dtype: DType): readonly [number, number] | null {
  * @internal
  */
 export function assertFitsNarrowInt(value: number, dtype: NarrowIntDType, context: string): void {
-  const [lo, hi] = NARROW_INT_RANGE[dtype];
+  const range = NARROW_INT_RANGE[dtype];
+  const lo = range[0];
+  const hi = range[1];
   if (value > lo - 1 && value < hi + 1) return;
   if (!Number.isFinite(value)) {
     throw new DTypeError(`${context}: cannot convert non-finite value ${value} to ${dtype}`);
@@ -596,26 +602,22 @@ export class Tensor<S extends Shape = Shape, D extends DType = DType> implements
   private readonly bufferOwner: DeviceBufferOwner | null;
   private disposed = false;
 
-  private constructor(args: {
-    readonly data?: TensorData<D>;
-    readonly bufferOwner?: DeviceBufferOwner;
-    readonly shape: S;
-    readonly dtype: D;
-    readonly device: Device;
-    readonly strides: readonly number[];
-    readonly offset: number;
-  }) {
-    this.bufferOwner = args.bufferOwner ?? null;
-    if ((args.data === undefined) === (this.bufferOwner === null)) {
-      throw new DeepboxError(
-        "Internal error: Tensor requires exactly one of host data or a device buffer"
-      );
-    }
-    if (args.data !== undefined) {
+  /** Exactly one of `data` and `owner` is not null, and `size` is the size of `shape`. */
+  private constructor(
+    data: TensorData<D> | null,
+    owner: DeviceBufferOwner | null,
+    shape: S,
+    dtype: D,
+    device: Device,
+    strides: readonly number[],
+    offset: number,
+    size: number
+  ) {
+    this.bufferOwner = owner;
+    if (data !== null) {
       // Own data property: hot loops read it at plain-field speed.
-      (this as { data: TensorData<D> }).data = args.data;
+      (this as { data: TensorData<D> }).data = data;
     } else {
-      const device = args.device;
       Object.defineProperty(this, "data", {
         get(): never {
           throw new DeviceError(
@@ -629,14 +631,14 @@ export class Tensor<S extends Shape = Shape, D extends DType = DType> implements
         configurable: false,
       });
     }
-    this.shape = args.shape;
-    this.dtype = args.dtype;
-    this.device = args.device;
-    this.strides = args.strides;
-    this.offset = args.offset;
+    this.shape = shape;
+    this.dtype = dtype;
+    this.device = device;
+    this.strides = strides;
+    this.offset = offset;
 
-    this.ndim = this.shape.length;
-    this.size = shapeToSize(this.shape);
+    this.ndim = shape.length;
+    this.size = size;
 
     if (this.bufferOwner) {
       this.bufferOwner.acquire();
@@ -715,12 +717,12 @@ export class Tensor<S extends Shape = Shape, D extends DType = DType> implements
     readonly offset?: number;
     readonly strides?: readonly number[];
   }): Tensor<S, D> {
-    validateShape(args.shape);
+    const size = checkedSize(args.shape);
     const device = ensureBackendAvailable(args.device, "tensor device");
     const offset = args.offset ?? 0;
     const strides = args.strides ?? computeStrides(args.shape);
     assertTypedArrayForDType(args.data, args.dtype);
-    validateStrides(args.shape, strides, offset, args.data.length);
+    validateStrides(args.shape, strides, offset, args.data.length, size);
 
     // Devices with kernel backends own their tensors' memory: upload the
     // host data instead of mislabeling host storage with a device name.
@@ -730,24 +732,10 @@ export class Tensor<S extends Shape = Shape, D extends DType = DType> implements
       assertDeviceDType(args.dtype, device);
       const buffer = kernelBackend.upload(new Float32Array(args.data as Float32Array), args.dtype);
       const owner = new DeviceBufferOwner(buffer, kernelBackend);
-      return new Tensor<S, D>({
-        bufferOwner: owner,
-        shape: args.shape,
-        dtype: args.dtype,
-        device,
-        offset,
-        strides,
-      });
+      return new Tensor<S, D>(null, owner, args.shape, args.dtype, device, strides, offset, size);
     }
 
-    return new Tensor<S, D>({
-      data: args.data,
-      shape: args.shape,
-      dtype: args.dtype,
-      device,
-      offset,
-      strides,
-    });
+    return new Tensor<S, D>(args.data, null, args.shape, args.dtype, device, strides, offset, size);
   }
 
   /**
@@ -766,24 +754,26 @@ export class Tensor<S extends Shape = Shape, D extends DType = DType> implements
     readonly offset?: number;
     readonly strides?: readonly number[];
   }): Tensor<S, "float32"> {
-    validateShape(args.shape);
+    const size = checkedSize(args.shape);
     const offset = args.offset ?? 0;
     const strides = args.strides ?? computeStrides(args.shape);
-    validateStrides(args.shape, strides, offset, args.owner.buffer.size);
+    validateStrides(args.shape, strides, offset, args.owner.buffer.size, size);
 
     // The buffer's dtype (f16/bf16/f32) rounds-trips onto the tensor so device
     // op results keep their half-precision label; absent means float32. The
     // static return type stays float32 (device tensors are read back via
     // `await t.cpu()`, which reconstructs the correct host dtype).
     const dtype = (args.owner.buffer.dtype ?? "float32") as "float32";
-    return new Tensor<S, "float32">({
-      bufferOwner: args.owner,
-      shape: args.shape,
+    return new Tensor<S, "float32">(
+      null,
+      args.owner,
+      args.shape,
       dtype,
-      device: args.device,
-      offset,
+      args.device,
       strides,
-    });
+      offset,
+      size
+    );
   }
 
   static fromStringArray<S extends Shape>(args: {
@@ -793,20 +783,22 @@ export class Tensor<S extends Shape = Shape, D extends DType = DType> implements
     readonly offset?: number;
     readonly strides?: readonly number[];
   }): Tensor<S, "string"> {
-    validateShape(args.shape);
+    const size = checkedSize(args.shape);
     const device = ensureBackendAvailable(args.device ?? "cpu", "tensor device");
     const offset = args.offset ?? 0;
     const strides = args.strides ?? computeStrides(args.shape);
-    validateStrides(args.shape, strides, offset, args.data.length);
+    validateStrides(args.shape, strides, offset, args.data.length, size);
 
-    return new Tensor({
-      data: args.data,
-      shape: args.shape,
-      dtype: "string",
+    return new Tensor<S, "string">(
+      args.data,
+      null,
+      args.shape,
+      "string",
       device,
-      offset,
       strides,
-    });
+      offset,
+      size
+    );
   }
 
   static zeros<S extends Shape>(
@@ -821,7 +813,6 @@ export class Tensor<S extends Shape = Shape, D extends DType = DType> implements
     shape: S,
     opts: TensorOptions & { readonly dtype: DType }
   ): Tensor<S, DType> {
-    validateShape(shape);
     const size = shapeToSize(shape);
     if (opts.dtype === "string") {
       const data = new Array<string>(size);
@@ -881,10 +872,8 @@ export class Tensor<S extends Shape = Shape, D extends DType = DType> implements
     offset = this.offset
   ): Tensor<S2, DType> {
     this.assertAlive();
-    validateShape(shape);
-    if (shapeToSize(shape) !== this.size) {
-      throw ShapeError.mismatch([this.size], [shapeToSize(shape)], "view");
-    }
+    const size = shapeToSize(shape);
+    if (size !== this.size) throw ShapeError.mismatch([this.size], [size], "view");
     if (this.bufferOwner) {
       return Tensor.fromDeviceBuffer({
         owner: this.bufferOwner,
@@ -958,7 +947,6 @@ export class Tensor<S extends Shape = Shape, D extends DType = DType> implements
   reshape<S2 extends Shape>(rawShape: S2): Tensor<S2, DType> {
     this.assertAlive();
     const newShape = resolveInferredShape(rawShape, this.size) as S2;
-    validateShape(newShape);
     const newSize = shapeToSize(newShape);
     if (newSize !== this.size) {
       throw new ShapeError(`Cannot reshape tensor of size ${this.size} to shape [${newShape}]`);
@@ -1025,14 +1013,16 @@ export class Tensor<S extends Shape = Shape, D extends DType = DType> implements
         for (let i = 0; i < this.size; i++) {
           out[i] = data[offsets[i] as number] ?? 0n;
         }
-        return new Tensor({
-          data: out as TensorData<D>,
-          shape: newShape,
-          dtype: this.dtype,
-          device: this.device,
-          strides: computeStrides(newShape),
-          offset: 0,
-        });
+        return new Tensor<S2, D>(
+          out as TensorData<D>,
+          null,
+          newShape,
+          this.dtype,
+          this.device,
+          computeStrides(newShape),
+          0,
+          newSize
+        );
       }
       const Ctor = dtypeToTypedArrayCtor(this.dtype);
       const out = new Ctor(this.size);
@@ -1042,14 +1032,16 @@ export class Tensor<S extends Shape = Shape, D extends DType = DType> implements
           out[i] = numData[offsets[i] as number] ?? 0;
         }
       }
-      return new Tensor({
-        data: out as TensorData<D>,
-        shape: newShape,
-        dtype: this.dtype,
-        device: this.device,
-        strides: computeStrides(newShape),
-        offset: 0,
-      });
+      return new Tensor<S2, D>(
+        out as TensorData<D>,
+        null,
+        newShape,
+        this.dtype,
+        this.device,
+        computeStrides(newShape),
+        0,
+        newSize
+      );
     }
 
     return Tensor.fromTypedArray({
@@ -2378,86 +2370,60 @@ export class Tensor<S extends Shape = Shape, D extends DType = DType> implements
         `Too many indices for tensor: got ${ranges.length}, expected <= ${ndim}`
       );
     }
-    const normalized = new Array<{ start: number; end: number; step: number }>(ndim);
-    const outShape: number[] = [];
-
-    for (let axis = 0; axis < ndim; axis++) {
+    let outNdim = ndim;
+    for (let axis = 0; axis < ranges.length; axis++)
+      if (typeof ranges[axis] === "number") outNdim--;
+    const outShape = new Array<number>(outNdim);
+    // Input stride of each output axis, and the input offset of the first element.
+    const axisStep = new Array<number>(outNdim);
+    let base = this.offset;
+    let reversed = false;
+    let outSize = 1;
+    for (let axis = 0, to = 0; axis < ndim; axis++) {
       const dim = this.shape[axis] ?? 0;
-      const range = ranges[axis] ?? { start: 0, end: dim, step: 1 };
-      const nr = normalizeRange(range, dim);
-      normalized[axis] = nr;
-      if (typeof range !== "number") {
-        const len =
-          nr.step > 0
-            ? Math.max(0, Math.ceil((nr.end - nr.start) / nr.step))
-            : Math.max(0, Math.ceil((nr.start - nr.end) / -nr.step));
-        outShape.push(len);
+      const stride = this.strides[axis] ?? 0;
+      const range = ranges[axis] ?? null;
+      let step = 1;
+      let len = dim;
+      if (range !== null) {
+        const nr = normalizeRange(range, dim);
+        step = nr.step;
+        reversed ||= step < 0;
+        base += nr.start * stride;
+        if (typeof range === "number") continue;
+        len = Math.max(
+          0,
+          step > 0 ? Math.ceil((nr.end - nr.start) / step) : Math.ceil((nr.start - nr.end) / -step)
+        );
       }
+      outShape[to] = len;
+      axisStep[to++] = step * stride;
+      outSize *= len;
     }
 
     if (this.bufferOwner) {
       // Device tensors slice as zero-copy strided views.
-      let viewOffset = this.offset;
-      const viewStrides: number[] = [];
-      for (let axis = 0; axis < ndim; axis++) {
-        const nr = normalized[axis];
-        if (nr === undefined) {
-          throw new DeepboxError("Internal error: missing normalized slice range");
-        }
-        if (nr.step < 0) {
-          throw new DeviceError(
-            `Negative-step slicing is not supported on device "${this.device}". ` +
-              "Move the tensor to the CPU first with `await t.cpu()`."
-          );
-        }
-        viewOffset += nr.start * (this.strides[axis] ?? 0);
-        if (typeof ranges[axis] !== "number") {
-          viewStrides.push((this.strides[axis] ?? 0) * nr.step);
-        }
+      if (reversed) {
+        throw new DeviceError(
+          `Negative-step slicing is not supported on device "${this.device}". ` +
+            "Move the tensor to the CPU first with `await t.cpu()`."
+        );
       }
-      // An empty slice reads nothing; keep its offset inside the buffer.
-      if (outShape.includes(0)) viewOffset = this.offset;
       return Tensor.fromDeviceBuffer({
         owner: this.bufferOwner,
-        shape: outShape.length === 0 ? [] : outShape,
+        shape: outShape,
         device: this.device,
-        offset: viewOffset,
-        strides: viewStrides,
+        // An empty slice reads nothing; keep its offset inside the buffer.
+        offset: outSize === 0 ? this.offset : base,
+        strides: axisStep,
       });
     }
 
-    const outSize = outShape.length === 0 ? 1 : outShape.reduce((a, b) => a * b, 1);
     const out =
       this.dtype === "string"
         ? new Array<string>(outSize)
         : new (dtypeToTypedArrayCtor(this.dtype))(outSize);
-
-    const outStrides = new Array<number>(outShape.length);
-    let stride = 1;
-    for (let i = outShape.length - 1; i >= 0; i--) {
-      outStrides[i] = stride;
-      stride *= outShape[i] ?? 0;
-    }
-
-    const outNdim = outShape.length;
     const data = this.data;
-    const strides = this.strides;
-    // Precompute per-output-axis input strides and the fixed base offset so
-    // the copy loop is pure integer arithmetic (no per-element type checks).
-    let base = this.offset;
-    const axisStep: number[] = [];
-    let outAxisInit = 0;
-    for (let axis = 0; axis < ndim; axis++) {
-      const nr = normalized[axis];
-      if (nr === undefined) {
-        throw new DeepboxError("Internal error: missing normalized slice range");
-      }
-      base += nr.start * (strides[axis] ?? 0);
-      if (typeof ranges[axis] !== "number") {
-        axisStep[outAxisInit++] = nr.step * (strides[axis] ?? 0);
-      }
-    }
-
     const outIdx = new Array<number>(outNdim).fill(0);
     const stringData = Array.isArray(data) ? data : null;
     const bigData = data instanceof BigInt64Array ? data : null;
@@ -2474,25 +2440,24 @@ export class Tensor<S extends Shape = Shape, D extends DType = DType> implements
       (outShape[outNdim - 1] ?? 0) > 0 &&
       outSize > 0
     ) {
-      const innerLen = outShape[outNdim - 1] as number;
-      const outerSize = outSize / innerLen;
-      const idx = new Array<number>(outNdim - 1).fill(0);
-      let inBase = base;
-      let outPos = 0;
-      for (let b = 0; b < outerSize; b++) {
-        out.set(numData.subarray(inBase, inBase + innerLen), outPos);
-        outPos += innerLen;
-        for (let d = outNdim - 2; d >= 0; d--) {
-          idx[d] = (idx[d] ?? 0) + 1;
-          inBase += axisStep[d] ?? 0;
-          if ((idx[d] ?? 0) < (outShape[d] ?? 0)) break;
-          inBase -= (axisStep[d] ?? 0) * (outShape[d] ?? 0);
-          idx[d] = 0;
+      // Trailing axes that are dense in the source are copied as one block.
+      let block = outShape[outNdim - 1] as number;
+      let outer = outNdim - 1;
+      while (outer > 0 && axisStep[outer - 1] === block) block *= outShape[--outer] as number;
+      for (let to = 0, from = base; to < outSize; to += block) {
+        if (block < 64) for (let i = 0; i < block; i++) out[to + i] = numData[from + i] as number;
+        else out.set(numData.subarray(from, from + block), to);
+        for (let d = outer - 1; d >= 0; d--) {
+          outIdx[d] = (outIdx[d] ?? 0) + 1;
+          from += axisStep[d] ?? 0;
+          if ((outIdx[d] ?? 0) < (outShape[d] ?? 0)) break;
+          from -= (axisStep[d] ?? 0) * (outShape[d] ?? 0);
+          outIdx[d] = 0;
         }
       }
       return Tensor.fromTypedArray({
         data: out as TypedArray,
-        shape: outShape.length === 0 ? [] : outShape,
+        shape: outShape,
         dtype: this.dtype as Exclude<DType, "string">,
         device: this.device,
       });
@@ -2520,7 +2485,7 @@ export class Tensor<S extends Shape = Shape, D extends DType = DType> implements
     if (Array.isArray(out)) {
       return Tensor.fromStringArray({
         data: out,
-        shape: outShape.length === 0 ? [] : outShape,
+        shape: outShape,
         device: this.device,
       });
     }
@@ -2531,7 +2496,7 @@ export class Tensor<S extends Shape = Shape, D extends DType = DType> implements
 
     return Tensor.fromTypedArray({
       data: out as TypedArray,
-      shape: outShape.length === 0 ? [] : outShape,
+      shape: outShape,
       dtype: this.dtype as Exclude<DType, "string">,
       device: this.device,
     });

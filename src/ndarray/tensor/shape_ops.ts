@@ -2,27 +2,8 @@
  * @see {@link https://deepbox.dev/docs/ndarray-tensor | Deepbox documentation}
  */
 
-import {
-  type Axis,
-  type DType,
-  InvalidParameterError,
-  normalizeAxes,
-  type Shape,
-  ShapeError,
-  validateShape,
-} from "../../core";
-
-import { Tensor } from "./Tensor";
-
-type NumericDType = Exclude<DType, "string">;
-
-function isStringTensor(t: Tensor): t is Tensor<Shape, "string"> {
-  return t.dtype === "string";
-}
-
-function isNumericTensor(t: Tensor): t is Tensor<Shape, NumericDType> {
-  return t.dtype !== "string";
-}
+import { type Axis, InvalidParameterError, normalizeAxes, ShapeError } from "../../core";
+import type { Tensor } from "./Tensor";
 
 /**
  * Remove single-dimensional entries from the shape.
@@ -53,80 +34,27 @@ function isNumericTensor(t: Tensor): t is Tensor<Shape, NumericDType> {
  * @see {@link https://deepbox.dev/docs/ndarray-shape | Deepbox Shape & Indexing}
  */
 export function squeeze(t: Tensor, axis?: Axis | readonly Axis[]): Tensor {
-  let axesToSqueeze: Set<number>;
-
-  if (axis === undefined) {
-    // Squeeze all dimensions of size 1
-    axesToSqueeze = new Set();
-    for (let i = 0; i < t.ndim; i++) {
-      if (t.shape[i] === 1) {
-        axesToSqueeze.add(i);
-      }
-    }
-  } else {
-    // Squeeze only specified axes
-    const axes = normalizeAxes(axis, t.ndim);
-    axesToSqueeze = new Set();
-
+  // Without axes, every dimension of size 1 goes.
+  const axes = axis === undefined ? null : normalizeAxes(axis, t.ndim);
+  if (axes !== null) {
     for (const ax of axes) {
-      // Validate dimension is 1
       if (t.shape[ax] !== 1) {
         throw new ShapeError(`Cannot squeeze axis ${ax} with dimension ${t.shape[ax]} (must be 1)`);
       }
-
-      axesToSqueeze.add(ax);
     }
   }
 
-  // Build new shape and strides, excluding squeezed dimensions
-  const newShape: number[] = [];
-  const newStrides: number[] = [];
-
+  let ndim = 0;
+  for (let i = 0; i < t.ndim; i++) if (axes === null ? t.shape[i] !== 1 : !axes.includes(i)) ndim++;
+  const newShape = new Array<number>(ndim);
+  const newStrides = new Array<number>(ndim);
+  let to = 0;
   for (let i = 0; i < t.ndim; i++) {
-    if (!axesToSqueeze.has(i)) {
-      const dim = t.shape[i];
-      const stride = t.strides[i];
-      if (dim === undefined || stride === undefined) {
-        throw new ShapeError("Internal error: missing dimension or stride");
-      }
-      newShape.push(dim);
-      newStrides.push(stride);
-    }
+    if (axes === null ? t.shape[i] === 1 : axes.includes(i)) continue;
+    newShape[to] = t.shape[i] as number;
+    newStrides[to++] = t.strides[i] as number;
   }
-
-  // If all dimensions are squeezed, the result is a scalar (0D) tensor.
-  // Represent scalars with shape [] (ndim=0), consistent with the rest of ndarray.
-  if (newShape.length > 0) {
-    validateShape(newShape);
-  }
-
-  if (t.isDeviceTensor) {
-    return t.view(newShape, newStrides, t.offset);
-  }
-
-  // Return view with new shape
-  if (isStringTensor(t)) {
-    return Tensor.fromStringArray({
-      data: t.data,
-      shape: newShape,
-      device: t.device,
-      offset: t.offset,
-      strides: newStrides,
-    });
-  }
-
-  if (!isNumericTensor(t)) {
-    throw new ShapeError("squeeze is not defined for string dtype");
-  }
-
-  return Tensor.fromTypedArray({
-    data: t.data,
-    shape: newShape,
-    dtype: t.dtype,
-    device: t.device,
-    offset: t.offset,
-    strides: newStrides,
-  });
+  return t.view(newShape, newStrides, t.offset);
 }
 
 /**
@@ -175,70 +103,18 @@ export function unsqueeze(t: Tensor, axis: number): Tensor {
     );
   }
 
-  // Build new shape and strides with dimension of size 1 inserted
-  const newShape: number[] = [];
-  const newStrides: number[] = [];
-
-  // Copy dimensions before insertion point
-  for (let i = 0; i < normalizedAxis; i++) {
-    const dim = t.shape[i];
-    const stride = t.strides[i];
-    if (dim === undefined || stride === undefined) {
-      throw new ShapeError("Internal error: missing dimension or stride");
-    }
-    newShape.push(dim);
-    newStrides.push(stride);
+  const newShape = new Array<number>(newNdim);
+  const newStrides = new Array<number>(newNdim);
+  for (let i = 0; i < t.ndim; i++) {
+    const to = i < normalizedAxis ? i : i + 1;
+    newShape[to] = t.shape[i] as number;
+    newStrides[to] = t.strides[i] as number;
   }
-
-  // Insert new dimension of size 1
-  // Stride can be any value since dimension is 1 (no effect)
-  newShape.push(1);
-  // Use a stride that preserves contiguity when the source is contiguous.
-  // For size-1 dims, any stride is valid, but this avoids breaking reshape/isContiguous.
-  const insertedStride =
+  newShape[normalizedAxis] = 1;
+  // Any stride works for one element, but this one keeps a contiguous tensor contiguous.
+  newStrides[normalizedAxis] =
     normalizedAxis < t.ndim ? (t.strides[normalizedAxis] ?? 0) * (t.shape[normalizedAxis] ?? 1) : 1;
-  newStrides.push(insertedStride);
-
-  // Copy remaining dimensions after insertion point
-  for (let i = normalizedAxis; i < t.ndim; i++) {
-    const dim = t.shape[i];
-    const stride = t.strides[i];
-    if (dim === undefined || stride === undefined) {
-      throw new ShapeError("Internal error: missing dimension or stride");
-    }
-    newShape.push(dim);
-    newStrides.push(stride);
-  }
-
-  validateShape(newShape);
-
-  if (t.isDeviceTensor) {
-    return t.view(newShape, newStrides, t.offset);
-  }
-
-  // Return view with new shape
-  if (isStringTensor(t)) {
-    return Tensor.fromStringArray({
-      data: t.data,
-      shape: newShape,
-      device: t.device,
-      offset: t.offset,
-      strides: newStrides,
-    });
-  }
-
-  if (!isNumericTensor(t)) {
-    throw new ShapeError("unsqueeze is not defined for string dtype");
-  }
-
-  return Tensor.fromTypedArray({
-    data: t.data,
-    shape: newShape,
-    dtype: t.dtype,
-    device: t.device,
-    offset: t.offset,
-    strides: newStrides,
-  });
+  return t.view(newShape, newStrides, t.offset);
 }
 
 /**

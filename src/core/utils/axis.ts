@@ -88,19 +88,17 @@ export function normalizeAxes(axis: Axis | readonly Axis[], ndim: number): numbe
     );
   }
 
-  const axes: readonly Axis[] = Array.isArray(axis) ? (axis as readonly Axis[]) : [axis as Axis];
-  const seen = new Set<number>();
+  if (!Array.isArray(axis)) return [normalizeAxis(axis as Axis, ndim)];
   const normalized: number[] = [];
-  for (const ax of axes) {
+  for (const ax of axis as readonly Axis[]) {
     const norm = normalizeAxis(ax, ndim);
-    if (seen.has(norm)) {
+    if (normalized.includes(norm)) {
       throw new InvalidParameterError(
         `duplicate axis: axis ${String(ax)} resolves to dimension ${norm}, which is already listed`,
         "axis",
         axis
       );
     }
-    seen.add(norm);
     normalized.push(norm);
   }
   return normalized;
