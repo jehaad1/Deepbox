@@ -12,29 +12,29 @@ from utils import run, create_suite, header, footer
 suite = create_suite("random", "NumPy")
 header("Benchmark 11: Random Number Generation", "NumPy")
 
-rng = np.random.RandomState(42)
-default_rng = np.random.default_rng(42)
+# NumPy's current generator. RandomState is its slower legacy one.
+rng = np.random.default_rng(42)
 
 # ── rand ────────────────────────────────────────────────
 
-run(suite, "rand", "1K", lambda: rng.rand(1000))
-run(suite, "rand", "10K", lambda: rng.rand(10000))
-run(suite, "rand", "100K", lambda: rng.rand(100000))
-run(suite, "rand", "1M", lambda: rng.rand(1000000))
+run(suite, "rand", "1K", lambda: rng.random(1000))
+run(suite, "rand", "10K", lambda: rng.random(10000))
+run(suite, "rand", "100K", lambda: rng.random(100000))
+run(suite, "rand", "1M", lambda: rng.random(1000000))
 
 # ── randn ───────────────────────────────────────────────
 
-run(suite, "randn", "1K", lambda: rng.randn(1000))
-run(suite, "randn", "10K", lambda: rng.randn(10000))
-run(suite, "randn", "100K", lambda: rng.randn(100000))
-run(suite, "randn", "1M", lambda: rng.randn(1000000))
+run(suite, "randn", "1K", lambda: rng.standard_normal(1000))
+run(suite, "randn", "10K", lambda: rng.standard_normal(10000))
+run(suite, "randn", "100K", lambda: rng.standard_normal(100000))
+run(suite, "randn", "1M", lambda: rng.standard_normal(1000000))
 
 # ── randint ─────────────────────────────────────────────
 
-run(suite, "randint", "1K", lambda: rng.randint(0, 100, 1000))
-run(suite, "randint", "10K", lambda: rng.randint(0, 100, 10000))
-run(suite, "randint", "100K", lambda: rng.randint(0, 100, 100000))
-run(suite, "randint", "1M", lambda: rng.randint(0, 100, 1000000))
+run(suite, "randint", "1K", lambda: rng.integers(0, 100, 1000, dtype=np.int32))
+run(suite, "randint", "10K", lambda: rng.integers(0, 100, 10000, dtype=np.int32))
+run(suite, "randint", "100K", lambda: rng.integers(0, 100, 100000, dtype=np.int32))
+run(suite, "randint", "1M", lambda: rng.integers(0, 100, 1000000, dtype=np.int32))
 
 # ── uniform ─────────────────────────────────────────────
 
@@ -82,7 +82,7 @@ run(suite, "beta", "100K", lambda: rng.beta(2.0, 5.0, 100000))
 
 # ── choice ──────────────────────────────────────────────
 
-pool1k = np.arange(1000)
+pool1k = np.arange(1000, dtype=np.float32)
 
 run(suite, "choice (replace)", "100 from 1K", lambda: rng.choice(pool1k, 100, replace=True))
 run(suite, "choice (replace)", "500 from 1K", lambda: rng.choice(pool1k, 500, replace=True))
@@ -92,7 +92,7 @@ run(suite, "choice (no replace)", "500 from 1K", lambda: rng.choice(pool1k, 500,
 # ── shuffle ─────────────────────────────────────────────
 
 def do_shuffle(n):
-    a = np.arange(n)
+    a = np.arange(n, dtype=np.float32)
     rng.shuffle(a)
 
 run(suite, "shuffle", "1K", lambda: do_shuffle(1000))
@@ -106,14 +106,18 @@ run(suite, "permutation", "100K", lambda: rng.permutation(100000))
 
 # ── Advanced v1.0.0 Random Generation ──────────────────
 
+pvals = np.array([0.1, 0.2, 0.3, 0.4])
+alpha = np.array([1.0, 2.0, 3.0])
+category_p = np.array([1, 2, 3, 4, 5]) / 15.0
+
 run(suite, "Generator.randomArray", "100K", lambda: np.random.default_rng(42).random(100000))
 run(suite, "Generator.normalArray", "100K", lambda: np.random.default_rng(42).normal(0, 1, 100000))
-run(suite, "multinomial", "1K draws", lambda: default_rng.multinomial(10, np.array([0.1, 0.2, 0.3, 0.4]), 1000))
-run(suite, "dirichlet", "1K draws", lambda: default_rng.dirichlet(np.array([1.0, 2.0, 3.0]), 1000))
-run(suite, "categorical", "10K draws", lambda: default_rng.choice(np.arange(5), size=10000, replace=True, p=np.array([1, 2, 3, 4, 5]) / 15.0))
-run(suite, "lognormal", "100K", lambda: default_rng.lognormal(0, 1, 100000))
-run(suite, "weibull", "100K", lambda: default_rng.weibull(1.5, 100000))
-run(suite, "triangular", "100K", lambda: default_rng.triangular(0, 0.5, 1, 100000))
-run(suite, "rayleigh", "100K", lambda: default_rng.rayleigh(1, 100000))
+run(suite, "multinomial", "1K draws", lambda: rng.multinomial(10, pvals, 1000))
+run(suite, "dirichlet", "1K draws", lambda: rng.dirichlet(alpha, 1000))
+run(suite, "categorical", "10K draws", lambda: rng.choice(5, size=10000, replace=True, p=category_p))
+run(suite, "lognormal", "100K", lambda: rng.lognormal(0, 1, 100000))
+run(suite, "weibull", "100K", lambda: rng.weibull(1.5, 100000))
+run(suite, "triangular", "100K", lambda: rng.triangular(0, 0.5, 1, 100000))
+run(suite, "rayleigh", "100K", lambda: rng.rayleigh(1, 100000))
 
 footer(suite, "numpy-random.json")

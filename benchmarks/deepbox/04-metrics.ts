@@ -63,6 +63,9 @@ function seededRng(seed: number) {
   };
 }
 
+/** Scores, targets and features are float64 on both sides. */
+const f64 = { dtype: "float64" } as const;
+
 function binaryLabels(n: number, seed: number) {
   const rand = seededRng(seed);
   const yt: number[] = [],
@@ -82,7 +85,7 @@ function binaryProbs(n: number, seed: number) {
     yt.push(rand() > 0.5 ? 1 : 0);
     yp.push(Math.max(0.001, Math.min(0.999, rand())));
   }
-  return { yt: tensor(yt), yp: tensor(yp) };
+  return { yt: tensor(yt), yp: tensor(yp, f64) };
 }
 
 function regressionPreds(n: number, seed: number) {
@@ -94,7 +97,7 @@ function regressionPreds(n: number, seed: number) {
     yt.push(v);
     yp.push(v + (rand() - 0.5) * 2);
   }
-  return { yt: tensor(yt), yp: tensor(yp) };
+  return { yt: tensor(yt, f64), yp: tensor(yp, f64) };
 }
 
 function clusterData(n: number, dims: number, k: number, seed: number) {
@@ -108,7 +111,7 @@ function clusterData(n: number, dims: number, k: number, seed: number) {
     for (let d = 0; d < dims; d++) row.push(c * 5 + (rand() * 2 - 1));
     X.push(row);
   }
-  return { X: tensor(X), labels: tensor(labels) };
+  return { X: tensor(X, f64), labels: tensor(labels) };
 }
 
 function clusterLabels(n: number, k: number, seed: number) {
@@ -137,22 +140,27 @@ const rankTrue = tensor([
   [0, 1, 0, 1],
   [1, 0, 0, 1],
 ]);
-const rankScore = tensor([
-  [0.9, 0.2, 0.8, 0.1],
-  [0.3, 0.7, 0.2, 0.6],
-  [0.8, 0.1, 0.4, 0.7],
-]);
+const rankScore = tensor(
+  [
+    [0.9, 0.2, 0.8, 0.1],
+    [0.3, 0.7, 0.2, 0.6],
+    [0.8, 0.1, 0.4, 0.7],
+  ],
+  f64
+);
 const multiclassTrue = tensor(Array.from({ length: 1000 }, (_, i) => i % 4));
 const multiclassScore = tensor(
   Array.from({ length: 1000 }, (_, i) => {
     const label = i % 4;
     return Array.from({ length: 4 }, (_, j) => (j === label ? 0.7 : 0.1));
-  })
+  }),
+  f64
 );
 const pairwiseX = tensor(
   Array.from({ length: 300 }, (_, i) =>
     Array.from({ length: 8 }, (_, j) => ((i * 3 + j * 5) % 17) / 17)
-  )
+  ),
+  f64
 );
 
 // ── Classification Metrics ──────────────────────────────

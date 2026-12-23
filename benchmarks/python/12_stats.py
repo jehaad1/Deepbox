@@ -87,7 +87,8 @@ rng4 = np.random.RandomState(3)
 g3 = rng4.randn(200) * 10
 
 run(suite, "f_oneway", "3×200", lambda: sp.f_oneway(g1, g2, g3))
-run(suite, "chisquare", "10 bins", lambda: sp.chisquare([16, 18, 16, 14, 12, 12, 9, 10, 11, 12]))
+chi_observed = np.array([16, 18, 16, 14, 12, 12, 9, 10, 11, 12], dtype=float)
+run(suite, "chisquare", "10 bins", lambda: sp.chisquare(chi_observed))
 run(suite, "shapiro", "500", lambda: sp.shapiro(a500))
 run(suite, "mannwhitneyu", "500", lambda: sp.mannwhitneyu(a500, b500))
 run(suite, "mannwhitneyu", "1K", lambda: sp.mannwhitneyu(a1k, b1k))
@@ -144,7 +145,7 @@ def do_bh():
 
 def do_bootstrap_mean():
     rng_local = np.random.default_rng(42)
-    return sp.bootstrap((a500,), np.mean, n_resamples=500, random_state=rng_local)
+    return sp.bootstrap((a500,), np.mean, n_resamples=500, method="percentile", random_state=rng_local)
 
 run(suite, "zscore", "1K", lambda: sp.zscore(a1k))
 run(suite, "sem", "1K", lambda: sp.sem(a1k))

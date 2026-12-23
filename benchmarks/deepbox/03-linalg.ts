@@ -48,6 +48,9 @@ function seededRng(seed: number) {
   };
 }
 
+/** Both sides factor and solve float64 data. */
+const f64 = { dtype: "float64" } as const;
+
 function randMatrix(rows: number, cols: number, seed: number) {
   const rand = seededRng(seed);
   const data: number[][] = [];
@@ -56,7 +59,7 @@ function randMatrix(rows: number, cols: number, seed: number) {
     for (let j = 0; j < cols; j++) row.push(rand());
     data.push(row);
   }
-  return tensor(data);
+  return tensor(data, f64);
 }
 
 function symPosDefMatrix(n: number, seed: number) {
@@ -77,7 +80,7 @@ function symPosDefMatrix(n: number, seed: number) {
     }
     result.push(row);
   }
-  return tensor(result);
+  return tensor(result, f64);
 }
 
 function upperTriangular(n: number, seed: number) {
@@ -88,7 +91,7 @@ function upperTriangular(n: number, seed: number) {
     for (let j = 0; j < n; j++) row.push(j >= i ? rand() + (i === j ? 1 : 0) : 0);
     data.push(row);
   }
-  return tensor(data);
+  return tensor(data, f64);
 }
 
 // Matrices
@@ -110,13 +113,16 @@ const b100 = randMatrix(100, 1, 99);
 const _b200 = randMatrix(200, 1, 99);
 const rect50x30 = randMatrix(50, 30, 42);
 const rect100x50 = randMatrix(100, 50, 42);
-const bandAb = tensor([
-  [0, 1, 1, 1],
-  [4, 4, 4, 4],
-  [1, 1, 1, 0],
-]);
-const bandB = tensor([5, 6, 6, 5]);
-const toeplitzCol = tensor(Array.from({ length: 500 }, (_, i) => (i % 7) + 1));
+const bandAb = tensor(
+  [
+    [0, 1, 1, 1],
+    [4, 4, 4, 4],
+    [1, 1, 1, 0],
+  ],
+  f64
+);
+const bandB = tensor([5, 6, 6, 5], f64);
+const toeplitzCol = Array.from({ length: 500 }, (_, i) => (i % 7) + 1);
 const sylA = symPosDefMatrix(10, 7);
 const sylB = symPosDefMatrix(10, 13);
 const sylC = randMatrix(10, 10, 19);
@@ -236,7 +242,7 @@ run(suite, "logm", "25x25", () => logm(sym25));
 run(suite, "sqrtm", "25x25", () => sqrtm(sym25));
 run(suite, "kron", "10x10⊗10x10", () => kron(m10, m10));
 run(suite, "block_diag", "25x25+25x25", () => block_diag(m25, m25));
-run(suite, "toeplitz", "500", () => toeplitz(Array.from(toeplitzCol.data, Number)));
+run(suite, "toeplitz", "500", () => toeplitz(toeplitzCol));
 run(suite, "solve_banded", "4x4 (1,1)", () => solve_banded([1, 1], bandAb, bandB));
 run(suite, "sylvester", "10x10", () => sylvester(sylA, sylB, sylC));
 

@@ -81,15 +81,17 @@ function makePositiveArray(n: number, seed: number): number[] {
   return Array.from({ length: n }, () => rand() * 10 + 0.1);
 }
 
-const a500 = tensor(makeArray(500, 42));
-const b500 = tensor(makeArray(500, 99));
-const a1k = tensor(makeArray(1000, 42));
-const b1k = tensor(makeArray(1000, 99));
-const a5k = tensor(makeArray(5000, 42));
-const b5k = tensor(makeArray(5000, 99));
-const a10k = tensor(makeArray(10000, 42));
-const pos500 = tensor(makePositiveArray(500, 42));
-const pos1k = tensor(makePositiveArray(1000, 42));
+/** Samples are float64 on both sides. */
+const f64 = { dtype: "float64" } as const;
+const a500 = tensor(makeArray(500, 42), f64);
+const b500 = tensor(makeArray(500, 99), f64);
+const a1k = tensor(makeArray(1000, 42), f64);
+const b1k = tensor(makeArray(1000, 99), f64);
+const a5k = tensor(makeArray(5000, 42), f64);
+const b5k = tensor(makeArray(5000, 99), f64);
+const a10k = tensor(makeArray(10000, 42), f64);
+const pos500 = tensor(makePositiveArray(500, 42), f64);
+const pos1k = tensor(makePositiveArray(1000, 42), f64);
 const pvalues = [0.01, 0.04, 0.03, 0.005, 0.02, 0.15, 0.2, 0.001];
 const observed = [
   [10, 20, 30],
@@ -151,14 +153,13 @@ run(suite, "ttest_ind", "1K", () => ttest_ind(a1k, b1k));
 run(suite, "ttest_rel", "500", () => ttest_rel(a500, b500));
 run(suite, "ttest_rel", "1K", () => ttest_rel(a1k, b1k));
 
-const g1 = tensor(makeArray(200, 1));
-const g2 = tensor(makeArray(200, 2));
-const g3 = tensor(makeArray(200, 3));
+const g1 = tensor(makeArray(200, 1), f64);
+const g2 = tensor(makeArray(200, 2), f64);
+const g3 = tensor(makeArray(200, 3), f64);
 
 run(suite, "f_oneway", "3×200", () => f_oneway(g1, g2, g3));
-run(suite, "chisquare", "10 bins", () =>
-  chisquare(tensor([16, 18, 16, 14, 12, 12, 9, 10, 11, 12]))
-);
+const chiObserved = tensor([16, 18, 16, 14, 12, 12, 9, 10, 11, 12], f64);
+run(suite, "chisquare", "10 bins", () => chisquare(chiObserved));
 run(suite, "shapiro", "500", () => shapiro(a500));
 run(suite, "mannwhitneyu", "500", () => mannwhitneyu(a500, b500));
 run(suite, "mannwhitneyu", "1K", () => mannwhitneyu(a1k, b1k));
@@ -177,16 +178,17 @@ run(suite, "wilcoxon", "500", () => wilcoxon(a500));
 
 run(suite, "zscore", "1K", () => zscore(a1k));
 run(suite, "sem", "1K", () => sem(a1k));
+const bootstrapSample = makeArray(500, 42);
 run(suite, "bootstrap(mean,500)", "500", () =>
   bootstrap(
-    makeArray(500, 42),
+    bootstrapSample,
     (sample) => sample.reduce((sum, value) => sum + value, 0) / sample.length,
     { nResamples: 500, seed: 42 }
   )
 );
-run(suite, "gaussian_kde.evaluate", "1K grid", () =>
-  gaussian_kde(makePositiveArray(500, 42)).evaluate(makePositiveArray(1000, 7))
-);
+const kde = gaussian_kde(makePositiveArray(500, 42));
+const kdeGrid = makePositiveArray(1000, 7);
+run(suite, "gaussian_kde.evaluate", "1K grid", () => kde.evaluate(kdeGrid));
 run(suite, "bonferroni", "8 pvals", () => bonferroni(pvalues));
 run(suite, "holm", "8 pvals", () => holm(pvalues));
 run(suite, "benjaminiHochberg", "8 pvals", () => benjaminiHochberg(pvalues));
@@ -217,9 +219,9 @@ run(
 run(suite, "runs_test", "1K", () => runs_test(a1k), { comparable: false, tags: ["deepbox-only"] });
 
 // ── Extended coverage (v1.1 benchmark expansion) ────────
-const a100 = tensor(makeArray(100, 42));
-const pos100 = tensor(makePositiveArray(100, 42));
-const pos5k = tensor(makePositiveArray(5000, 42));
+const a100 = tensor(makeArray(100, 42), f64);
+const pos100 = tensor(makePositiveArray(100, 42), f64);
+const pos5k = tensor(makePositiveArray(5000, 42), f64);
 const descSizes: [string, typeof a100][] = [
   ["100", a100],
   ["5K", a5k],

@@ -320,6 +320,7 @@ md += `- Speedup below 1x means the Python package is faster.\n`;
 md += `- Two win rates are reported: overall (all comparable cases) and realized-work (excludes sub-µs lazy-view and spec-build cases marked †).\n`;
 md += `- Winners are chosen by \`median_ms\`. Local-only cases are excluded from both totals.\n`;
 md += `- The harness is symmetric: identical warmup, adaptive batching, sample counts and median selection on both sides.\n`;
+md += `- Inputs are built before timing and use the same data type on both sides. NumPy random cases use its current generator, \`default_rng\`.\n`;
 md += `- NumPy and SciPy use C and Fortran BLAS backends. Deepbox is pure TypeScript on V8.\n`;
 md += `- PyTorch uses the C++ ATen backend. All measurements are CPU-only.\n`;
 md += `- scikit-learn uses Cython and C extensions for core algorithms.\n`;

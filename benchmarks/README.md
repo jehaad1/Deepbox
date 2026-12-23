@@ -96,6 +96,10 @@ See [RESULTS.md](./RESULTS.md) for the full comparison, with the winner for each
 - Result validation: duplicate ids and duplicate `operation + size` pairs are rejected before the JSON is written.
 - Scope: `match` for head-to-head cases, `local` for Deepbox-only cases that are excluded from winner counts.
 - Fairness: same data sizes, equivalent algorithms where possible, and identical case names and size labels on both sides. A case without a size uses `n/a`.
+- Same work: inputs are built before timing starts, on both sides. Only the named operation is timed, unless building is part of it (a data generator, a model fit, `clip_grad_norm_`, `shuffle`).
+- Same data type: float32 on both sides for the NDArray, NN and Optim suites. Real-valued data is float64 on both sides for the Linalg, Metrics, ML, Preprocess, Random and Stats suites. Class labels are float32 in Deepbox and int64 in scikit-learn.
+- NumPy random cases use `numpy.random.default_rng`, NumPy's current generator, not the legacy `RandomState`.
+- Results recorded before 1.8.0 do not follow the last three rules, so do not compare them with newer ones.
 
 ## Key Context
 

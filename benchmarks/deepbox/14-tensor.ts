@@ -93,7 +93,8 @@ run(suite, "mul", "100K", () => mul(a100k, b100k));
 run(suite, "div", "10K", () => div(a10k, b10k));
 run(suite, "div", "100K", () => div(a100k, b100k));
 run(suite, "neg", "100K", () => neg(a100k));
-run(suite, "pow", "10K", () => pow(a10k, tensor(Array.from({ length: 10000 }, () => 2))));
+const twos10k = full([10000], 2);
+run(suite, "pow", "10K", () => pow(a10k, twos10k));
 run(suite, "clip", "100K", () => clip(a100k, 0.2, 0.8));
 run(suite, "sign", "100K", () => sign(a100k));
 
@@ -152,7 +153,8 @@ const mat100x1k = ones([100, 1000]);
 run(suite, "reshape", "100K → 100x1000", () => reshape(flat100k, [100, 1000]));
 run(suite, "reshape", "100K → 1000x100", () => reshape(flat100k, [1000, 100]));
 run(suite, "flatten", "100x1000", () => flatten(mat100x1k));
-run(suite, "squeeze", "1x100Kx1", () => squeeze(ones([1, 100000, 1])));
+const col100k = ones([1, 100000, 1]);
+run(suite, "squeeze", "1x100Kx1", () => squeeze(col100k));
 run(suite, "unsqueeze", "100K → 1x100K", () => unsqueeze(flat100k, 0));
 
 // ── Concatenation & Stacking ─────────────────────────────

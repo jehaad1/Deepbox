@@ -59,6 +59,9 @@ function seededRng(seed: number) {
   };
 }
 
+/** Features and targets are float64 on both sides. */
+const f64 = { dtype: "float64" } as const;
+
 function makeNumeric(n: number, f: number, seed: number) {
   const rand = seededRng(seed);
   const data: number[][] = [];
@@ -67,7 +70,7 @@ function makeNumeric(n: number, f: number, seed: number) {
     for (let j = 0; j < f; j++) row.push(rand() * 100 - 50);
     data.push(row);
   }
-  return tensor(data);
+  return tensor(data, f64);
 }
 
 function makePositive(n: number, f: number, seed: number) {
@@ -78,7 +81,7 @@ function makePositive(n: number, f: number, seed: number) {
     for (let j = 0; j < f; j++) row.push(rand() * 100 + 1);
     data.push(row);
   }
-  return tensor(data);
+  return tensor(data, f64);
 }
 
 const X200 = makeNumeric(200, 5, 42);
@@ -102,7 +105,10 @@ const y500 = makeLabels(500, 5, 42);
 const y1k = makeLabels(1000, 5, 42);
 const yFeat1k = makeLabels(1000, 3, 84);
 const groups1k = tensor(Array.from({ length: 1000 }, (_, i) => Math.floor(i / 10)));
-const yReg1k = tensor(Array.from({ length: 1000 }, (_, i) => ((i * 7) % 31) / 3));
+const yReg1k = tensor(
+  Array.from({ length: 1000 }, (_, i) => ((i * 7) % 31) / 3),
+  f64
+);
 const multiLabelTargets = Array.from({ length: 1000 }, (_, i) => {
   const labels = [`label_${i % 5}`];
   if (i % 3 === 0) labels.push(`group_${i % 4}`);
@@ -114,7 +120,8 @@ const Xmissing500 = tensor(
     Array.from({ length: 10 }, (_, j) =>
       (i + j) % 7 === 0 ? Number.NaN : ((i * 13 + j * 7) % 97) / 10
     )
-  )
+  ),
+  f64
 );
 
 const documents1k = Array.from({ length: 1000 }, (_, i) => {

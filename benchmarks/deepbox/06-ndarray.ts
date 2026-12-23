@@ -180,8 +180,9 @@ run(suite, "div", "1K", () => div(a1k, b1k));
 run(suite, "div", "100K", () => div(a100k, b100k));
 run(suite, "neg", "1K", () => neg(a1k));
 run(suite, "neg", "100K", () => neg(a100k));
-run(suite, "pow (x²)", "1K", () => pow(a1k, tensor(2)));
-run(suite, "pow (x²)", "100K", () => pow(a100k, tensor(2)));
+const two = tensor(2);
+run(suite, "pow (x²)", "1K", () => pow(a1k, two));
+run(suite, "pow (x²)", "100K", () => pow(a100k, two));
 
 // ── Math Functions ──────────────────────────────────────
 
@@ -258,7 +259,8 @@ run(suite, "reshape", "10K→100x100", () => reshape(flat10k, [100, 100]));
 run(suite, "flatten", "100x100", () => copy(flatten(mat100)));
 run(suite, "transpose", "100x100", () => copy(transpose(mat100)));
 run(suite, "transpose", "500x500", () => copy(transpose(mat500)));
-run(suite, "squeeze", "[1,100,1]", () => squeeze(randn([1, 100, 1])));
+const cube1x100x1 = randn([1, 100, 1]);
+run(suite, "squeeze", "[1,100,1]", () => squeeze(cube1x100x1));
 run(suite, "unsqueeze", "1K→1x1K", () => unsqueeze(a1k, 0));
 
 // ── Manipulation ────────────────────────────────────────
@@ -276,8 +278,9 @@ run(suite, "slice", "[0:500] of 1K", () => copy(slice(a1k, { start: 0, end: 500 
 run(suite, "equal", "1K", () => equal(a1k, b1k));
 run(suite, "greater", "1K", () => greater(a1k, b1k));
 run(suite, "less", "1K", () => less(a1k, b1k));
-const mask1k = greater(a1k, zeros([1000]));
-const mask1k2 = less(b1k, zeros([1000]));
+const zero = tensor(0);
+const mask1k = greater(a1k, zero);
+const mask1k2 = less(b1k, zero);
 run(suite, "logicalAnd", "1K", () => logicalAnd(mask1k, mask1k2));
 run(suite, "logicalOr", "1K", () => logicalOr(mask1k, mask1k2));
 run(suite, "logicalNot", "1K", () => logicalNot(mask1k));
@@ -294,9 +297,12 @@ run(suite, "softmax", "1K", () => softmax(a1k));
 
 // ── Matmul ──────────────────────────────────────────────
 
-run(suite, "matmul", "50x50", () => dot(randn([50, 50]), randn([50, 50])));
+const mat50 = randn([50, 50]);
+const mat200 = randn([200, 200]);
+
+run(suite, "matmul", "50x50", () => dot(mat50, mat50));
 run(suite, "matmul", "100x100", () => dot(mat100, mat100));
-run(suite, "matmul", "200x200", () => dot(randn([200, 200]), randn([200, 200])), {
+run(suite, "matmul", "200x200", () => dot(mat200, mat200), {
   iterations: 10,
 });
 
@@ -304,15 +310,17 @@ run(suite, "matmul", "200x200", () => dot(randn([200, 200]), randn([200, 200])),
 
 run(suite, "fft", "4K", () => fft(gradSignal));
 run(suite, "einsum", "100x100", () => einsum("ij,jk->ik", mat100, mat100));
-run(suite, "meshgrid", "100x100", () => meshgrid(arange(0, 100), arange(0, 100)));
+const axis100 = arange(0, 100);
+run(suite, "meshgrid", "100x100", () => meshgrid(axis100, axis100));
 run(suite, "index_select", "100x100", () => index_select(mat100, 0, selectIdx));
 run(suite, "insert", "1K", () => insert(a1k, 10, 99));
 run(suite, "delete_", "1K", () => delete_(a1k, [0, 10, 20]));
-run(suite, "searchsorted", "1K", () => searchsorted(sorted1k, tensor([-1, 0, 1])));
-run(suite, "digitize", "1K", () => digitize(a1k, tensor([-1, 0, 1])));
+const bins3 = tensor([-1, 0, 1]);
+run(suite, "searchsorted", "1K", () => searchsorted(sorted1k, bins3));
+run(suite, "digitize", "1K", () => digitize(a1k, bins3));
 run(suite, "interp", "4 pts", () => interp(interpX, interpXp, interpFp));
 run(suite, "gradient", "4K", () => gradient(gradSignal));
-run(suite, "isin", "1K", () => isin(a1k, [-1, 0, 1]));
+run(suite, "isin", "1K", () => isin(a1k, bins3));
 run(suite, "union1d", "6+5", () => union1d(setA, setB));
 run(suite, "intersect1d", "6+5", () => intersect1d(setA, setB));
 run(suite, "setdiff1d", "6-5", () => setdiff1d(setA, setB));
@@ -349,9 +357,7 @@ run(suite, "mod", "100K", () => mod(a100k, posb100k));
 run(suite, "floorDiv", "1K", () => floorDiv(a1k, posb1k));
 run(suite, "atan2", "1K", () => atan2(a1k, b1k));
 run(suite, "atan2", "100K", () => atan2(a100k, b100k));
-run(suite, "logicalXor", "1K", () =>
-  logicalXor(greater(a1k, zeros([1000])), less(b1k, zeros([1000])))
-);
+run(suite, "logicalXor", "1K", () => logicalXor(greater(a1k, zero), less(b1k, zero)));
 
 // New unary math.
 run(suite, "floor", "1K", () => floor(a1k));
@@ -406,8 +412,8 @@ run(suite, "nansum", "100K", () => nansum(a100k));
 run(suite, "nanmax", "100K", () => nanmax(a100k));
 run(suite, "nanmin", "100K", () => nanmin(a100k));
 run(suite, "nanstd", "1K", () => nanstd(a1k));
-run(suite, "all", "100K", () => all(greater(a100k, zeros([100000]))));
-run(suite, "any", "100K", () => any(greater(a100k, zeros([100000]))));
+run(suite, "all", "100K", () => all(greater(a100k, zero)));
+run(suite, "any", "100K", () => any(greater(a100k, zero)));
 run(suite, "sum", "10K", () => sum(a10k));
 run(suite, "mean", "10K", () => mean(a10k));
 run(suite, "max", "10K", () => max(a10k));
@@ -435,10 +441,12 @@ run(suite, "hstack", "2×100K", () => hstack([a100k, b100k]));
 run(suite, "vstack", "2×1K", () => vstack([a1k, b1k]));
 run(suite, "column_stack", "2×1K", () => column_stack([a1k, b1k]));
 run(suite, "broadcast_to", "1K→100x1K", () => broadcast_to(a1k, [100, 1000]));
-run(suite, "where", "100K", () => where(greater(a100k, zeros([100000])), a100k, b100k));
+run(suite, "where", "100K", () => where(greater(a100k, zero), a100k, b100k));
 run(suite, "unique", "1K", () => unique(a1k));
 run(suite, "trapz", "100K", () => trapz(a100k));
-run(suite, "cross", "3x3", () => cross(tensor([1, 0, 0]), tensor([0, 1, 0])));
+const axisX = tensor([1, 0, 0]);
+const axisY = tensor([0, 1, 0]);
+run(suite, "cross", "3x3", () => cross(axisX, axisY));
 run(suite, "pad", "1K→pad2", () => pad(a1k, [[2, 2]]));
 
 // Predicates.

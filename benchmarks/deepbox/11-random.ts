@@ -35,19 +35,22 @@ header("Benchmark 11: Random Number Generation");
 
 setSeed(42);
 
+/** NumPy's generators return float64, so the continuous distributions do here too. */
+const f64 = { dtype: "float64" } as const;
+
 // ── rand ────────────────────────────────────────────────
 
-run(suite, "rand", "1K", () => rand([1000]));
-run(suite, "rand", "10K", () => rand([10000]));
-run(suite, "rand", "100K", () => rand([100000]));
-run(suite, "rand", "1M", () => rand([1000000]));
+run(suite, "rand", "1K", () => rand([1000], f64));
+run(suite, "rand", "10K", () => rand([10000], f64));
+run(suite, "rand", "100K", () => rand([100000], f64));
+run(suite, "rand", "1M", () => rand([1000000], f64));
 
 // ── randn ───────────────────────────────────────────────
 
-run(suite, "randn", "1K", () => randn([1000]));
-run(suite, "randn", "10K", () => randn([10000]));
-run(suite, "randn", "100K", () => randn([100000]));
-run(suite, "randn", "1M", () => randn([1000000]));
+run(suite, "randn", "1K", () => randn([1000], f64));
+run(suite, "randn", "10K", () => randn([10000], f64));
+run(suite, "randn", "100K", () => randn([100000], f64));
+run(suite, "randn", "1M", () => randn([1000000], f64));
 
 // ── randint ─────────────────────────────────────────────
 
@@ -58,17 +61,17 @@ run(suite, "randint", "1M", () => randint(0, 100, [1000000]));
 
 // ── uniform ─────────────────────────────────────────────
 
-run(suite, "uniform", "1K", () => uniform(0, 1, [1000]));
-run(suite, "uniform", "10K", () => uniform(0, 1, [10000]));
-run(suite, "uniform", "100K", () => uniform(0, 1, [100000]));
-run(suite, "uniform", "1M", () => uniform(0, 1, [1000000]));
+run(suite, "uniform", "1K", () => uniform(0, 1, [1000], f64));
+run(suite, "uniform", "10K", () => uniform(0, 1, [10000], f64));
+run(suite, "uniform", "100K", () => uniform(0, 1, [100000], f64));
+run(suite, "uniform", "1M", () => uniform(0, 1, [1000000], f64));
 
 // ── normal ──────────────────────────────────────────────
 
-run(suite, "normal", "1K", () => normal(0, 1, [1000]));
-run(suite, "normal", "10K", () => normal(0, 1, [10000]));
-run(suite, "normal", "100K", () => normal(0, 1, [100000]));
-run(suite, "normal", "1M", () => normal(0, 1, [1000000]));
+run(suite, "normal", "1K", () => normal(0, 1, [1000], f64));
+run(suite, "normal", "10K", () => normal(0, 1, [10000], f64));
+run(suite, "normal", "100K", () => normal(0, 1, [100000], f64));
+run(suite, "normal", "1M", () => normal(0, 1, [1000000], f64));
 
 // ── binomial ────────────────────────────────────────────
 
@@ -84,21 +87,21 @@ run(suite, "poisson", "100K", () => poisson(5, [100000]));
 
 // ── exponential ─────────────────────────────────────────
 
-run(suite, "exponential", "1K", () => exponential(1.0, [1000]));
-run(suite, "exponential", "10K", () => exponential(1.0, [10000]));
-run(suite, "exponential", "100K", () => exponential(1.0, [100000]));
+run(suite, "exponential", "1K", () => exponential(1.0, [1000], f64));
+run(suite, "exponential", "10K", () => exponential(1.0, [10000], f64));
+run(suite, "exponential", "100K", () => exponential(1.0, [100000], f64));
 
 // ── gamma ───────────────────────────────────────────────
 
-run(suite, "gamma", "1K", () => gamma(2.0, 1.0, [1000]));
-run(suite, "gamma", "10K", () => gamma(2.0, 1.0, [10000]));
-run(suite, "gamma", "100K", () => gamma(2.0, 1.0, [100000]));
+run(suite, "gamma", "1K", () => gamma(2.0, 1.0, [1000], f64));
+run(suite, "gamma", "10K", () => gamma(2.0, 1.0, [10000], f64));
+run(suite, "gamma", "100K", () => gamma(2.0, 1.0, [100000], f64));
 
 // ── beta ────────────────────────────────────────────────
 
-run(suite, "beta", "1K", () => beta(2.0, 5.0, [1000]));
-run(suite, "beta", "10K", () => beta(2.0, 5.0, [10000]));
-run(suite, "beta", "100K", () => beta(2.0, 5.0, [100000]));
+run(suite, "beta", "1K", () => beta(2.0, 5.0, [1000], f64));
+run(suite, "beta", "10K", () => beta(2.0, 5.0, [10000], f64));
+run(suite, "beta", "100K", () => beta(2.0, 5.0, [100000], f64));
 
 // ── choice ──────────────────────────────────────────────
 
@@ -137,9 +140,9 @@ run(suite, "Generator.normalArray", "100K", () => new Generator(42).normalArray(
 run(suite, "multinomial", "1K draws", () => multinomial(10, probs, 1000));
 run(suite, "dirichlet", "1K draws", () => dirichlet(dirichletAlpha, 1000));
 run(suite, "categorical", "10K draws", () => categorical(categoricalProbs, 10000, true));
-run(suite, "lognormal", "100K", () => lognormal(0, 1, [100000]));
-run(suite, "weibull", "100K", () => weibull(1.5, 1, [100000]));
-run(suite, "triangular", "100K", () => triangular(0, 0.5, 1, [100000]));
-run(suite, "rayleigh", "100K", () => rayleigh(1, [100000]));
+run(suite, "lognormal", "100K", () => lognormal(0, 1, [100000], f64));
+run(suite, "weibull", "100K", () => weibull(1.5, 1, [100000], f64));
+run(suite, "triangular", "100K", () => triangular(0, 0.5, 1, [100000], f64));
+run(suite, "rayleigh", "100K", () => rayleigh(1, [100000], f64));
 
 footer(suite, "deepbox-random.json");

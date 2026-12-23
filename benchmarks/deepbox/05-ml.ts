@@ -65,6 +65,9 @@ function seededRng(seed: number) {
   };
 }
 
+/** Features and targets are float64 on both sides. */
+const f64 = { dtype: "float64" } as const;
+
 function makeRegData(n: number, f: number, seed: number) {
   const rand = seededRng(seed);
   const X: number[][] = [],
@@ -80,7 +83,7 @@ function makeRegData(n: number, f: number, seed: number) {
     X.push(row);
     y.push(v + (rand() - 0.5) * 2);
   }
-  return { X: tensor(X), y: tensor(y) };
+  return { X: tensor(X, f64), y: tensor(y, f64) };
 }
 
 function makeClsData(n: number, f: number, seed: number) {
@@ -98,7 +101,7 @@ function makeClsData(n: number, f: number, seed: number) {
     X.push(row);
     y.push(s > f * 5 ? 1 : 0);
   }
-  return { X: tensor(X), y: tensor(y) };
+  return { X: tensor(X, f64), y: tensor(y, f64) };
 }
 
 function makeMultiClsData(n: number, f: number, k: number, seed: number) {
@@ -114,7 +117,7 @@ function makeMultiClsData(n: number, f: number, k: number, seed: number) {
     X.push(row);
     y.push(cls);
   }
-  return { X: tensor(X), y: tensor(y) };
+  return { X: tensor(X, f64), y: tensor(y, f64) };
 }
 
 function makeCountClsData(n: number, f: number, k: number, seed: number) {
@@ -130,7 +133,7 @@ function makeCountClsData(n: number, f: number, k: number, seed: number) {
     X.push(row);
     y.push(cls);
   }
-  return { X: tensor(X), y: tensor(y) };
+  return { X: tensor(X, f64), y: tensor(y, f64) };
 }
 
 function makeBinaryFeatureClsData(n: number, f: number, k: number, seed: number) {
@@ -147,7 +150,7 @@ function makeBinaryFeatureClsData(n: number, f: number, k: number, seed: number)
     X.push(row);
     y.push(cls);
   }
-  return { X: tensor(X), y: tensor(y) };
+  return { X: tensor(X, f64), y: tensor(y, f64) };
 }
 
 function makeClustData(n: number, f: number, seed: number) {
@@ -159,7 +162,7 @@ function makeClustData(n: number, f: number, seed: number) {
     for (let j = 0; j < f; j++) row.push(c * 5 + rand() * 2);
     X.push(row);
   }
-  return tensor(X);
+  return tensor(X, f64);
 }
 
 const reg200 = makeRegData(200, 5, 42);
