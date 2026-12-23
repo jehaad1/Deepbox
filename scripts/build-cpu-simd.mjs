@@ -1314,8 +1314,10 @@ function extreme(name, type) {
  *
  * Blocks of four rows by two vectors do the work. Where A is contiguous along p or along i, whole
  * vectors of A are loaded and multiplied lane by lane, which saves a splat for every element. That
- * takes 15 registers and more, so x86 engines splat every element instead: same terms, same order. A
- * last block that would stick out is moved back inside, so it computes some results again. Rows
+ * takes 15 registers and more, so on x86 every element is splat from memory instead, with several p
+ * per turn of the loop to save additions of addresses: same terms, same order.
+ *
+ * A last block that would stick out is moved back inside, so it computes some results again. Rows
  * shorter than a vector are computed with whole vectors all the same: what is stored past the end
  * of a row is overwritten by the next rows, so C and B need 32 bytes of slack after them.
  * One or two rows that remain are computed one at a time, as sums of scaled rows of B. When
@@ -1361,11 +1363,28 @@ function gemmRows(type) {
       ${lines(rows, (r) => accumulate(r, t.lane(`x${Math.floor(r / t.lanes)}`, r % t.lanes), columns))}
       ${step("offset", "aCol")} ${step("p", -1)}`
     );
+  // The same two layouts for x86. The second one moves a1, which that layout does not use otherwise.
+  const splatsAlongP = (columns) =>
+    whileAtLeast(
+      "p",
+      8,
+      `${lines(range(8), (l) => `${loadB(columns)} ${lines(rows, (r) => accumulate(r, `(${t.splat} offset=${l * t.bytes} ${at(`a${r}`)})`, columns))}`)}
+      ${step("offset", 8 * t.bytes)} ${step("p", -8)}`
+    );
+  const splatsAlongRows = (columns, count) =>
+    whileAtLeast(
+      "p",
+      count,
+      `${lines(range(count), () => `${loadB(columns)} ${lines(rows, (r) => accumulate(r, `(${t.splat} offset=${r * t.bytes} ${get("a1")})`, columns))} ${step("a1", "aCol")}`)}
+      ${step("p", -count)}`
+    );
+  const byLayout = (rowsTogether, termsTogether) => `(if (i32.eq ${get("aRow")} ${int(t.bytes)})
+      (then ${rowsTogether})
+      (else (if (i32.eq ${get("aCol")} ${int(t.bytes)}) (then ${termsTogether}))))`;
   /** All terms of a block, whatever the layout of A. */
-  const products = (columns) => `(if (i32.eqz (global.get $fewRegisters))
-      (then (if (i32.eq ${get("aRow")} ${int(t.bytes)})
-        (then ${alongRows(columns)})
-        (else (if (i32.eq ${get("aCol")} ${int(t.bytes)}) (then ${alongP(columns)}))))))
+  const products = (columns) => `(if (global.get $fewRegisters)
+      (then ${byLayout(`${set("a1", get("a0"))} ${splatsAlongRows(columns, 4)} ${splatsAlongRows(columns, 1)}`, splatsAlongP(columns))})
+      (else ${byLayout(alongRows(columns), alongP(columns))}))
     ${eachP(columns)}`;
   /** One block with `cols` vectors per row, from the start to the stored results. */
   const wholeBlock = (
