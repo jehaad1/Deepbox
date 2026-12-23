@@ -1009,6 +1009,17 @@ function constructDiagonal(t: Tensor, k: number): Tensor {
 
 // ─── triu / tril ────────────────────────────────────────────────────────────
 
+/** Copy a few elements one by one, which is faster than a view and `set` for short rows. */
+function copyShort(
+  out: Exclude<TypedArray, BigInt64Array>,
+  outOffset: number,
+  data: Exclude<TypedArray, BigInt64Array>,
+  offset: number,
+  length: number
+): void {
+  for (let i = 0; i < length; i++) out[outOffset + i] = data[offset + i] as number;
+}
+
 /**
  * Shared implementation of {@link triu} and {@link tril}. Operates on the last
  * two axes; any leading axes are treated as a batch.
@@ -1050,8 +1061,8 @@ function triangle(t: Tensor, k: number, upper: boolean, fnName: string): Tensor 
         const cEnd = upper ? cols : Math.min(cols, r + k + 1);
         const srcRow = srcBase + r * rowStride;
         const dstRow = dstBase + r * cols;
-        if (cEnd - cStart < 64) {
-          for (let c = cStart; c < cEnd; c++) outData[dstRow + c] = data[srcRow + c] as number;
+        if (cEnd - cStart < 32) {
+          copyShort(outData, dstRow + cStart, data, srcRow + cStart, cEnd - cStart);
         } else {
           outData.set(data.subarray(srcRow + cStart, srcRow + cEnd), dstRow + cStart);
         }
