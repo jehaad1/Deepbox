@@ -175,6 +175,8 @@ describe("matrix product kernels", () => {
       [18, 260, 257],
       [7, 300, 5],
     ];
+    // The x86 loops can end after each of their eight terms.
+    for (let k = 1; k <= 17; k++) larger.push([6, k, 11]);
     for (const [m, k, n] of [...sizes, ...larger]) {
       for (const dtype of ["float32", "float64"] as const) {
         for (const layout of ["NN", "TN", "NT"] as const) {

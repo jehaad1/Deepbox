@@ -1314,7 +1314,7 @@ function extreme(name, type) {
  *
  * Blocks of four rows by two vectors do the work. Where A is contiguous along p or along i, whole
  * vectors of A are loaded and multiplied lane by lane, which saves a splat for every element. That
- * takes 15 registers and more, so on x86 every element is splat from memory instead, with several p
+ * takes 15 registers and more, so on x86 every element is splat from memory instead, with eight p
  * per turn of the loop to save additions of addresses: same terms, same order.
  *
  * A last block that would stick out is moved back inside, so it computes some results again. Rows
@@ -1363,29 +1363,37 @@ function gemmRows(type) {
       ${lines(rows, (r) => accumulate(r, t.lane(`x${Math.floor(r / t.lanes)}`, r % t.lanes), columns))}
       ${step("offset", "aCol")} ${step("p", -1)}`
     );
-  // The same two layouts for x86. The second one moves a1, which that layout does not use otherwise.
+  // For x86: every element is splat from memory. The check after each term is what keeps this fast
+  // on V8 12 (Node.js 22), which moves all loads of a block of code to its start and would then need
+  // far more than 16 registers.
+  const splatRows = (address, columns) =>
+    `${loadB(columns)}
+    ${lines(rows, (r) => `${set("z", `(${t.splat} ${address(r)})`)} ${lines(columns, (c) => t.madd(`s${r}${c}`, get("z"), get(`y${c}`)))}`)}`;
+  const TERMS_PER_TURN = 8;
+  const termByTerm = (term, advance = "") => `(if ${get("p")}
+    (then (block $done (loop $terms
+      ${lines(range(TERMS_PER_TURN), (l) => `${term(l)} ${l + 1 < TERMS_PER_TURN ? `(br_if $done (i32.eq ${get("p")} ${int(l + 1)}))` : ""}`)}
+      ${advance}
+      (br_if $terms (local.tee $p ${addI(get("p"), int(-TERMS_PER_TURN))}))))))`;
   const splatsAlongP = (columns) =>
-    whileAtLeast(
-      "p",
-      8,
-      `${lines(range(8), (l) => `${loadB(columns)} ${lines(rows, (r) => accumulate(r, `(${t.splat} offset=${l * t.bytes} ${at(`a${r}`)})`, columns))}`)}
-      ${step("offset", 8 * t.bytes)} ${step("p", -8)}`
+    termByTerm(
+      (l) => splatRows((r) => `offset=${l * t.bytes} ${at(`a${r}`)}`, columns),
+      step("offset", TERMS_PER_TURN * t.bytes)
     );
-  const splatsAlongRows = (columns, count) =>
-    whileAtLeast(
-      "p",
-      count,
-      `${lines(range(count), () => `${loadB(columns)} ${lines(rows, (r) => accumulate(r, `(${t.splat} offset=${r * t.bytes} ${get("a1")})`, columns))} ${step("a1", "aCol")}`)}
-      ${step("p", -count)}`
-    );
-  const byLayout = (rowsTogether, termsTogether) => `(if (i32.eq ${get("aRow")} ${int(t.bytes)})
+  // Moves a1, which this layout does not use otherwise.
+  const splatsAlongRows = (columns) => `${set("a1", get("a0"))}
+    ${termByTerm(() => `${splatRows((r) => `offset=${r * t.bytes} ${get("a1")}`, columns)} ${step("a1", "aCol")}`)}`;
+  const byLayout = (
+    rowsTogether,
+    termsTogether,
+    other = ""
+  ) => `(if (i32.eq ${get("aRow")} ${int(t.bytes)})
       (then ${rowsTogether})
-      (else (if (i32.eq ${get("aCol")} ${int(t.bytes)}) (then ${termsTogether}))))`;
+      (else (if (i32.eq ${get("aCol")} ${int(t.bytes)}) (then ${termsTogether}) (else ${other}))))`;
   /** All terms of a block, whatever the layout of A. */
   const products = (columns) => `(if (global.get $fewRegisters)
-      (then ${byLayout(`${set("a1", get("a0"))} ${splatsAlongRows(columns, 4)} ${splatsAlongRows(columns, 1)}`, splatsAlongP(columns))})
-      (else ${byLayout(alongRows(columns), alongP(columns))}))
-    ${eachP(columns)}`;
+      (then ${byLayout(splatsAlongRows(columns), splatsAlongP(columns), eachP(columns))})
+      (else ${byLayout(alongRows(columns), alongP(columns))} ${eachP(columns)}))`;
   /** One block with `cols` vectors per row, from the start to the stored results. */
   const wholeBlock = (
     columns
