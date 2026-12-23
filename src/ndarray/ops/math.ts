@@ -402,6 +402,14 @@ export function exp2(t: Tensor): Tensor {
   const n = t.size;
   const dtype = toFloatDType(t.dtype);
   const out = allocFloat(dtype, n);
+  if (
+    n >= 128 &&
+    src instanceof Float32Array &&
+    out instanceof Float32Array &&
+    simdUnaryF32("exp2", src, out)
+  ) {
+    return floatResult(out, t.shape, dtype, t.device);
+  }
   for (let i = 0; i < n; i++) {
     const x = src[i] as number;
     out[i] = 2 ** x;

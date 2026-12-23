@@ -10,7 +10,7 @@
  */
 
 import { DTypeError, type Shape } from "../../core";
-import { simdSinCosF32, simdUnaryF32 } from "../../core/backend/cpu_simd";
+import { simdAtan2F32, simdSinCosF32, simdUnaryF32 } from "../../core/backend/cpu_simd";
 import { promoteTypes, toFloatDType } from "../../core/utils/dtype_utils";
 import { Tensor } from "../tensor/Tensor";
 import {
@@ -27,6 +27,9 @@ import {
   isScalar,
 } from "./broadcast";
 import { dispatchUnary } from "./device_dispatch";
+
+/** atan(y) is atan2(y, 1). */
+const ONE = Float32Array.of(1);
 
 /**
  * Element-wise sine of angles in radians.
@@ -236,6 +239,14 @@ export function atan(t: Tensor): Tensor {
   const n = t.size;
   const dtype = toFloatDType(t.dtype);
   const out = allocFloat(dtype, n);
+  if (
+    n >= 128 &&
+    src instanceof Float32Array &&
+    out instanceof Float32Array &&
+    simdAtan2F32(src, ONE, out)
+  ) {
+    return floatResult(out, t.shape, dtype, t.device);
+  }
   for (let i = 0; i < n; i++) {
     out[i] = Math.atan(src[i] as number);
   }
@@ -293,6 +304,15 @@ export function atan2(y: Tensor, x: Tensor): Tensor {
     // Dense row-major reads; a 0-d operand is broadcast by index 0.
     const ys = readNumbers(y, "atan2");
     const xs = readNumbers(x, "atan2");
+    if (
+      outSize >= 128 &&
+      ys instanceof Float32Array &&
+      xs instanceof Float32Array &&
+      out instanceof Float32Array &&
+      simdAtan2F32(ys, xs, out)
+    ) {
+      return roundHalfResult(result);
+    }
     if (sameShape) {
       for (let i = 0; i < outSize; i++) {
         out[i] = Math.atan2(ys[i] as number, xs[i] as number);

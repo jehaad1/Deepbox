@@ -17,6 +17,7 @@
  */
 
 import { DTypeError, InvalidParameterError, ShapeError } from "../../core";
+import { simdTrapezoids } from "../../core/backend/cpu_simd";
 import { promoteTypes, toFloatDType } from "../../core/utils/dtype_utils";
 import { Tensor } from "../tensor/Tensor";
 import { allocFloat, floatResult, readNumbers } from "./_internal";
@@ -229,21 +230,35 @@ export function trapz(y: Tensor, x?: Tensor, dx = 1.0): number {
   }
 
   const yData = requireNumericFlat(y, "trapz");
-  const acc = new CompensatedSum();
-
-  if (x !== undefined) {
-    const xData = requireNumericFlat(x, "trapz");
-    for (let i = 1; i < n; i++) {
-      const h = (xData[i] as number) - (xData[i - 1] as number);
-      acc.add((h * ((yData[i] as number) + (yData[i - 1] as number))) / 2);
+  const xData = x === undefined ? null : requireNumericFlat(x, "trapz");
+  const terms = (n - 1) & -4;
+  let parts: Float64Array | null = null;
+  if (terms >= 192) {
+    if (yData instanceof Float32Array && (xData === null || xData instanceof Float32Array)) {
+      parts = simdTrapezoids(yData, xData, terms);
+    } else if (yData instanceof Float64Array && (xData === null || xData instanceof Float64Array)) {
+      parts = simdTrapezoids(yData, xData, terms);
     }
-    return acc.value;
   }
-
-  for (let i = 1; i < n; i++) {
-    acc.add((yData[i] as number) + (yData[i - 1] as number));
+  for (;;) {
+    const acc = new CompensatedSum();
+    const from = parts === null ? 1 : terms + 1;
+    if (xData === null) {
+      for (let i = from; i < n; i++) acc.add((yData[i] as number) + (yData[i - 1] as number));
+    } else {
+      for (let i = from; i < n; i++) {
+        const h = (xData[i] as number) - (xData[i - 1] as number);
+        acc.add((h * ((yData[i] as number) + (yData[i - 1] as number))) / 2);
+      }
+    }
+    if (parts !== null) for (let i = 0; i < 8; i++) acc.add(parts[i] as number);
+    // The partial sums of the kernel can overflow, or meet infinities, where the sum in order
+    // does not, so such a result is computed again in order.
+    if (parts === null || Number.isFinite(acc.value)) {
+      return xData === null ? (acc.value * dx) / 2 : acc.value;
+    }
+    parts = null;
   }
-  return (acc.value * dx) / 2;
 }
 
 /**

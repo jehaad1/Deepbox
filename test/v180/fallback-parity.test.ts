@@ -261,6 +261,8 @@ describe("SIMD and TypeScript paths agree", () => {
   const approximate: [string, number, number, Unary][] = [
     ["exp", 3, Number.MAX_VALUE, nd.exp],
     ["expm1", 3, Number.MAX_VALUE, nd.expm1],
+    ["exp2", 1, Number.MAX_VALUE, nd.exp2],
+    ["atan", 2, Number.MAX_VALUE, nd.atan],
     ["log", 3, Number.MAX_VALUE, nd.log],
     ["log2", 4, Number.MAX_VALUE, nd.log2],
     ["log10", 4, Number.MAX_VALUE, nd.log10],
@@ -304,6 +306,185 @@ describe("SIMD and TypeScript paths agree", () => {
     }
     const f64 = tensor(values(700, 3, 9, true), { dtype: "float64" });
     expectIdentical(`${name} float64`, () => op(f64));
+  });
+
+  it("exp2 is exact for whole numbers and keeps the results of the special values", () => {
+    const whole = Array.from({ length: 300 }, (_, i) => i - 160);
+    const special = [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0, -0, 1e-45];
+    const x = tensor([...whole, ...special], { dtype: "float32" });
+    expectIdentical("exp2", () => nd.exp2(x));
+  });
+
+  it("atan2 agrees within 2 ULP for every quadrant, scale, layout and scalar operand", () => {
+    const close = (label: string, op: () => Tensor): void => {
+      expect(
+        firstDifference(op, (s, r) => ulps(s, r) <= 2 && Object.is(Math.sign(s), Math.sign(r))),
+        label
+      ).toBeNull();
+    };
+    for (const n of [0, 1, ...sizesAround(128)]) {
+      const left = layouts(values(n, n, 9, true), "float32");
+      const right = layouts(values(n, n + 5, 9, true), "float32");
+      left.forEach(([layout, y], i) => {
+        const x = (right[i] as [string, Tensor])[1];
+        close(`${layout} n=${n}`, () => nd.atan2(y, x));
+        for (const v of [0, -0, 2, -3e38, Number.POSITIVE_INFINITY, Number.NaN]) {
+          const scalar = tensor(v, { dtype: "float32" });
+          close(`${layout} n=${n} over ${v}`, () => nd.atan2(y, scalar));
+          close(`${v} over ${layout} n=${n}`, () => nd.atan2(scalar, x));
+        }
+      });
+    }
+    // Every pair of special values, then ratios from 0 to infinity at every magnitude.
+    const pairs = SPECIALS.flatMap((y) => SPECIALS.map((x) => [y, x] as const));
+    const specials = [0, 1].map((k) => tensor(pairs.map((q) => q[k] as number)));
+    expect(specials[0]?.dtype).toBe("float32");
+    close("special pairs", () => nd.atan2(specials[0] as Tensor, specials[1] as Tensor));
+    const rng = makeRng(8);
+    const x = Float32Array.from({ length: 40_000 }, () => rng() * 2 ** (rng() * 148));
+    const y = x.map((v) => v * rng() * 2 ** (rng() * 6));
+    close("magnitudes", () => nd.atan2(tensor(y), tensor(x)));
+    const f64 = tensor(values(700, 3, 9, true), { dtype: "float64" });
+    expectIdentical("atan2 float64", () => nd.atan2(f64, nd.neg(f64)));
+  });
+
+  it("nanmax and nanmin are bit-identical", () => {
+    for (const dtype of FLOATS) {
+      for (const n of [1, ...sizesAround(128)]) {
+        const zeros = Array.from({ length: n }, (_, i) => (i === n >> 1 ? 0 : -0));
+        const inputs: [string, number[]][] = [
+          ["values", values(n, n, 100)],
+          ["special values", values(n, n, 100, true)],
+          ["one value", zeros.map((_, i) => (i === n - 1 ? -3 : Number.NaN))],
+          ["NaN", zeros.map(() => Number.NaN)],
+          ["-Infinity and NaN", zeros.map((_, i) => (i === 2 ? Number.NEGATIVE_INFINITY : NaN))],
+          ["Infinity and NaN", zeros.map((_, i) => (i === 2 ? Number.POSITIVE_INFINITY : NaN))],
+          ["-0 first", zeros],
+          ["0 first", zeros.map((v) => -v)],
+        ];
+        for (const [name, data] of inputs) {
+          for (const [layout, t] of layouts(data, dtype)) {
+            expectIdentical(`nanmax ${dtype} ${layout} n=${n} ${name}`, () => nd.nanmax(t));
+            expectIdentical(`nanmin ${dtype} ${layout} n=${n} ${name}`, () => nd.nanmin(t));
+          }
+        }
+      }
+      const m = matrix(5, 300, 4, dtype, 100);
+      for (const axis of [0, 1]) {
+        expectIdentical(`nanmax axis ${axis}`, () => nd.nanmax(m, axis));
+        expectIdentical(`nanmin axis ${axis}`, () => nd.nanmin(m, axis, true));
+      }
+    }
+  });
+
+  it("where is bit-identical", () => {
+    for (const dtype of ["float16", "float32", "float64", "int32"] as const) {
+      for (const n of [0, 1, ...sizesAround(256)]) {
+        const special = dtype !== "int32";
+        const x = values(n, n, 100, special).map((v) => (special ? v : Math.trunc(v * 1e7)));
+        const y = values(n, n + 1, 100, special).map((v) => (special ? v : Math.trunc(v * 1e7)));
+        const flags = values(n, n + 2, 1).map((v) => (v > 0 ? 1 : 0));
+        const at = (data: number[], type: typeof dtype | "bool") => [
+          tensor(data, { dtype: type }),
+          slice(tensor([1, 1, 1, ...data], { dtype: type }), { start: 3 }),
+          slice(
+            tensor(
+              data.flatMap((v) => [v, 1]),
+              { dtype: type }
+            ),
+            { start: 0, step: 2 }
+          ),
+        ];
+        const [conditions, xs, ys] = [at(flags, "bool"), at(x, dtype), at(y, dtype)];
+        conditions.forEach((condition, i) => {
+          const pick = () => nd.where(condition, xs[i] as Tensor, ys[i] as Tensor);
+          expectIdentical(`${dtype} n=${n} layout ${i}`, pick);
+          if (dtype === "int32") {
+            const expected = flags.map((flag, k) => (flag === 1 ? x[k] : y[k]));
+            expect(toNumbers(pick())).toEqual(expected);
+          }
+        });
+      }
+      const wide = tensor(
+        values(900, 1, 1).map((v) => (v > 0 ? 1 : 0)),
+        { dtype: "bool" }
+      );
+      const scalar = tensor(7, { dtype });
+      const column = tensor(values(30, 2, 50).map(Math.trunc), { dtype }).reshape([30, 1]);
+      expectIdentical(`${dtype} broadcast`, () => nd.where(wide.reshape([30, 30]), column, scalar));
+    }
+  });
+
+  it("diff is bit-identical along every axis", () => {
+    for (const dtype of ["float16", "float32", "float64"] as const) {
+      for (const n of [0, 1, 2, ...sizesAround(257)]) {
+        const data = values(n, n, 100, true);
+        const plain = tensor(data, { dtype });
+        const offset = slice(tensor([1, 2, 3, ...data], { dtype }), { start: 3 });
+        const strided = slice(
+          tensor(
+            data.flatMap((v) => [v, 1]),
+            { dtype }
+          ),
+          { start: 0, step: 2 }
+        );
+        for (const t of [plain, offset, strided]) {
+          expectIdentical(`${dtype} n=${n}`, () => nd.diff(t));
+          expectIdentical(`${dtype} n=${n} order 3`, () => nd.diff(t, 3));
+        }
+      }
+      const cube = tensor(values(5 * 37 * 11, 6, 100, true), { dtype }).reshape([5, 37, 11]);
+      for (const t of [cube, transpose(cube), slice(cube, { start: 1 })]) {
+        for (const axis of [0, 1, 2]) {
+          expectIdentical(`${dtype} axis ${axis}`, () => nd.diff(t, 1, axis));
+        }
+      }
+    }
+  });
+
+  it("trapz keeps the accuracy of compensated summation", () => {
+    const integral = (y: Tensor, x?: Tensor, dx?: number): Tensor =>
+      tensor(nd.trapz(y, x, dx), { dtype: "float64" });
+    for (const dtype of FLOATS) {
+      for (const n of [0, 1, 2, ...sizesAround(193), 4099]) {
+        const ys = layouts(values(n, n, 100), dtype);
+        const steps = values(n, n + 1, 1).map(Math.abs);
+        let at = 0;
+        const xs = layouts(
+          steps.map((step) => {
+            at += step;
+            return at;
+          }),
+          dtype
+        );
+        ys.forEach(([layout, y], i) => {
+          if (y.ndim !== 1) return;
+          const x = (xs[i] as [string, Tensor])[1];
+          expectIdentical(`${dtype} ${layout} n=${n}`, () => integral(y));
+          expectIdentical(`${dtype} ${layout} n=${n} dx`, () => integral(y, undefined, 0.3));
+          expectIdentical(`${dtype} ${layout} n=${n} x`, () => integral(y, x));
+        });
+      }
+      // Whole numbers that cancel: an ordinary float64 sum loses the small terms.
+      const large = values(500, 3, 1).map((v) => Math.trunc(v * 2 ** 20) * 2 ** 40);
+      const y = tensor([...large, 3, ...large.map((v) => -v).reverse(), 0], { dtype });
+      const x = tensor(
+        Array.from({ length: y.size }, (_, i) => i),
+        { dtype }
+      );
+      const first = Number(y.at(0));
+      expect(nd.trapz(y)).toBe(3 - first / 2);
+      expect(nd.trapz(y, x)).toBe(3 - first / 2);
+      for (const v of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -0]) {
+        for (const at of [0, 100, 299]) {
+          const data = values(300, 5, 10);
+          data[at] = v;
+          expectIdentical(`${v} at ${at}`, () => integral(tensor(data, { dtype })));
+          data[200] = Number.NEGATIVE_INFINITY;
+          expectIdentical(`${v} at ${at}, -Infinity`, () => integral(tensor(data, { dtype })));
+        }
+      }
+    }
   });
 
   it("swish, mish and gelu agree to the rounding of their sigmoid argument", () => {

@@ -45,6 +45,7 @@ import {
   ShapeError,
   shapeToSize,
 } from "../../core";
+import { simdNanExtreme, simdWhere } from "../../core/backend/cpu_simd";
 import { promoteTypes } from "../../core/utils/dtype_utils";
 import { transpose } from "../tensor/shape";
 import { isContiguous } from "../tensor/strides";
@@ -554,6 +555,22 @@ export function where(condition: Tensor, x: Tensor, y: Tensor): Tensor {
     const xo = x.offset;
     const yo = y.offset;
     if (
+      outSize >= 256 &&
+      condData instanceof Uint8Array &&
+      !(xData instanceof BigInt64Array) &&
+      !(yData instanceof BigInt64Array) &&
+      (outData instanceof Float32Array ||
+        outData instanceof Float64Array ||
+        outData instanceof Int32Array) &&
+      simdWhere(
+        condData.subarray(co, co + outSize),
+        xData.subarray(xo, xo + outSize),
+        yData.subarray(yo, yo + outSize),
+        outData
+      )
+    ) {
+      // Selected by the kernel.
+    } else if (
       condData instanceof Uint8Array &&
       xData instanceof Float32Array &&
       yData instanceof Float32Array &&
@@ -2139,6 +2156,19 @@ export function nanstd(
 }
 
 function nanExtreme(vals: ArrayLike<number>, n: number, isMax: boolean): number {
+  if (
+    n >= 128 &&
+    vals.length === n &&
+    (vals instanceof Float32Array || vals instanceof Float64Array)
+  ) {
+    const m = simdNanExtreme(vals, isMax);
+    if (m !== null) {
+      if (m !== 0 && Number.isFinite(m)) return m;
+      // The first zero decides the sign, and an infinity that is not in the data stands for NaN.
+      const at = vals.indexOf(m);
+      return at === -1 ? Number.NaN : (vals[at] as number);
+    }
+  }
   let i = 0;
   let m = Number.NaN;
   while (i < n) {

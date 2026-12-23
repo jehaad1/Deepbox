@@ -26,8 +26,10 @@ import {
   InvalidParameterError,
   normalizeAxes,
   normalizeAxis,
+  shapeToSize,
 } from "../../core";
 import {
+  simdDiff,
   simdMaxF32,
   simdMinF32,
   simdSumF32,
@@ -1376,6 +1378,29 @@ function diffOnceImpl(input: Tensor, ax: number): Tensor {
         });
   }
 
+  const values = input.data;
+  const inner = shapeToSize(input.shape.slice(ax + 1));
+  if (
+    outSize >= 256 &&
+    outLen * inner >= 32 &&
+    (values instanceof Float32Array || values instanceof Float64Array) &&
+    isContiguous(input.shape, input.strides)
+  ) {
+    const from = values.subarray(input.offset, input.offset + input.size);
+    const out = newTyped(outDtype, outSize);
+    if (
+      (out instanceof Float32Array || out instanceof Float64Array) &&
+      simdDiff(from, out, outSize / (outLen * inner), len, inner)
+    ) {
+      return Tensor.fromTypedArray({
+        data: out,
+        shape: outShape,
+        dtype: outDtype,
+        device: input.device,
+      });
+    }
+  }
+
   // Contiguous last-axis fast path for float32/float64 (avoids planReduction + div/mod)
   if (
     ax === input.ndim - 1 &&
@@ -1425,8 +1450,6 @@ function diffOnceImpl(input: Tensor, ax: number): Tensor {
 
   const plan = planReduction(input.shape, input.strides, input.offset, [ax], false);
   const bases = plan.bases;
-  let inner = 1;
-  for (let i = ax + 1; i < input.ndim; i++) inner *= input.shape[i] as number;
   const axisStride = input.strides[ax] as number;
 
   if (input.data instanceof BigInt64Array) {
