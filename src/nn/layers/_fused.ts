@@ -145,6 +145,7 @@ export function fusedProjection(
 
   const requiresGrad =
     __isGradEnabled() && (x.requiresGrad || weight.requiresGrad || Boolean(bias?.requiresGrad));
+  const trainWeight = weight.requiresGrad;
   const wrap = (data: Floats, shape: readonly number[]) =>
     Tensor.fromTypedArray({ data, shape, dtype, device: "cpu" });
   const result: GradTensor = GradTensor.create({
@@ -161,7 +162,7 @@ export function fusedProjection(
         multiplyFloats(go, [0], read(wT), [0], strides, gx, rows, n, k);
         __accumulateNew(x, wrap(gx, xT.shape));
       }
-      if (weight.requiresGrad) {
+      if (trainWeight) {
         const gw = floats(go, wT.size);
         const group = Math.min(batch, Math.ceil(GROUP_OPS / (p * k * n)));
         const sum = new WeightGradient(go, group, p, k, n);

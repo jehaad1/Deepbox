@@ -3,8 +3,7 @@
  *
  * One graph node covers the window copy, the matrix product, the layout change and the bias. The
  * images go through in small groups that share their work arrays, so the memory for a batch
- * does not grow with the size of the kernel, except for the windows that the weight gradient
- * needs. The products, the order of the sums and the rounding are those of the separate
+ * does not grow with the size of the kernel. The products, the order of the sums and the rounding are those of the separate
  * operations, so results and gradients have the same bits.
  *
  * @see {@link https://deepbox.dev/docs/nn-layers | Deepbox documentation}
@@ -83,31 +82,34 @@ export function fusedConv(
 
   const requiresGrad =
     __isGradEnabled() && (input.requiresGrad || weight.requiresGrad || Boolean(bias?.requiresGrad));
-  // The weight gradient reads the windows again, also when the input has changed since.
-  const keep = requiresGrad && weight.requiresGrad;
+  const padded = plan.padding[0] > 0 || plan.padding[1] > 0;
+  /** Write the windows of `count` images of one channel group to the start of `to`. */
+  const gather = (x: Floats, g: number, first: number, count: number, to: Floats) => {
+    if (padded) to.fill(0);
+    for (let i = 0; i < count; i++) {
+      const from = ((first + i) * groups + g) * channels * area;
+      gatherWindows(x, from, [area, width, 1], to, i * p * k, plan);
+    }
+  };
+  // The weight gradient needs the input as it is now, even when it is changed in place before the
+  // backward pass. A copy is smaller than the windows by about the size of the kernel.
+  const saved = requiresGrad && weight.requiresGrad ? read(xT).slice() : null;
   const like = wT.data as Floats;
   const out = floats(like, batch * groups * outC * p);
-  const saved = keep ? floats(like, batch * groups * p * k) : null;
   {
     // Block scope: the backward closure must not hold on to the work arrays.
     const x = read(xT);
     const w = read(wT);
-    const cols = saved ?? floats(x, largest * p * k);
-    const padded = plan.padding[0] > 0 || plan.padding[1] > 0;
+    const cols = floats(x, largest * p * k);
     const b = bias ? read(bias.tensor) : null;
     const y = floats(x, largest * p * outC);
     const strides = { aSM: k, aSK: 1, bSK: 1, bSN: k };
     for (let g = 0; g < groups; g++) {
       eachGroup((first, count) => {
-        const at = keep ? (g * batch + first) * p * k : 0;
-        if (!keep && padded) cols.fill(0);
-        for (let i = 0; i < count; i++) {
-          const from = ((first + i) * groups + g) * channels * area;
-          gatherWindows(x, from, [area, width, 1], cols, at + i * p * k, plan);
-        }
+        gather(x, g, first, count, cols);
         const rows = count * p;
         const to = y.subarray(0, rows * outC);
-        multiplyFloats(cols, [at], w, [g * outC * k], strides, to, rows, k, outC);
+        multiplyFloats(cols, [0], w, [g * outC * k], strides, to, rows, k, outC);
         for (let i = 0; i < count; i++) {
           for (let c = 0; c < outC; c++) {
             const o = (((first + i) * groups + g) * outC + c) * p;
@@ -137,9 +139,9 @@ export function fusedConv(
       const go = read(seed);
       const w = read(wT);
       const gx = input.requiresGrad ? floats(go, xT.size) : null;
-      const gw = weight.requiresGrad ? floats(go, wT.size) : null;
+      const gw = saved ? floats(go, wT.size) : null;
       const rowsOut = floats(go, largest * p * outC);
-      const windows = gx ? floats(go, largest * p * k) : null;
+      const windows = floats(go, largest * p * k);
       const weightSum = gw ? new WeightGradient(go, largest, p, k, outC) : null;
       for (let g = 0; g < groups; g++) {
         eachGroup((first, count) => {
@@ -150,7 +152,11 @@ export function fusedConv(
               for (let j = 0; j < p; j++, r += outC) rowsOut[r] = go[from + j] as number;
             }
           }
-          if (gx && windows) {
+          if (saved && weightSum) {
+            gather(saved, g, first, count, windows);
+            weightSum.add(windows, 0, rowsOut, 0, count);
+          }
+          if (gx) {
             const strides = { aSM: outC, aSK: 1, bSK: k, bSN: 1 };
             const rows = count * p;
             const to = windows.subarray(0, rows * k);
@@ -159,9 +165,6 @@ export function fusedConv(
               const at = ((first + i) * groups + g) * channels * area;
               scatterWindows(windows, i * p * k, k, 1, gx, at, plan);
             }
-          }
-          if (saved && weightSum) {
-            weightSum.add(saved, (g * batch + first) * p * k, rowsOut, 0, count);
           }
         });
         if (gw) weightSum?.finish(gw, g * outC * k, batch * groups === 1);
