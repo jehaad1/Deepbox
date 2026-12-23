@@ -14,9 +14,10 @@ import {
   shapeToSize,
   type TypedArray,
 } from "../../core";
+import { logicalU8 } from "../../core/backend/cpu_simd";
 import { isContiguous } from "../tensor/strides";
 import { computeStrides, isBigIntArray, Tensor } from "../tensor/Tensor";
-import { flatOffset, readNumericContiguous, shapesEqual } from "./_internal";
+import { flatOffset, readNumbers, readNumericContiguous, shapesEqual } from "./_internal";
 import {
   broadcastApply,
   ensureBroadcastableScalar,
@@ -113,6 +114,17 @@ function logicalBinary(a: Tensor, b: Tensor, op: LogicalOp): Tensor {
       : isScalar(a)
         ? b.shape
         : getBroadcastShape(a.shape, b.shape);
+  if (a.dtype === "bool" && b.dtype === "bool" && a.size >= 256 && shapesEqual(a.shape, b.shape)) {
+    const fast = logicalU8(op, readNumbers(a, op) as Uint8Array, readNumbers(b, op) as Uint8Array);
+    if (fast !== null) {
+      return Tensor.fromTypedArray({
+        data: fast,
+        shape: outShape,
+        dtype: "bool",
+        device: a.device,
+      });
+    }
+  }
   const out = new Uint8Array(shapeToSize(outShape));
   const result = Tensor.fromTypedArray({
     data: out,

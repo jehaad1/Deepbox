@@ -10,6 +10,7 @@ import {
   ShapeError,
   shapeToSize,
 } from "../../core";
+import { transposeF32 } from "../../core/backend/cpu_simd";
 import type { DeviceBuffer, KernelBackend } from "../../core/backend/kernels";
 import {
   ensureBackendAvailable,
@@ -1006,6 +1007,19 @@ export class Tensor<S extends Shape = Shape, D extends DType = DType> implements
     }
 
     if (!contiguous) {
+      const transposed = transposeF32(this.data, this.offset, this.shape, this.strides);
+      if (transposed !== null) {
+        return new Tensor<S2, D>(
+          transposed as TensorData<D>,
+          null,
+          newShape,
+          this.dtype,
+          this.device,
+          computeStrides(newShape),
+          0,
+          newSize
+        );
+      }
       const offsets = stridedOffsets(this.shape, this.strides, this.offset);
       const data = this.data;
       if (data instanceof BigInt64Array) {

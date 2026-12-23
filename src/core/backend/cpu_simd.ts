@@ -124,6 +124,16 @@ interface SimdExports {
   cosh_f32: UnFn;
   exp2_f32: UnFn;
   sign_f32: UnFn;
+  logical_u8: (
+    a: number,
+    b: number,
+    out: number,
+    n: number,
+    either: number,
+    both: number,
+    flip: number
+  ) => void;
+  transpose_f32: BinFn;
   cbrt_f32: UnFn;
   atan2_f32: (y: number, x: number, out: number, n: number, yStep: number, xStep: number) => void;
   where_32: WhereFn;
@@ -264,6 +274,8 @@ function buildState(instance: WebAssembly.Instance): SimdState {
     cosh_f32: raw["cosh_f32"] as UnFn,
     exp2_f32: raw["exp2_f32"] as UnFn,
     sign_f32: raw["sign_f32"] as UnFn,
+    logical_u8: raw["logical_u8"] as SimdExports["logical_u8"],
+    transpose_f32: raw["transpose_f32"] as BinFn,
     cbrt_f32: raw["cbrt_f32"] as UnFn,
     atan2_f32: raw["atan2_f32"] as SimdExports["atan2_f32"],
     where_32: raw["where_32"] as WhereFn,
@@ -1190,6 +1202,64 @@ export function rowDifferences(
   return isF32
     ? new Float32Array(s.f32.subarray(0, outer * n))
     : new Float64Array(s.f64.subarray(0, outer * n));
+}
+
+/** Logical operation on the truth of bytes, as 0 or 1. Both inputs have the same length. */
+export function logicalU8(
+  op: "and" | "or" | "xor",
+  a: Uint8Array,
+  b: Uint8Array
+): Uint8Array | null {
+  const s = getState();
+  if (s === null) return null;
+  const n = a.length;
+  const bPtr = align16(n);
+  if (!ensureBytes(s, 2 * bPtr)) return null;
+  s.u8.set(a, 0);
+  s.u8.set(b, bPtr);
+  s.exports.logical_u8(
+    0,
+    bPtr,
+    0,
+    n,
+    op === "or" ? 0 : 1,
+    op === "and" ? 0 : 1,
+    op === "xor" ? 0 : 1
+  );
+  return new Uint8Array(s.u8.subarray(0, n));
+}
+
+/**
+ * The elements of a transposed dense matrix in row-major order, or `null` for any other layout and
+ * for small matrices.
+ */
+export function transposeF32(
+  data: unknown,
+  offset: number,
+  shape: readonly number[],
+  strides: readonly number[]
+): Float32Array | null {
+  if (shape.length !== 2 || strides[0] !== 1 || !(data instanceof Float32Array)) return null;
+  const rows = shape[0] as number;
+  const cols = shape[1] as number;
+  const n = rows * cols;
+  if (strides[1] !== rows || n < 256 || rows < 4 || cols < 4) return null;
+  const s = getState();
+  if (s === null) return null;
+  const outPtr = align16(n * 4);
+  if (!ensureBytes(s, outPtr + n * 4)) return null;
+  const at = outPtr >> 2;
+  s.f32.set(data.subarray(offset, offset + n), 0);
+  s.exports.transpose_f32(0, outPtr, rows, cols);
+  const out = new Float32Array(s.f32.subarray(at, at + n));
+  const wholeRows = rows & -4;
+  const wholeCols = cols & -4;
+  for (let r = 0; r < rows; r++) {
+    for (let c = r < wholeRows ? wholeCols : 0; c < cols; c++) {
+      out[r * cols + c] = data[offset + c * rows + r] as number;
+    }
+  }
+  return out;
 }
 
 /** Float32 classification: mode 0 = isnan, 1 = isinf, 2 = isfinite. Gives 0/1 bytes. */

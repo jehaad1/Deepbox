@@ -499,6 +499,64 @@ const wholeVectors = (body) => `(loop $l
       ${body}
       (br_if $l (i32.gt_s (local.tee $n (i32.sub (local.get $n) (i32.const 4))) (i32.const 0))))`;
 
+/**
+ * logical_u8(a, b, out, n, either, both, flip): with x and y set where a and b are zero, stores
+ * ((x | y) & either) ^ ((x & y) & both) ^ flip. That is AND for (1, 0, 1), OR for (0, 1, 1) and
+ * XOR for (1, 1, 0). Works on 16 bytes at a time.
+ */
+function logicalU8() {
+  const zero = (ptr) => `(i8x16.eq (v128.load ${get(ptr)}) ${get("zero")})`;
+  const mask = (name) => `(i8x16.splat ${get(name)})`;
+  return `(func (export "logical_u8") (param $a i32) (param $b i32) (param $out i32) (param $n i32) (param $either i32) (param $both i32) (param $flip i32)
+    ${declare(["x", "y", "zero"])}
+    (loop $l
+      ${set("x", zero("a"))}
+      ${set("y", zero("b"))}
+      (v128.store ${get("out")} (v128.xor
+        (v128.xor
+          (v128.and (v128.or ${get("x")} ${get("y")}) ${mask("either")})
+          (v128.and (v128.and ${get("x")} ${get("y")}) ${mask("both")}))
+        ${mask("flip")}))
+      ${step("a", 16)} ${step("b", 16)} ${step("out", 16)}
+      (br_if $l (i32.gt_s (local.tee $n (i32.sub (local.get $n) (i32.const 16))) (i32.const 0))))
+  )`;
+}
+
+/**
+ * transpose_f32(a, out, rows, cols): out, of shape (rows, cols), becomes the transpose of a, in
+ * blocks of 4 by 4. The caller handles the last rows % 4 rows and cols % 4 columns.
+ */
+function transposeF32() {
+  const row = (base, stride, k) => range(k).reduce((ptr) => addI(ptr, get(stride)), get(base));
+  const pairs = (first, x, y) => {
+    const lanes = [first, first + 4, first + 1, first + 5];
+    const bytes = lanes.flatMap((lane) => range(4).map((b) => lane * 4 + b)).join(" ");
+    return `(i8x16.shuffle ${bytes} ${get(x)} ${get(y)})`;
+  };
+  return `(func (export "transpose_f32") (param $a i32) (param $out i32) (param $rows i32) (param $cols i32)
+    ${locals("i32", ["aRow", "outRow", "left", "from", "to"])}
+    ${declare(["r0", "r1", "r2", "r3", "p0", "p1", "p2", "p3"])}
+    ${set("aRow", `(i32.shl ${get("rows")} ${int(2)})`)}
+    ${set("outRow", `(i32.shl ${get("cols")} ${int(2)})`)}
+    (loop $strips
+      ${set("left", get("rows"))} ${set("from", get("a"))} ${set("to", get("out"))}
+      (loop $blocks
+        ${lines(range(4), (k) => set(`r${k}`, `(v128.load ${row("from", "aRow", k)})`))}
+        ${set("p0", pairs(0, "r0", "r2"))} ${set("p1", pairs(0, "r1", "r3"))}
+        ${set("p2", pairs(2, "r0", "r2"))} ${set("p3", pairs(2, "r1", "r3"))}
+        (v128.store ${row("to", "outRow", 0)} ${pairs(0, "p0", "p1")})
+        (v128.store ${row("to", "outRow", 1)} ${pairs(2, "p0", "p1")})
+        (v128.store ${row("to", "outRow", 2)} ${pairs(0, "p2", "p3")})
+        (v128.store ${row("to", "outRow", 3)} ${pairs(2, "p2", "p3")})
+        ${step("from", 16)}
+        ${set("to", addI(get("to"), `(i32.shl ${get("outRow")} ${int(2)})`))}
+        (br_if $blocks (i32.ge_s (local.tee $left (i32.sub ${get("left")} ${int(4)})) ${int(4)})))
+      ${set("a", addI(get("a"), `(i32.shl ${get("aRow")} ${int(2)})`))}
+      ${step("out", 16)}
+      (br_if $strips (i32.ge_s (local.tee $cols (i32.sub ${get("cols")} ${int(4)})) ${int(4)})))
+  )`;
+}
+
 /** sign_f32(a, out, n): 1 or -1 with the sign of a, 0 for a zero of either sign, NaN for NaN. */
 function signF32() {
   return `(func (export "sign_f32") (param $a i32) (param $out i32) (param $n i32)
@@ -2237,6 +2295,8 @@ ${guardedKernel({
 })}
 ${exp2F32()}
 ${signF32()}
+${logicalU8()}
+${transposeF32()}
 ${cbrtF32()}
 ${atan2F32()}
 ${where(4)}

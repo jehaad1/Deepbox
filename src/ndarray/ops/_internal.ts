@@ -17,7 +17,7 @@ import {
   type Shape,
   type TypedArray,
 } from "../../core";
-import { type SimdUnaryF64Op, unaryF32, unaryF64 } from "../../core/backend/cpu_simd";
+import { type SimdUnaryF64Op, transposeF32, unaryF32, unaryF64 } from "../../core/backend/cpu_simd";
 import type { NumericTypedArray } from "../../core/utils/typed_array_access";
 import { roundToBFloat16, roundToFloat16 } from "../tensor/float16";
 import { isContiguous, offsetFromFlatIndex } from "../tensor/strides";
@@ -61,6 +61,8 @@ export function readNumericContiguous(t: Tensor): NumericTypedArray | null {
   if (isContiguous(shape, strides)) {
     return t.offset === 0 && data.length === size ? data : data.subarray(t.offset, t.offset + size);
   }
+  const transposed = transposeF32(data, t.offset, shape, strides);
+  if (transposed !== null) return transposed;
   const Ctor = data.constructor as new (n: number) => Exclude<NumericTypedArray, BigInt64Array>;
   const out = new Ctor(size);
   const ndim = shape.length;

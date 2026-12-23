@@ -45,7 +45,7 @@ import {
   ShapeError,
   shapeToSize,
 } from "../../core";
-import { selectWhere, simdNanExtreme } from "../../core/backend/cpu_simd";
+import { selectWhere, simdNanExtreme, transposeF32 } from "../../core/backend/cpu_simd";
 import { promoteTypes } from "../../core/utils/dtype_utils";
 import { isContiguous } from "../tensor/strides";
 import { computeStrides, Tensor } from "../tensor/Tensor";
@@ -332,6 +332,8 @@ function materializeNumeric(t: Tensor): TypedArray {
   if (isContiguous(t.shape, t.strides)) {
     return data.slice(t.offset, t.offset + size);
   }
+  const transposed = transposeF32(data, t.offset, t.shape, t.strides);
+  if (transposed !== null) return transposed;
   const out = new (dtypeToTypedArrayCtor(t.dtype))(size);
   copyTyped(data, out, t.shape, t.strides, t.offset);
   return out;
@@ -1156,6 +1158,18 @@ export function flip(t: Tensor, axes?: Axis | readonly Axis[]): Tensor {
   const Ctor = dtypeToTypedArrayCtor(dtype);
   const outData = new Ctor(t.size);
   const data = requireNumericData(t.data, "flip");
+
+  if (
+    flipAxes.length === ndim &&
+    isContiguous(t.shape, t.strides) &&
+    !(data instanceof BigInt64Array) &&
+    !(outData instanceof BigInt64Array)
+  ) {
+    // Flipping every axis reverses the elements.
+    outData.set(data.subarray(t.offset, t.offset + t.size));
+    outData.reverse();
+    return Tensor.fromTypedArray({ data: outData, shape: t.shape, dtype, device: t.device });
+  }
 
   // Fast paths for contiguous single-axis flips (flip 1-D, flipud / axis 0, fliplr / last axis)
   if (t.size > 0 && flipAxes.length === 1 && isContiguous(t.shape, t.strides)) {
@@ -4051,7 +4065,18 @@ export function isin(
       for (const v of values as readonly number[]) if (!Number.isNaN(v)) set.add(v);
     }
     const src = readNumbers(a, "isin", false);
-    for (let i = 0; i < n; i++) out[i] = set.has(src[i] as number) ? hit : miss;
+    if (set.size <= 8) {
+      // Comparing with a few values takes less time than a lookup.
+      const list = Float64Array.from(set);
+      for (let i = 0; i < n; i++) {
+        const x = src[i] as number;
+        let k = 0;
+        while (k < list.length && list[k] !== x) k++;
+        out[i] = k < list.length ? hit : miss;
+      }
+    } else {
+      for (let i = 0; i < n; i++) out[i] = set.has(src[i] as number) ? hit : miss;
+    }
   }
 
   return Tensor.fromTypedArray({

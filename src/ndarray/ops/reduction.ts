@@ -1792,7 +1792,15 @@ function argExtremum(
       }
     } else {
       const src = readNumbers(t, name);
-      index = bestIndexNumbers(src, 0, 1, src.length, isMax, ignoreNaN);
+      let best: number | null = null;
+      if (src.length >= 256 && src instanceof Float32Array) {
+        best = isMax ? simdMaxF32(src) : simdMinF32(src);
+      }
+      // A NaN in the data gives NaN here, and its place depends on `ignoreNaN`.
+      index =
+        best === null || Number.isNaN(best)
+          ? bestIndexNumbers(src, 0, 1, src.length, isMax, ignoreNaN)
+          : src.indexOf(best);
       if (index === -1) allNaN();
     }
     return scalarTensor(index, "int32", t.ndim, keepdims, t.device);
