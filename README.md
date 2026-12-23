@@ -197,6 +197,8 @@ if (gpu.info().available) {
 
 The WASM backend is a host accelerator. Tensors on the `wasm` device keep ordinary host memory. Element-wise `add`, `sub`, `mul` and `div` run through embedded SIMD kernels when both operands are contiguous `float32` tensors of the same shape with at least 512 elements. Every other op runs the normal CPU code, and results are identical to the CPU. If the runtime lacks WASM SIMD, `info().available` is `false`.
 
+Most programs do not need this backend. Tensors on the `cpu` device already use built-in SIMD kernels for large operations, and fall back to TypeScript when the runtime has no WASM SIMD.
+
 ```ts
 import { registerBackend, WasmBackend } from "deepbox/core";
 import { add, tensor } from "deepbox/ndarray";
