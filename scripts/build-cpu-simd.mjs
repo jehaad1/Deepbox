@@ -658,6 +658,43 @@ function trapezoids(type) {
   )`;
 }
 
+/**
+ * sum_<type>(a, n) -> f64, accumulated in f64. Four accumulators, because two leave the loop
+ * waiting for the latency of the additions. They start at -0, the identity of IEEE addition, so
+ * a sum of negative zeros is -0 as in the scalar code.
+ */
+function sumOf(type) {
+  const { bytes } = elementType(type);
+  const at = (offset) => `offset=${offset} (i32.add ${get("a")} ${get("i")})`;
+  const pair = (i) =>
+    type === "f64"
+      ? `(v128.load ${at(16 * i)})`
+      : `(f64x2.promote_low_f32x4 (v128.load64_zero ${at(8 * i)}))`;
+  const one = type === "f64" ? `(f64.load ${at(0)})` : `(f64.promote_f32 (f32.load ${at(0)}))`;
+  const plus = (a, b) => `(f64x2.add ${a} ${b})`;
+  const loop = (
+    count,
+    body
+  ) => `${set("end", mulI(`(i32.and ${get("n")} ${int(-count)})`, int(bytes)))}
+    (block $d (loop $l
+      (br_if $d (i32.ge_u ${get("i")} ${get("end")}))
+      ${body}
+      ${step("i", count * bytes)}
+      (br $l)))`;
+  return `(func (export "sum_${type}") (param $a i32) (param $n i32) (result f64)
+    ${locals("i32", ["i", "end"])} ${declare(range(4).map((i) => `s${i}`))} ${locals("f64", ["s"])}
+    ${lines(range(4), (i) => set(`s${i}`, "(f64x2.splat (f64.const -0))"))}
+    ${loop(
+      8,
+      lines(range(4), (i) => set(`s${i}`, plus(get(`s${i}`), pair(i))))
+    )}
+    ${set("s0", plus(plus(get("s0"), get("s1")), plus(get("s2"), get("s3"))))}
+    ${set("s", `(f64.add (f64x2.extract_lane 0 ${get("s0")}) (f64x2.extract_lane 1 ${get("s0")}))`)}
+    ${loop(1, set("s", `(f64.add ${get("s")} ${one})`))}
+    ${get("s")}
+  )`;
+}
+
 /** <name>_<type>(a, n): the extreme of n >= 1 values with four accumulators. */
 function extreme(name, type) {
   const { bytes, lanes, shift } = elementType(type);
@@ -1906,36 +1943,7 @@ ${guardedKernel({
   ;; 6. REDUCTIONS (zero output copy! exact f64 accumulation)
   ;; ════════════════════════════════════════════════════════════════════════
 
-  ;; sum_f32: returns f64 sum of n float32 values (f64x2 accumulation). The accumulators start at
-  ;; -0, the identity of IEEE addition, so a sum of negative zeros is -0 as in the scalar code.
-  (func (export "sum_f32") (param $a i32) (param $n i32) (result f64)
-    (local $i i32) (local $end i32) (local $v v128) (local $acc0 v128) (local $acc1 v128) (local $s f64)
-    (local.set $acc0 (f64x2.splat (f64.const -0)))
-    (local.set $acc1 (f64x2.splat (f64.const -0)))
-    (local.set $end (i32.shl (i32.and (local.get $n) (i32.const -4)) (i32.const 2)))
-    (block $d
-      (loop $l
-        (br_if $d (i32.ge_u (local.get $i) (local.get $end)))
-        (local.set $v (v128.load (i32.add (local.get $a) (local.get $i))))
-        (local.set $acc0 (f64x2.add (local.get $acc0) (f64x2.promote_low_f32x4 (local.get $v))))
-        (local.set $acc1 (f64x2.add (local.get $acc1) (f64x2.promote_low_f32x4 (i8x16.shuffle 8 9 10 11 12 13 14 15 0 0 0 0 0 0 0 0 (local.get $v) (local.get $v)))))
-        (local.set $i (i32.add (local.get $i) (i32.const 16)))
-        (br $l)
-      )
-    )
-    (local.set $acc0 (f64x2.add (local.get $acc0) (local.get $acc1)))
-    (local.set $s (f64.add (f64x2.extract_lane 0 (local.get $acc0)) (f64x2.extract_lane 1 (local.get $acc0))))
-    (local.set $end (i32.shl (local.get $n) (i32.const 2)))
-    (block $dt
-      (loop $lt
-        (br_if $dt (i32.ge_u (local.get $i) (local.get $end)))
-        (local.set $s (f64.add (local.get $s) (f64.promote_f32 (f32.load (i32.add (local.get $a) (local.get $i))))))
-        (local.set $i (i32.add (local.get $i) (i32.const 4)))
-        (br $lt)
-      )
-    )
-    (local.get $s)
-  )
+  ${["f32", "f64"].map(sumOf).join("\n")}
 
   ;; Pairwise Euclidean distances
   ${euclideanF64()}
@@ -1987,35 +1995,6 @@ ${guardedKernel({
   ;; Finiteness checks for the products and their inputs
   ${allFinite("f32", 2)}
   ${allFinite("f64", 3)}
-
-  ;; sum_f64: returns f64 sum of n float64 values
-  (func (export "sum_f64") (param $a i32) (param $n i32) (result f64)
-    (local $i i32) (local $end i32) (local $acc0 v128) (local $acc1 v128) (local $s f64)
-    (local.set $acc0 (f64x2.splat (f64.const -0)))
-    (local.set $acc1 (f64x2.splat (f64.const -0)))
-    (local.set $end (i32.shl (i32.and (local.get $n) (i32.const -4)) (i32.const 3)))
-    (block $d
-      (loop $l
-        (br_if $d (i32.ge_u (local.get $i) (local.get $end)))
-        (local.set $acc0 (f64x2.add (local.get $acc0) (v128.load (i32.add (local.get $a) (local.get $i)))))
-        (local.set $acc1 (f64x2.add (local.get $acc1) (v128.load offset=16 (i32.add (local.get $a) (local.get $i)))))
-        (local.set $i (i32.add (local.get $i) (i32.const 32)))
-        (br $l)
-      )
-    )
-    (local.set $acc0 (f64x2.add (local.get $acc0) (local.get $acc1)))
-    (local.set $s (f64.add (f64x2.extract_lane 0 (local.get $acc0)) (f64x2.extract_lane 1 (local.get $acc0))))
-    (local.set $end (i32.shl (local.get $n) (i32.const 3)))
-    (block $dt
-      (loop $lt
-        (br_if $dt (i32.ge_u (local.get $i) (local.get $end)))
-        (local.set $s (f64.add (local.get $s) (f64.load (i32.add (local.get $a) (local.get $i)))))
-        (local.set $i (i32.add (local.get $i) (i32.const 8)))
-        (br $lt)
-      )
-    )
-    (local.get $s)
-  )
 
   ;; Largest and smallest value of n >= 1 values. max and min propagate NaN, nanmax and nanmin skip it.
 ${["f32", "f64"].flatMap((type) => [extreme("nanmax", type), extreme("nanmin", type)]).join("\n")}
