@@ -16,6 +16,8 @@ exports were removed or renamed.
 - **Last digits of some results change.** float32 `sin`, `cos`, `tanh`, `sinh`,
   `cosh`, `expm1`, `log1p`, `log2` and `log10`, and `pairwiseEuclidean`, are more
   accurate, so stored outputs can differ in their last digits.
+  float32 `exp2`, `atan` and `atan2` are within 2 ULP and also differ in their last
+  digits. So can `stats.mean` of float32 data, and `trapz` of values that nearly cancel.
 - **Damaged archives throw.** The dataset loaders raise `DataValidationError` for
   a truncated tar archive or an unreadable size, instead of returning part of the
   data.
@@ -58,8 +60,14 @@ exports were removed or renamed.
 
 ### Performance
 
-- **float32 kernels.** The `max` and `min` reductions use four accumulators, and the
-  `sin`, `cos`, `tanh`, `sinh`, `cosh`, `expm1` and logarithm kernels keep their
+- **Matrix products.** `dot` and `matmul` use wider kernels, and strided, doubly
+  transposed, mixed float32 and float64, batched and small float64 products now use
+  the accelerator too. Results are the same bits as before.
+- **New element-wise kernels.** float32 `exp2`, `atan` and `atan2`, and float32 and
+  float64 `where`, `diff`, `trapz`, `nanmax` and `nanmin`, run on the accelerator from
+  128 to 256 elements.
+- **float32 kernels.** The `sum`, `max` and `min` reductions use four accumulators, and
+  the `sin`, `cos`, `tanh`, `sinh`, `cosh`, `expm1` and logarithm kernels keep their
   constants in registers.
 
 ## [1.7.0] - 2026-12-11

@@ -1379,16 +1379,16 @@ function diffOnceImpl(input: Tensor, ax: number): Tensor {
   }
 
   const values = input.data;
-  const inner = shapeToSize(input.shape.slice(ax + 1));
   if (
     outSize >= 256 &&
-    outLen * inner >= 32 &&
     (values instanceof Float32Array || values instanceof Float64Array) &&
     isContiguous(input.shape, input.strides)
   ) {
+    const inner = shapeToSize(input.shape.slice(ax + 1));
     const from = values.subarray(input.offset, input.offset + input.size);
     const out = newTyped(outDtype, outSize);
     if (
+      outLen * inner >= 32 &&
       (out instanceof Float32Array || out instanceof Float64Array) &&
       simdDiff(from, out, outSize / (outLen * inner), len, inner)
     ) {
@@ -1450,6 +1450,7 @@ function diffOnceImpl(input: Tensor, ax: number): Tensor {
 
   const plan = planReduction(input.shape, input.strides, input.offset, [ax], false);
   const bases = plan.bases;
+  const inner = shapeToSize(input.shape.slice(ax + 1));
   const axisStride = input.strides[ax] as number;
 
   if (input.data instanceof BigInt64Array) {
