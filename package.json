@@ -19,7 +19,7 @@
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "scripts": {
-    "build": "tsup && node scripts/write-root-entry.mjs && tsc --emitDeclarationOnly && node scripts/fix-declarations.mjs",
+    "build": "tsup && node scripts/minify-dist.mjs && node scripts/write-root-entry.mjs && tsc --emitDeclarationOnly && node scripts/fix-declarations.mjs",
     "build:wasm": "node scripts/build-wasm.mjs",
     "dev": "tsup --watch",
     "test": "vitest run",
@@ -326,6 +326,7 @@
     "@types/node": "^26.6.12",
     "@vitest/coverage-v8": "^5.1.2",
     "esbuild": "0.27.2",
+    "terser": "5.51.4",
     "tsup": "^8.5.1",
     "tsx": "^4.22.4",
     "typescript": "^7.1.2",
