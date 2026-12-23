@@ -148,9 +148,9 @@ run(suite, "ElasticNet predict", "200x5", lambda: elastic_net.predict(Xr200))
 
 # ── Logistic Regression ─────────────────────────────────
 
-run(suite, "LogisticRegression fit", "200x5", lambda: LogisticRegression(max_iter=200).fit(Xc200, yc200))
-run(suite, "LogisticRegression fit", "500x10", lambda: LogisticRegression(max_iter=200).fit(Xc500, yc500))
-logreg = LogisticRegression(max_iter=200).fit(Xc200, yc200)
+run(suite, "LogisticRegression fit", "200x5", lambda: LogisticRegression(max_iter=1000).fit(Xc200, yc200))
+run(suite, "LogisticRegression fit", "500x10", lambda: LogisticRegression(max_iter=1000).fit(Xc500, yc500))
+logreg = LogisticRegression(max_iter=1000).fit(Xc200, yc200)
 run(suite, "LogisticRegression predict", "200x5", lambda: logreg.predict(Xc200))
 
 # ── Linear Discriminant Analysis ────────────────────────
@@ -206,15 +206,15 @@ run(suite, "KNeighborsRegressor predict", "200x5", lambda: knnr.predict(Xr200))
 
 # ── LinearSVC ───────────────────────────────────────────
 
-run(suite, "LinearSVC fit", "200x5", lambda: LinearSVC(max_iter=200, dual=True).fit(Xc200, yc200))
-run(suite, "LinearSVC fit", "500x10", lambda: LinearSVC(max_iter=200, dual=True).fit(Xc500, yc500))
-svc = LinearSVC(max_iter=200, dual=True).fit(Xc200, yc200)
+run(suite, "LinearSVC fit", "200x5", lambda: LinearSVC(loss="hinge", max_iter=1000, dual=True).fit(Xc200, yc200))
+run(suite, "LinearSVC fit", "500x10", lambda: LinearSVC(loss="hinge", max_iter=1000, dual=True).fit(Xc500, yc500))
+svc = LinearSVC(loss="hinge", max_iter=1000, dual=True).fit(Xc200, yc200)
 run(suite, "LinearSVC predict", "200x5", lambda: svc.predict(Xc200))
 
 # ── LinearSVR ───────────────────────────────────────────
 
-run(suite, "LinearSVR fit", "200x5", lambda: LinearSVR(max_iter=200, dual=True).fit(Xr200, yr200))
-svr = LinearSVR(max_iter=200, dual=True).fit(Xr200, yr200)
+run(suite, "LinearSVR fit", "200x5", lambda: LinearSVR(epsilon=0.1, max_iter=1000, dual=True).fit(Xr200, yr200))
+svr = LinearSVR(epsilon=0.1, max_iter=1000, dual=True).fit(Xr200, yr200)
 run(suite, "LinearSVR predict", "200x5", lambda: svr.predict(Xr200))
 
 # ── SGD Models ──────────────────────────────────────────
@@ -261,9 +261,9 @@ run(suite, "GradientBoostingRegressor predict", "200x5", lambda: gbr.predict(Xr2
 
 # ── KMeans ──────────────────────────────────────────────
 
-run(suite, "KMeans fit", "200x5 k=3", lambda: KMeans(n_clusters=3, max_iter=50, n_init=1).fit(Xcl200))
-run(suite, "KMeans fit", "500x5 k=3", lambda: KMeans(n_clusters=3, max_iter=50, n_init=1).fit(Xcl500))
-km = KMeans(n_clusters=3, max_iter=50, n_init=1).fit(Xcl200)
+run(suite, "KMeans fit", "200x5 k=3", lambda: KMeans(n_clusters=3, max_iter=50, n_init=10).fit(Xcl200))
+run(suite, "KMeans fit", "500x5 k=3", lambda: KMeans(n_clusters=3, max_iter=50, n_init=10).fit(Xcl500))
+km = KMeans(n_clusters=3, max_iter=50, n_init=10).fit(Xcl200)
 run(suite, "KMeans predict", "200x5", lambda: km.predict(Xcl200))
 
 # ── DBSCAN ──────────────────────────────────────────────
@@ -280,7 +280,7 @@ run(suite, "PCA transform", "200x5", lambda: pca.transform(Xcl200))
 
 # ── TSNE ────────────────────────────────────────────────
 
-run(suite, "TSNE fit", "200x5", lambda: TSNE(n_components=2, perplexity=30).fit_transform(Xcl200), iterations=3, warmup=1)
+run(suite, "TSNE fit", "200x5", lambda: TSNE(n_components=2, perplexity=30, method="exact", init="random").fit_transform(Xcl200), iterations=3, warmup=1)
 
 # ── Additional v1.0.0 estimators ─────────────────────────
 
@@ -326,9 +326,9 @@ run(suite, "LocalOutlierFactor fit", "200x5", lambda: LocalOutlierFactor(n_neigh
 # mirroring Deepbox's separate fit()/predict() benchmark cases.
 lof = LocalOutlierFactor(n_neighbors=10, novelty=True).fit(Xcl200)
 run(suite, "LocalOutlierFactor predict", "200x5", lambda: lof.predict(Xcl200))
-run(suite, "GaussianMixture fit", "200x5 k=3", lambda: GaussianMixture(n_components=3, random_state=42).fit(Xcl200), iterations=5)
-run(suite, "MiniBatchKMeans fit", "200x5 k=3", lambda: MiniBatchKMeans(n_clusters=3, batch_size=32, max_iter=50, n_init=1, random_state=42).fit(Xcl200), iterations=5)
-run(suite, "SpectralClustering fit", "200x5 k=3", lambda: SpectralClustering(n_clusters=3, random_state=42, n_init=1).fit(Xcl200), iterations=3, warmup=1)
+run(suite, "GaussianMixture fit", "200x5 k=3", lambda: GaussianMixture(n_components=3, covariance_type="diag", random_state=42).fit(Xcl200), iterations=5)
+run(suite, "MiniBatchKMeans fit", "200x5 k=3", lambda: MiniBatchKMeans(n_clusters=3, batch_size=32, max_iter=50, n_init=3, random_state=42).fit(Xcl200), iterations=5)
+run(suite, "SpectralClustering fit", "200x5 k=3", lambda: SpectralClustering(n_clusters=3, random_state=42, n_init=10).fit(Xcl200), iterations=3, warmup=1)
 run(suite, "Birch fit", "120x2 k=3", lambda: Birch(n_clusters=3, threshold=0.8).fit(Xcl120), iterations=5)
 birch = Birch(n_clusters=3, threshold=0.8).fit(Xcl120)
 run(suite, "Birch predict", "120x2", lambda: birch.predict(Xcl120))
