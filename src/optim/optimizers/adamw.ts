@@ -15,7 +15,6 @@ import {
 } from "../../ndarray";
 import {
   assertBufferSize,
-  assertFinite,
   assertFiniteNonNegative,
   assertFinitePositive,
   assertHasGradFloat,
@@ -290,18 +289,19 @@ export class AdamW extends Optimizer<AdamWOptions, AdamWState> {
         const expAvgSq = state.expAvgSq;
 
         // Update each element of the parameter
+        const rate1 = 1 - beta1;
+        const rate2 = 1 - beta2;
+        // `prepareStep` has checked that every gradient and parameter is finite.
         for (let i = 0; i < size; i++) {
           const rawGi = grad[gradOffset + i] as number;
           const pi = pData[pOff + i] as number;
-          if (!Number.isFinite(rawGi)) assertFinite("gradient", rawGi);
           const gi = maximize ? -rawGi : rawGi;
-          if (!Number.isFinite(pi)) assertFinite("parameter", pi);
 
           // Update biased first moment estimate: m(t) = beta1 * m(t-1) + (1 - beta1) * g(t)
-          const mNew = beta1 * (expAvg[i] as number) + (1 - beta1) * gi;
+          const mNew = beta1 * (expAvg[i] as number) + rate1 * gi;
 
           // Update biased second raw moment estimate: v(t) = beta2 * v(t-1) + (1 - beta2) * g(t)^2
-          const vNew = beta2 * (expAvgSq[i] as number) + (1 - beta2) * gi * gi;
+          const vNew = beta2 * (expAvgSq[i] as number) + rate2 * gi * gi;
 
           expAvg[i] = mNew;
           expAvgSq[i] = vNew;

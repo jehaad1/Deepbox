@@ -6,11 +6,9 @@ import { InvalidParameterError } from "../../core";
 import { add, type GradTensor, mulScalar, sub, type Tensor } from "../../ndarray";
 import {
   assertBufferSize,
-  assertFinite,
   assertFiniteNonNegative,
   assertHasGradFloat,
   replaceParamStorage,
-  safeArrayAccess,
 } from "../_internal";
 import { Optimizer, type ParamGroup } from "../Optimizer";
 
@@ -226,11 +224,10 @@ export class SGD extends Optimizer<SGDOptions, SGDState> {
           assertBufferSize(momentumBuffer, size, "SGD momentumBuffer");
         }
 
+        // `prepareStep` has checked that every gradient and parameter is finite.
         for (let i = 0; i < size; i++) {
-          const gi = safeArrayAccess(gradData, gradOffset + i, "SGD gradient");
-          const pi = safeArrayAccess(paramData, paramOffset + i, "SGD parameter");
-          assertFinite("gradient", gi);
-          assertFinite("parameter", pi);
+          const gi = gradData[gradOffset + i] as number;
+          const pi = paramData[paramOffset + i] as number;
 
           // d_p = grad + weightDecay * param
           let d = maximize ? -gi : gi;
@@ -241,8 +238,7 @@ export class SGD extends Optimizer<SGDOptions, SGDState> {
           if (momentumBuffer) {
             // First step: buf = d_p (no dampening). Later: buf = momentum*buf + (1-dampening)*d_p.
             const bNew = bufferInitialized
-              ? momentum * safeArrayAccess(momentumBuffer, i, "SGD momentum buffer") +
-                (1 - dampening) * d
+              ? momentum * (momentumBuffer[i] as number) + (1 - dampening) * d
               : d;
             momentumBuffer[i] = bNew;
             d = nesterov ? d + momentum * bNew : bNew;

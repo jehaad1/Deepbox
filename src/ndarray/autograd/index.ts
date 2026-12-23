@@ -110,6 +110,7 @@ import { tensor, zeros } from "../tensor/creation";
 import { gather, type SliceRange, slice } from "../tensor/indexing";
 import { reshape, transpose } from "../tensor/shape";
 import { squeeze as squeezeOp, unsqueeze as unsqueezeOp } from "../tensor/shape_ops";
+import { normalizeRange } from "../tensor/slice_helpers";
 import { isContiguous, offsetFromFlatIndex } from "../tensor/strides";
 import {
   computeStrides,
@@ -474,29 +475,8 @@ function reduceBroadcastGrad(grad: Tensor, targetShape: Shape): Tensor {
 }
 
 function asFloat64Dense(t: Tensor): Float64Array {
-  if (t.dtype === "string") {
-    throw new DTypeError("autograd does not support string dtype");
-  }
-  const out = new Float64Array(t.size);
-  const logicalStrides = computeStrides(t.shape);
-  const contiguous = isContiguous(t.shape, t.strides);
-  const data = t.data;
-
-  if (Array.isArray(data)) {
-    throw new DTypeError("autograd does not support string dtype");
-  }
-
-  for (let flat = 0; flat < t.size; flat++) {
-    const offset = contiguous
-      ? t.offset + flat
-      : offsetFromFlatIndex(flat, logicalStrides, t.strides, t.offset);
-    if (data instanceof BigInt64Array) {
-      out[flat] = Number(getBigIntElement(data, offset));
-    } else {
-      out[flat] = getNumericElement(data, offset);
-    }
-  }
-  return out;
+  const data = readNumbers(t, "autograd", false);
+  return data instanceof Float64Array ? data : Float64Array.from(data);
 }
 
 function toContiguous(t: Tensor): Tensor {
@@ -512,40 +492,107 @@ function toContiguous(t: Tensor): Tensor {
     const copied = dispatchUnary("copy", t);
     if (copied) return copied;
   }
-  const Ctor = dtypeToTypedArrayCtor(t.dtype);
-  const out = new Ctor(t.size);
-  const logicalStrides = computeStrides(t.shape);
+  return cloneOp(t);
+}
 
-  const data = t.data;
-  if (Array.isArray(data)) {
-    throw new DTypeError("autograd does not support string dtype");
+/** Repeat a gradient without axis `ax` (row-major) along that axis of `shape`. */
+function repeatAlong(
+  g: Float32Array | Float64Array,
+  shape: Shape,
+  ax: number
+): Float32Array | Float64Array {
+  const { outer, len, inner } = laneLayout(shape, ax);
+  const out = newLike(g, outer * len * inner);
+  if (inner === 1) {
+    for (let o = 0; o < outer; o++) out.fill(g[o] as number, o * len, (o + 1) * len);
+    return out;
   }
-
-  if (out instanceof BigInt64Array) {
-    if (data instanceof BigInt64Array) {
-      for (let i = 0; i < t.size; i++) {
-        const offset = offsetFromFlatIndex(i, logicalStrides, t.strides, t.offset);
-        out[i] = getBigIntElement(data, offset);
-      }
-    } else {
-      // Should not happen if dtype matches
-      throw new DTypeError("Internal error: dtype mismatch in toContiguous");
-    }
-  } else {
-    if (data instanceof BigInt64Array) {
-      throw new DTypeError("Internal error: dtype mismatch in toContiguous");
-    }
-    for (let i = 0; i < t.size; i++) {
-      const offset = offsetFromFlatIndex(i, logicalStrides, t.strides, t.offset);
-      out[i] = getNumericElement(data, offset);
+  for (let o = 0, to = 0; o < outer; o++) {
+    const from = o * inner;
+    for (let j = 0; j < len; j++, to += inner) {
+      if (inner < 32) for (let k = 0; k < inner; k++) out[to + k] = g[from + k] as number;
+      else out.set(g.subarray(from, from + inner), to);
     }
   }
-  return TensorClass.fromTypedArray({
-    data: out,
-    shape: t.shape,
-    dtype: t.dtype,
-    device: t.device,
-  });
+  return out;
+}
+
+/** Accumulate an upstream gradient that is summed over the broadcast axes of `node`. */
+function accumulateReduced(node: GradTensor, go: Tensor): void {
+  const grad = reduceBroadcastGrad(go, node.tensor.shape);
+  if (grad.isDeviceTensor || grad.data === go.data) node.accumulateGrad(grad);
+  else accumulateNew(node, grad);
+}
+
+/** Elements of a host float32 or float64 tensor in row-major order, or null for other tensors. */
+function floatElements(t: Tensor): Float32Array | Float64Array | null {
+  if (t.isDeviceTensor || (t.dtype !== "float32" && t.dtype !== "float64")) return null;
+  return readNumbers(t, "autograd") as Float32Array | Float64Array;
+}
+
+/** A new array of the same float type as `like`. */
+function newLike(like: Float32Array | Float64Array, size: number): Float32Array | Float64Array {
+  return like instanceof Float32Array ? new Float32Array(size) : new Float64Array(size);
+}
+
+/** Wrap a new row-major array as a gradient of the shape and dtype of `t`. */
+function gradLike(t: Tensor, data: Float32Array | Float64Array): Tensor {
+  const dtype = data instanceof Float32Array ? "float32" : "float64";
+  return TensorClass.fromTypedArray({ data, shape: t.shape, dtype, device: t.device });
+}
+
+/** `g * (x > 0 ? 1 : 0)`: a product, so that NaN, infinities and signed zeros carry over. */
+function positivePart(
+  g: Float32Array | Float64Array,
+  x: Float32Array | Float64Array
+): Float32Array | Float64Array {
+  if (g instanceof Float32Array && x instanceof Float32Array) {
+    const out = new Float32Array(g.length);
+    for (let i = 0; i < out.length; i++) out[i] = (g[i] as number) * +((x[i] as number) > 0);
+    return out;
+  }
+  const out = newLike(g, g.length);
+  for (let i = 0; i < out.length; i++) out[i] = (g[i] as number) * +((x[i] as number) > 0);
+  return out;
+}
+
+/** `target[i] += values[i]` when both are dense host arrays of one float type. */
+function addInPlace(target: Tensor, values: Tensor): boolean {
+  const a = floatElements(target);
+  const b = floatElements(values);
+  if (a instanceof Float32Array && b instanceof Float32Array) {
+    for (let i = 0; i < a.length; i++) a[i] = (a[i] as number) + (b[i] as number);
+    return true;
+  }
+  if (a instanceof Float64Array && b instanceof Float64Array) {
+    for (let i = 0; i < a.length; i++) a[i] = (a[i] as number) + (b[i] as number);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Accumulate a gradient whose buffer was created for this call and is not referenced
+ * anywhere else, so the node can keep it without a copy. Never pass an upstream
+ * gradient, a view of one, or an array that came from a caller.
+ */
+function accumulateNew(node: GradTensor, grad: Tensor): void {
+  addGrad(node, grad, true);
+}
+
+/** `accumulateGrad`; `isNew` tells that nothing else refers to the buffer of `grad`. */
+let addGrad: (node: GradTensor, grad: Tensor, isNew: boolean) => void;
+
+let storedGrad: (node: GradTensor) => Tensor | null;
+
+/**
+ * The gradient of a parameter for a caller that reads it at once and never keeps it, such as
+ * an optimizer. Unlike `grad`, this lets the next backward pass reuse the buffer.
+ *
+ * @internal
+ */
+export function __readGrad(node: GradTensor): Tensor | null {
+  return storedGrad(node);
 }
 
 function fromFloat64Dense(shape: Shape, device: Tensor["device"], data: Float64Array): Tensor {
@@ -597,8 +644,65 @@ export class GradTensor {
   requiresGrad: boolean;
 
   private _grad: Tensor | null;
+  /**
+   * True while the buffer of `_grad` is referenced by this node alone, so another
+   * contribution can be added in place. Reading `grad` ends this, because the caller may keep
+   * the tensor.
+   */
+  private _ownsGrad = false;
   private readonly _prev: readonly GradTensor[];
   private readonly _backward: BackwardFn;
+
+  static {
+    storedGrad = (node) => node._grad;
+    addGrad = (node, grad, isNew) => {
+      if (!node.requiresGrad) return;
+
+      if (!shapesEqual(grad.shape, node.tensor.shape)) {
+        throw new ShapeError(
+          `accumulateGrad shape mismatch: gradient has shape [${grad.shape}] but tensor has shape [${node.tensor.shape}]`
+        );
+      }
+
+      // Hand-written kernels (custom ops, layers) may compute in float64. A floating-point
+      // gradient is stored in the dtype of the tensor it belongs to, so a float32 graph never
+      // collects float64 gradients that the next accumulation would reject.
+      const sameFloatKind =
+        isFloatDType(grad.dtype) &&
+        isFloatDType(node.tensor.dtype) &&
+        grad.dtype !== node.tensor.dtype;
+      const normalizedGrad = toContiguous(
+        sameFloatKind
+          ? castTensor(grad, ensureNumericDType(node.tensor.dtype, "accumulateGrad"))
+          : grad
+      );
+
+      const owned = isNew || normalizedGrad !== grad;
+      if (node._grad === null) {
+        if (node._prev.length > 0) {
+          node._grad = normalizedGrad;
+          node._ownsGrad = owned;
+          return;
+        }
+        if (!owned) node._grad = ownTensor(normalizedGrad);
+        else if (normalizedGrad.shape !== node.tensor.shape) node._grad = normalizedGrad;
+        // A leaf gradient is handed to users, so it does not share the shape array of the leaf.
+        else node._grad = normalizedGrad.reshape([...normalizedGrad.shape]);
+        node._ownsGrad = true;
+        return;
+      }
+
+      ensureSameSize(node._grad, normalizedGrad, "accumulateGrad");
+      if (node._grad.dtype !== normalizedGrad.dtype) {
+        throw new DTypeError(
+          `accumulateGrad dtype mismatch: ${node._grad.dtype} vs ${normalizedGrad.dtype}`
+        );
+      }
+      if (node._ownsGrad && addInPlace(node._grad, normalizedGrad)) return;
+      node._grad = add(node._grad, normalizedGrad);
+      node._ownsGrad = true;
+    };
+  }
 
   /** Check if a value is a GradTensor (works across module boundaries). */
   static isGradTensor(value: unknown): value is GradTensor {
@@ -831,6 +935,7 @@ export class GradTensor {
    * Returns null if no gradient has been computed yet.
    */
   get grad(): Tensor | null {
+    this._ownsGrad = false;
     return this._grad;
   }
 
@@ -855,6 +960,7 @@ export class GradTensor {
       );
     }
     this._grad = grad;
+    this._ownsGrad = false;
   }
 
   /**
@@ -863,10 +969,18 @@ export class GradTensor {
    */
   zeroGrad(): void {
     if (!this.requiresGrad) return;
+    if (this._ownsGrad && this._grad !== null && this._grad.dtype === this.tensor.dtype) {
+      const values = floatElements(this._grad);
+      if (values !== null) {
+        values.fill(0);
+        return;
+      }
+    }
     this._grad = zeros(this.tensor.shape, {
       dtype: this.tensor.dtype,
       device: this.tensor.device,
     });
+    this._ownsGrad = true;
   }
 
   /**
@@ -907,39 +1021,7 @@ export class GradTensor {
    * @internal
    */
   accumulateGrad(grad: Tensor): void {
-    if (!this.requiresGrad) return;
-
-    if (!shapesEqual(grad.shape, this.tensor.shape)) {
-      throw new ShapeError(
-        `accumulateGrad shape mismatch: gradient has shape [${grad.shape}] but tensor has shape [${this.tensor.shape}]`
-      );
-    }
-
-    // Hand-written kernels (custom ops, layers) may compute in float64. A floating-point
-    // gradient is stored in the dtype of the tensor it belongs to, so a float32 graph never
-    // collects float64 gradients that the next accumulation would reject.
-    const sameFloatKind =
-      isFloatDType(grad.dtype) &&
-      isFloatDType(this.tensor.dtype) &&
-      grad.dtype !== this.tensor.dtype;
-    const normalizedGrad = toContiguous(
-      sameFloatKind
-        ? castTensor(grad, ensureNumericDType(this.tensor.dtype, "accumulateGrad"))
-        : grad
-    );
-
-    if (this._grad === null) {
-      this._grad = this._prev.length === 0 ? ownTensor(normalizedGrad) : normalizedGrad;
-      return;
-    }
-
-    ensureSameSize(this._grad, normalizedGrad, "accumulateGrad");
-    if (this._grad.dtype !== normalizedGrad.dtype) {
-      throw new DTypeError(
-        `accumulateGrad dtype mismatch: ${this._grad.dtype} vs ${normalizedGrad.dtype}`
-      );
-    }
-    this._grad = add(this._grad, normalizedGrad);
+    addGrad(this, grad, false);
   }
 
   /**
@@ -968,6 +1050,7 @@ export class GradTensor {
       this.accumulateGrad(seedGrad);
     } else {
       this._grad = seedGrad;
+      this._ownsGrad = false;
     }
 
     const topo: GradTensor[] = [];
@@ -977,22 +1060,26 @@ export class GradTensor {
     // depth for an unrolled model (a long RNN over thousands of timesteps or
     // a deep residual stack) equals the recursion depth, which overflows
     // V8's ~10k-frame call stack. An explicit worklist scales to arbitrary
-    // depth. Ordering is identical to the previous recursive post-order.
-    const stack: Array<{ node: GradTensor; idx: number }> = [{ node: this, idx: 0 }];
+    // depth. `next[i]` is the parent to visit next for `stack[i]`.
+    const stack: GradTensor[] = [this];
+    const next: number[] = [0];
     visited.add(this);
     while (stack.length > 0) {
-      const frame = stack[stack.length - 1] as { node: GradTensor; idx: number };
-      const prev = frame.node._prev;
-      if (frame.idx < prev.length) {
-        const child = prev[frame.idx] as GradTensor;
-        frame.idx++;
+      const top = stack.length - 1;
+      const node = stack[top] as GradTensor;
+      const at = next[top] as number;
+      if (at < node._prev.length) {
+        next[top] = at + 1;
+        const child = node._prev[at] as GradTensor;
         if (!visited.has(child)) {
           visited.add(child);
-          stack.push({ node: child, idx: 0 });
+          stack.push(child);
+          next.push(0);
         }
       } else {
-        topo.push(frame.node);
+        topo.push(node);
         stack.pop();
+        next.pop();
       }
     }
     topo.reverse();
@@ -1031,8 +1118,8 @@ export class GradTensor {
         if (go === null) {
           throw new DeepboxError("Internal error: missing gradient for add backward");
         }
-        if (this.requiresGrad) this.accumulateGrad(reduceBroadcastGrad(go, this.tensor.shape));
-        if (other.requiresGrad) other.accumulateGrad(reduceBroadcastGrad(go, other.tensor.shape));
+        if (this.requiresGrad) accumulateReduced(this, go);
+        if (other.requiresGrad) accumulateReduced(other, go);
       },
     });
 
@@ -1058,10 +1145,9 @@ export class GradTensor {
         if (go === null) {
           throw new DeepboxError("Internal error: missing gradient for sub backward");
         }
-        if (this.requiresGrad) this.accumulateGrad(reduceBroadcastGrad(go, this.tensor.shape));
+        if (this.requiresGrad) accumulateReduced(this, go);
         if (other.requiresGrad) {
-          const grad = reduceBroadcastGrad(neg(go), other.tensor.shape);
-          other.accumulateGrad(grad);
+          accumulateNew(other, reduceBroadcastGrad(neg(go), other.tensor.shape));
         }
       },
     });
@@ -1089,12 +1175,10 @@ export class GradTensor {
           throw new DeepboxError("Internal error: missing gradient for mul backward");
         }
         if (this.requiresGrad) {
-          const grad = reduceBroadcastGrad(mul(go, other.tensor), this.tensor.shape);
-          this.accumulateGrad(grad);
+          accumulateNew(this, reduceBroadcastGrad(mul(go, other.tensor), this.tensor.shape));
         }
         if (other.requiresGrad) {
-          const grad = reduceBroadcastGrad(mul(go, this.tensor), other.tensor.shape);
-          other.accumulateGrad(grad);
+          accumulateNew(other, reduceBroadcastGrad(mul(go, this.tensor), other.tensor.shape));
         }
       },
     });
@@ -1117,7 +1201,7 @@ export class GradTensor {
         if (go === null) {
           throw new DeepboxError("Internal error: missing gradient for neg backward");
         }
-        this.accumulateGrad(neg(go));
+        accumulateNew(this, neg(go));
       },
     });
 
@@ -1189,6 +1273,11 @@ export class GradTensor {
             this.accumulateGrad(mul(onesLike(this.tensor), go));
             return;
           }
+          const g = floatElements(go);
+          if (g !== null && go.dtype === this.tensor.dtype) {
+            accumulateNew(this, gradLike(this.tensor, newLike(g, this.size).fill(g[0] as number)));
+            return;
+          }
           const goData = go.data;
           let g0: number;
           if (Array.isArray(goData)) {
@@ -1220,6 +1309,12 @@ export class GradTensor {
           const keepShape = this.tensor.shape.map((d, i) => (i === ax ? 1 : d));
           const goKeep = keepdims ? go : go.reshape(keepShape);
           this.accumulateGrad(mul(onesLike(this.tensor), goKeep));
+          return;
+        }
+
+        const g = go.dtype === this.tensor.dtype ? floatElements(go) : null;
+        if (g !== null) {
+          accumulateNew(this, gradLike(this.tensor, repeatAlong(g, this.tensor.shape, ax)));
           return;
         }
 
@@ -1383,9 +1478,12 @@ export class GradTensor {
           );
           return;
         }
-        const powMinusOne = pow(this.tensor, tensor(exponent - 1, { dtype: this.tensor.dtype }));
+        const powMinusOne =
+          exponent === 2
+            ? this.tensor
+            : pow(this.tensor, tensor(exponent - 1, { dtype: this.tensor.dtype }));
         const grad = mul(mul(go, tensor(exponent, { dtype: outTensor.dtype })), powMinusOne);
-        this.accumulateGrad(grad);
+        accumulateNew(this, grad);
       },
     });
 
@@ -1469,13 +1567,13 @@ export class GradTensor {
           const full = dot(go, swapLastTwo(rightMat));
           let grad = castTensor(reduceBroadcastGrad(full, leftMat.shape), leftDtype);
           if (leftIs1d) grad = grad.reshape([this.tensor.size]);
-          this.accumulateGrad(grad);
+          accumulateNew(this, grad);
         }
         if (other.requiresGrad) {
           const full = dot(swapLastTwo(leftMat), go);
           let grad = castTensor(reduceBroadcastGrad(full, rightMat.shape), rightDtype);
           if (rightIs1d) grad = grad.reshape([other.tensor.size]);
-          other.accumulateGrad(grad);
+          accumulateNew(other, grad);
         }
       },
     });
@@ -1535,6 +1633,12 @@ export class GradTensor {
           this.accumulateGrad(mul(go, mask));
           return;
         }
+        const g = floatElements(go);
+        const x = floatElements(this.tensor);
+        if (g !== null && x !== null && g.constructor === x.constructor) {
+          accumulateNew(this, gradLike(this.tensor, positivePart(g, x)));
+          return;
+        }
         const maskData = new (dtypeToTypedArrayCtor(outDtype))(this.tensor.size);
         const inputDense = asFloat64Dense(this.tensor);
         if (maskData instanceof BigInt64Array) {
@@ -1578,6 +1682,17 @@ export class GradTensor {
         if (go === null) {
           throw new DeepboxError("Internal error: missing gradient for sigmoid backward");
         }
+        const g = floatElements(go);
+        const y = floatElements(outTensor);
+        if (g instanceof Float32Array && y instanceof Float32Array) {
+          const grad = new Float32Array(g.length);
+          for (let i = 0; i < grad.length; i++) {
+            const v = y[i] as number;
+            grad[i] = (g[i] as number) * Math.fround(v * Math.fround(1 - v));
+          }
+          accumulateNew(this, gradLike(this.tensor, grad));
+          return;
+        }
         const one = tensor(1, { dtype: outTensor.dtype });
         const sigmoidGrad = mul(outTensor, sub(one, outTensor));
         const grad = mul(go, sigmoidGrad);
@@ -1613,8 +1728,7 @@ export class GradTensor {
           throw new DeepboxError("Internal error: missing gradient for exp backward");
         }
         // d/dx exp(x) = exp(x)
-        const grad = mul(go, outTensor);
-        this.accumulateGrad(grad);
+        accumulateNew(this, mul(go, outTensor));
       },
     });
 
@@ -1641,8 +1755,7 @@ export class GradTensor {
           this.tensor.dtype === go.dtype
             ? this.tensor
             : castTensor(this.tensor, ensureNumericDType(go.dtype, "log"));
-        const grad = div(go, denom);
-        this.accumulateGrad(grad);
+        accumulateNew(this, div(go, denom));
       },
     });
 
@@ -1672,6 +1785,17 @@ export class GradTensor {
           throw new DeepboxError("Internal error: missing gradient for tanh backward");
         }
         // d/dx tanh(x) = 1 - tanh(x)^2
+        const g = floatElements(go);
+        const y = floatElements(outTensor);
+        if (g instanceof Float32Array && y instanceof Float32Array) {
+          const grad = new Float32Array(g.length);
+          for (let i = 0; i < grad.length; i++) {
+            const v = y[i] as number;
+            grad[i] = (g[i] as number) * Math.fround(1 - Math.fround(v * v));
+          }
+          accumulateNew(this, gradLike(this.tensor, grad));
+          return;
+        }
         const tanhSq = mul(outTensor, outTensor);
         const one = tensor(1, { dtype: outTensor.dtype });
         const grad = mul(go, sub(one, tanhSq));
@@ -1702,26 +1826,47 @@ export class GradTensor {
         if (go === null) {
           throw new DeepboxError("Internal error: missing gradient for slice backward");
         }
-        // Slice a tensor holding each element's own flat position with the
-        // same ranges. The result is exactly the source position of every
-        // output element, so the scatter below cannot drift from the forward
-        // slicing rules (negative steps, clamping, integer indices).
+        // Scatter the gradient back with the ranges of the forward slice. Every source
+        // position is read at most once.
         const inputShape = this.tensor.shape;
-        const positions = new Float64Array(this.tensor.size);
-        for (let i = 0; i < positions.length; i++) positions[i] = i;
-        const source = asFloat64Dense(
-          slice(fromFloat64Dense(inputShape, this.tensor.device, positions), ...args)
-        );
-        const goDense = asFloat64Dense(go);
-        const acc = new Float64Array(this.tensor.size);
-        for (let i = 0; i < source.length; i++) {
-          const at = source[i] ?? 0;
-          acc[at] = (acc[at] ?? 0) + (goDense[i] ?? 0);
-        }
+        const values = readNumbers(go, "slice", false);
         const dtype = ensureNumericDType(this.tensor.dtype, "slice");
-        this.accumulateGrad(
-          castTensor(fromFloat64Dense(inputShape, this.tensor.device, acc), dtype)
-        );
+        const size = this.tensor.size;
+        const grad = dtype === "float32" ? new Float32Array(size) : new Float64Array(size);
+        const strides = computeStrides(inputShape);
+        const counts: number[] = [];
+        const steps: number[] = [];
+        let at = 0;
+        let next = 0;
+        for (let d = 0; d < inputShape.length; d++) {
+          const stride = strides[d] as number;
+          const range = args[d];
+          if (range === undefined) {
+            counts.push(inputShape[d] as number);
+            steps.push(stride);
+            next++;
+            continue;
+          }
+          const { start, step } = normalizeRange(range, inputShape[d] as number);
+          at += start * stride;
+          if (typeof range === "number") continue;
+          counts.push(outTensor.shape[next++] as number);
+          steps.push(step * stride);
+        }
+        const inner = counts.pop() ?? 1;
+        const innerStep = steps.pop() ?? 0;
+        const index = new Array<number>(counts.length).fill(0);
+        for (let from = 0; from < values.length; from += inner) {
+          for (let i = 0; i < inner; i++) grad[at + i * innerStep] = 0 + Number(values[from + i]);
+          for (let d = counts.length - 1; d >= 0; d--) {
+            index[d] = (index[d] as number) + 1;
+            at += steps[d] as number;
+            if ((index[d] as number) < (counts[d] as number)) break;
+            at -= (steps[d] as number) * (counts[d] as number);
+            index[d] = 0;
+          }
+        }
+        accumulateNew(this, castTensor(gradLike(this.tensor, grad), dtype));
       },
     });
     return out;
@@ -3132,7 +3277,7 @@ export class GradTensor {
    * ```
    */
   async to(device: Device): Promise<GradTensor> {
-    const grad = this._grad;
+    const grad = this.grad;
     const moved = await this.tensor.to(device);
     const movedGrad = grad === null ? null : await grad.to(device);
     if (moved === this.tensor && movedGrad === grad) return this;
@@ -3369,7 +3514,7 @@ export function stackGrad(parts: readonly GradTensor[]): GradTensor {
       const part = parts[p] as GradTensor;
       if (!part.requiresGrad) continue;
       const partDtype = ensureNumericDType(part.tensor.dtype, "stackGrad");
-      part.accumulateGrad(castTensor(slice(go, p), partDtype));
+      accumulateNew(part, castTensor(slice(go, p), partDtype));
     }
   };
   result = GradTensor.create({
@@ -3607,7 +3752,8 @@ function fusedSoftmax(input: GradTensor, axis: Axis, logSpace: boolean): GradTen
         }
       }
     }
-    input.accumulateGrad(
+    accumulateNew(
+      input,
       TensorClass.fromTypedArray({ data: gin, shape: t.shape, dtype, device: t.device })
     );
   };
@@ -3904,7 +4050,8 @@ export function __fusedLinear(
               }
             }
           }
-          input.accumulateGrad(
+          accumulateNew(
+            input,
             TensorClass.fromTypedArray({
               data: gx,
               shape: xT.shape,
@@ -3932,7 +4079,8 @@ export function __fusedLinear(
               }
             }
           }
-          weight.accumulateGrad(
+          accumulateNew(
+            weight,
             TensorClass.fromTypedArray({
               data: gw,
               shape: wT.shape,
@@ -3949,7 +4097,8 @@ export function __fusedLinear(
               gb[j] = (gb[j] as number) + (goArr[gOff + j] as number);
             }
           }
-          bias.accumulateGrad(
+          accumulateNew(
+            bias,
             TensorClass.fromTypedArray({
               data: gb,
               shape: [outFeatures],
@@ -3982,7 +4131,8 @@ export function __fusedLinear(
               }
             }
           }
-          input.accumulateGrad(
+          accumulateNew(
+            input,
             TensorClass.fromTypedArray({
               data: gx,
               shape: xT.shape,
@@ -4010,7 +4160,8 @@ export function __fusedLinear(
               }
             }
           }
-          weight.accumulateGrad(
+          accumulateNew(
+            weight,
             TensorClass.fromTypedArray({
               data: gw,
               shape: wT.shape,
@@ -4027,7 +4178,8 @@ export function __fusedLinear(
               gb[j] = (gb[j] as number) + (goArr[gOff + j] as number);
             }
           }
-          bias.accumulateGrad(
+          accumulateNew(
+            bias,
             TensorClass.fromTypedArray({
               data: gb,
               shape: [outFeatures],

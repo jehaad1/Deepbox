@@ -15,7 +15,6 @@ import {
 } from "../../ndarray";
 import {
   assertBufferSize,
-  assertFinite,
   assertFiniteNonNegative,
   assertFinitePositive,
   assertHasGradFloat,
@@ -245,18 +244,19 @@ export class Adam extends Optimizer<AdamOptions, AdamState> {
         const expAvg = state.expAvg;
         const expAvgSq = state.expAvgSq;
 
+        const rate1 = 1 - beta1;
+        const rate2 = 1 - beta2;
+        // `prepareStep` has checked that every gradient and parameter is finite.
         for (let i = 0; i < size; i++) {
           const rawGi = gradData[gradOffset + i] as number;
           const pi = paramData[paramOffset + i] as number;
-          if (!Number.isFinite(rawGi)) assertFinite("gradient", rawGi);
           const gi0 = maximize ? -rawGi : rawGi;
-          if (!Number.isFinite(pi)) assertFinite("parameter", pi);
 
           // Optional L2 weight decay (classic Adam style)
           const gi = weightDecay !== 0 ? gi0 + weightDecay * pi : gi0;
 
-          const mNew = beta1 * (expAvg[i] as number) + (1 - beta1) * gi;
-          const vNew = beta2 * (expAvgSq[i] as number) + (1 - beta2) * gi * gi;
+          const mNew = beta1 * (expAvg[i] as number) + rate1 * gi;
+          const vNew = beta2 * (expAvgSq[i] as number) + rate2 * gi * gi;
 
           expAvg[i] = mNew;
           expAvgSq[i] = vNew;

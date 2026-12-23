@@ -4,7 +4,7 @@
 
 import { DataValidationError, InvalidParameterError } from "../core";
 import { GradTensor } from "../ndarray";
-import { assertFinite, assertFiniteNonNegative, assertHasGradFloat } from "./_internal";
+import { allFinite, assertFinite, assertFiniteNonNegative, assertHasGradFloat } from "./_internal";
 
 /**
  * Represents a group of parameters with optional per-group hyperparameters.
@@ -393,7 +393,7 @@ export abstract class Optimizer<
    * @returns The parameters to update, in group order
    */
   protected trainableParams(group: { readonly params: readonly GradTensor[] }): GradTensor[] {
-    return group.params.filter((param) => param.requiresGrad && param.grad !== null);
+    return group.params.filter((param) => param.requiresGrad && param.hasGrad());
   }
 
   /**
@@ -431,11 +431,12 @@ export abstract class Optimizer<
         if (param.tensor.isDeviceTensor) continue;
         const view = assertHasGradFloat(param, name);
         const size = param.tensor.size;
+        const grad = view.grad.subarray(view.gradOffset, view.gradOffset + size);
+        const values = view.param.subarray(view.paramOffset, view.paramOffset + size);
+        if (allFinite(grad) && allFinite(values)) continue;
         for (let i = 0; i < size; i++) {
-          const g = view.grad[view.gradOffset + i] as number;
-          if (!Number.isFinite(g)) assertFinite("gradient", g);
-          const p = view.param[view.paramOffset + i] as number;
-          if (!Number.isFinite(p)) assertFinite("parameter", p);
+          assertFinite("gradient", grad[i] as number);
+          assertFinite("parameter", values[i] as number);
         }
       }
     }

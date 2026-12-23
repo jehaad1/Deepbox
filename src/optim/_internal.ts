@@ -26,6 +26,7 @@ import {
   tensor,
   where,
 } from "../ndarray";
+import { __readGrad } from "../ndarray/autograd/index";
 import { offsetFromFlatIndex } from "../ndarray/tensor/strides";
 
 /**
@@ -242,7 +243,7 @@ export function assertHasGradFloat(
     );
   }
 
-  const g = param.grad;
+  const g = __readGrad(param);
   if (!g) {
     throw new NotFittedError(
       "Cannot optimize a parameter without a gradient. Did you forget backward()?"
@@ -351,4 +352,22 @@ export function assertBufferSize(
       `State buffer size mismatch for ${bufferName}: expected ${expectedSize}, got ${buffer.length}`
     );
   }
+}
+
+/** Whether every value is finite. `0 * v` is NaN for NaN and the infinities, and 0 otherwise. */
+export function allFinite(values: FloatTypedArray): boolean {
+  const size = values.length;
+  const blocks = size - (size % 4);
+  let a = 0;
+  let b = 0;
+  let c = 0;
+  let d = 0;
+  for (let i = 0; i < blocks; i += 4) {
+    a += 0 * (values[i] as number);
+    b += 0 * (values[i + 1] as number);
+    c += 0 * (values[i + 2] as number);
+    d += 0 * (values[i + 3] as number);
+  }
+  for (let i = blocks; i < size; i++) a += 0 * (values[i] as number);
+  return a + b + c + d === 0;
 }

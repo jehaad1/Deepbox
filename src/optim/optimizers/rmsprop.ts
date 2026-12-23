@@ -16,13 +16,11 @@ import {
 } from "../../ndarray";
 import {
   assertBufferSize,
-  assertFinite,
   assertFiniteNonNegative,
   assertFinitePositive,
   assertHasGradFloat,
   deviceMaxScalar,
   replaceParamStorage,
-  safeArrayAccess,
 } from "../_internal";
 import { Optimizer, type ParamGroup } from "../Optimizer";
 
@@ -293,12 +291,8 @@ export class RMSprop extends Optimizer<RMSpropOptions, RMSpropState> {
         // Update each element of the parameter
         for (let i = 0; i < size; i++) {
           // Get current gradient and parameter values
-          const gi = safeArrayAccess(gradData, gOff + i, "RMSprop gradient");
-          const pi = safeArrayAccess(pData, pOff + i, "RMSprop parameter");
-
-          // Validate values are finite
-          assertFinite("gradient", gi);
-          assertFinite("parameter", pi);
+          const gi = gradData[gOff + i] as number;
+          const pi = pData[pOff + i] as number;
 
           // Apply weight decay to gradient if specified
           let grad = maximize ? -gi : gi;
@@ -308,7 +302,7 @@ export class RMSprop extends Optimizer<RMSpropOptions, RMSpropState> {
 
           // Update exponentially weighted average of squared gradients
           // v(t) = α * v(t-1) + (1 - α) * g(t)^2
-          const sqAvg = safeArrayAccess(state.squareAvg, i, "RMSprop squareAvg");
+          const sqAvg = state.squareAvg[i] as number;
           const sqAvgNew = alpha * sqAvg + (1 - alpha) * grad * grad;
           state.squareAvg[i] = sqAvgNew;
 
@@ -317,7 +311,7 @@ export class RMSprop extends Optimizer<RMSpropOptions, RMSpropState> {
 
           // Centered variant: subtract squared mean of gradients
           if (centered) {
-            const gAvg = state.gradAvg ? safeArrayAccess(state.gradAvg, i, "RMSprop gradAvg") : 0;
+            const gAvg = state.gradAvg ? (state.gradAvg[i] as number) : 0;
             // Update exponentially weighted average of gradients
             const gAvgNew = alpha * gAvg + (1 - alpha) * grad;
             if (state.gradAvg) state.gradAvg[i] = gAvgNew;
@@ -331,9 +325,7 @@ export class RMSprop extends Optimizer<RMSpropOptions, RMSpropState> {
 
           // Apply momentum if specified
           if (momentum > 0) {
-            const buf = state.momentumBuffer
-              ? safeArrayAccess(state.momentumBuffer, i, "RMSprop momentumBuffer")
-              : 0;
+            const buf = state.momentumBuffer ? (state.momentumBuffer[i] as number) : 0;
             const bufNew = momentum * buf + normalizedGrad;
             if (state.momentumBuffer) state.momentumBuffer[i] = bufNew;
             // Update parameter with momentum
