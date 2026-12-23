@@ -494,6 +494,207 @@ const elementType = (type) => {
   };
 };
 
+/** Loop over n >= 1 elements in whole vectors. The caller leaves room for up to 15 bytes more. */
+const wholeVectors = (body) => `(loop $l
+      ${body}
+      (br_if $l (i32.gt_s (local.tee $n (i32.sub (local.get $n) (i32.const 4))) (i32.const 0))))`;
+
+/**
+ * exp2_f32(a, out, n): 2^x = 2^k * 2^r with k = round(x), so r is exact and powers of two are too.
+ * 2^k is applied in two halves, which rounds once when the result is subnormal and overflows to
+ * infinity only when the result does. The polynomial is the minimax one of Cephes exp2f.
+ */
+function exp2F32() {
+  const constants = {
+    most: f4("160"),
+    least: f4("-160"),
+    bias: i4(127),
+    one: f4("1.0"),
+    c1: f4("6.931472028550421e-1"),
+    c2: f4("2.402264791363012e-1"),
+    c3: f4("5.550332471162809e-2"),
+    c4: f4("9.618437357674640e-3"),
+    c5: f4("1.339887440266574e-3"),
+    c6: f4("1.535336188319500e-4"),
+  };
+  const pow2 = (k) => `(i32x4.shl (i32x4.add ${k} ${get("bias")}) (i32.const 23))`;
+  return `(func (export "exp2_f32") (param $a i32) (param $out i32) (param $n i32)
+    ${declare(["x", "k", "r", "half", ...Object.keys(constants)])}
+    ${init(constants)}
+    ${wholeVectors(`${set("x", `(f32x4.pmax (f32x4.pmin (v128.load ${get("a")}) ${get("most")}) ${get("least")})`)}
+      ${set("k", `(f32x4.nearest ${get("x")})`)}
+      ${set("r", sub(get("x"), get("k")))}
+      ${set("k", `(i32x4.trunc_sat_f32x4_s ${get("k")})`)}
+      ${set("half", `(i32x4.shr_s ${get("k")} (i32.const 1))`)}
+      (v128.store ${get("out")} ${mul(
+        mul(poly("r", ["one", "c1", "c2", "c3", "c4", "c5", "c6"]), pow2(get("half"))),
+        pow2(`(i32x4.sub ${get("k")} ${get("half")})`)
+      )})
+      ${step("a", 16)} ${step("out", 16)}`)}
+  )`;
+}
+
+/**
+ * atan2_f32(y, x, out, n, yStep, xStep): a step is 16, or 0 to use one vector for every element,
+ * so atan(y) is atan2(y, 1).
+ *
+ * With q = 0, 1 or 2, atan(|y| / |x|) = q * pi/4 + atan(t), where t is |y| / |x|, then
+ * (|y| - |x|) / (|y| + |x|), then -|x| / |y|, and |t| <= tan(pi/8). For x < 0 the angle is pi
+ * minus that. pi/4 is split so that q times its first part is exact. The polynomial is the
+ * minimax one of Cephes atanf.
+ */
+function atan2F32() {
+  const constants = {
+    signBit: i4("0x80000000"),
+    huge: f4("0x1p100"),
+    shrink: f4("0x1p-64"),
+    grow: f4("0x1p24"),
+    tiny: f4("0x1p-149"),
+    zero: f4("0"),
+    one: f4("1.0"),
+    four: f4("4.0"),
+    steepFrom: f4("2.414213562373095"),
+    flatTo: f4("0.4142135623730950"),
+    piHi: f4("0.78515625"),
+    piLo: f4("2.4191339744830962e-4"),
+    c1: f4("-3.33329491539e-1"),
+    c2: f4("1.99777106478e-1"),
+    c3: f4("-1.38776856032e-1"),
+    c4: f4("8.05374449538e-2"),
+  };
+  const and = (a, b) => `(v128.and ${a} ${b})`;
+  const without = (a, mask) => `(v128.andnot ${a} ${get(mask)})`;
+  const abs = (pointer) => `(v128.andnot (v128.load ${get(pointer)}) ${get("signBit")})`;
+  return `(func (export "atan2_f32") (param $y i32) (param $x i32) (param $out i32) (param $n i32) (param $yStep i32) (param $xStep i32)
+    ${declare(["ay", "ax", "s", "steep", "flat", "t", "t2", "q", ...Object.keys(constants)])}
+    ${init(constants)}
+    ${wholeVectors(`${set("ay", abs("y"))}
+      ${set("ax", abs("x"))}
+      ;; Scale the pair, so that |y| + |x| and 2.4 |x| do not overflow and 0.4 |x| is not subnormal.
+      ${set("s", `(v128.bitselect ${get("shrink")} ${get("grow")} (f32x4.gt (f32x4.pmax ${get("ay")} ${get("ax")}) ${get("huge")}))`)}
+      ${set("ay", mul(get("ay"), get("s")))}
+      ${set("ax", mul(get("ax"), get("s")))}
+      ${set("steep", `(f32x4.gt ${get("ay")} ${mul(get("ax"), get("steepFrom"))})`)}
+      ${set("flat", `(v128.or (f32x4.lt ${get("ay")} ${mul(get("ax"), get("flatTo"))}) (f32x4.eq ${get("ay")} ${get("zero")}))`)}
+      ;; Equal magnitudes give t = 0, also when both are infinite. The divisor is 0 only for 0 / 0.
+      ${set(
+        "t",
+        div(
+          `(v128.andnot ${sub(without(get("ay"), "steep"), without(get("ax"), "flat"))} (f32x4.eq ${get("ay")} ${get("ax")}))`,
+          `(f32x4.pmax ${add(without(get("ay"), "flat"), without(get("ax"), "steep"))} ${get("tiny")})`
+        )
+      )}
+      ${set("q", add(without(get("one"), "flat"), and(get("one"), get("steep"))))}
+      ${set("s", `(v128.load ${get("x")})`)}
+      ${set("t", `(v128.xor ${get("t")} ${and(get("s"), get("signBit"))})`)}
+      ${set("q", `(v128.bitselect ${sub(get("four"), get("q"))} ${get("q")} (i32x4.shr_s ${get("s")} (i32.const 31)))`)}
+      ${set("t2", mul(get("t"), get("t")))}
+      (v128.store ${get("out")} (v128.or ${and(`(v128.load ${get("y")})`, get("signBit"))} ${add(
+        mul(get("q"), get("piHi")),
+        add(
+          get("t"),
+          add(
+            mul(mul(get("t"), get("t2")), poly("t2", ["c1", "c2", "c3", "c4"])),
+            mul(get("q"), get("piLo"))
+          )
+        )
+      )}))
+      ${step("y", "yStep")} ${step("x", "xStep")} ${step("out", 16)}`)}
+  )`;
+}
+
+/** where_<bits>(cond, x, y, out, n): elements of `bytes` bytes of x where the byte of cond is not 0, else of y. */
+function where(bytes) {
+  const vec = bytes === 4 ? "i32x4" : "i64x2";
+  const wide =
+    bytes === 4
+      ? `(v128.load8x8_s ${get("cond")})`
+      : `(i32x4.extend_low_i16x8_s (i16x8.extend_low_i8x16_s (v128.load32_zero ${get("cond")})))`;
+  const half = (part, offset) => `(v128.store offset=${offset} ${get("out")} (v128.bitselect
+        (v128.load offset=${offset} ${get("y")}) (v128.load offset=${offset} ${get("x")})
+        (${vec}.eq (${vec}.extend_${part}_${bytes === 4 ? "i16x8" : "i32x4"}_s ${get("c")}) ${get("zero")})))`;
+  return `(func (export "where_${bytes * 8}") (param $cond i32) (param $x i32) (param $y i32) (param $out i32) (param $n i32)
+    ${declare(["c", "zero"])}
+    (loop $l
+      ${set("c", wide)}
+      ${half("low", 0)}
+      ${half("high", 16)}
+      ${step("cond", 32 / bytes)} ${step("x", 32)} ${step("y", 32)} ${step("out", 32)}
+      (br_if $l (i32.gt_s (local.tee $n (i32.sub ${get("n")} ${int(32 / bytes)})) (i32.const 0))))
+  )`;
+}
+
+/**
+ * trapezoids_<type>(y, x, out, n): sums of the first n (a multiple of 4) terms y[i] + y[i + 1], or
+ * (x[i + 1] - x[i]) * (y[i] + y[i + 1]) / 2 when x is not 0. Every one of the four lanes keeps the
+ * exact rounding error of each of its additions, so `out` receives four sums and four corrections.
+ */
+function trapezoids(type) {
+  const { bytes } = elementType(type);
+  const at = (pointer, offset) =>
+    type === "f64"
+      ? `(v128.load offset=${offset} ${get(pointer)})`
+      : `(f64x2.promote_low_f32x4 (v128.load64_zero offset=${offset} ${get(pointer)}))`;
+  const op = (name) => (a, b) => `(f64x2.${name} ${a} ${b})`;
+  const [plus, minus, times] = ["add", "sub", "mul"].map(op);
+  const pair = (i) => {
+    const [here, next] = [2 * i * bytes, (2 * i + 1) * bytes];
+    return `${set("t", plus(at("y", here), at("y", next)))}
+      (if ${get("x")} (then ${set("t", times(times(minus(at("x", next), at("x", here)), get("t")), get("half")))}))
+      ${set("s", plus(get(`sum${i}`), get("t")))}
+      ${set("b", minus(get("s"), get(`sum${i}`)))}
+      ${set(`fix${i}`, plus(get(`fix${i}`), plus(minus(get(`sum${i}`), minus(get("s"), get("b"))), minus(get("t"), get("b")))))}
+      ${set(`sum${i}`, get("s"))}`;
+  };
+  return `(func (export "trapezoids_${type}") (param $y i32) (param $x i32) (param $out i32) (param $n i32)
+    ${declare(["t", "s", "b", "half", "sum0", "sum1", "fix0", "fix1"])}
+    ${set("half", "(f64x2.splat (f64.const 0.5))")}
+    (loop $l
+      ${lines(range(2), pair)}
+      ${step("y", 4 * bytes)}
+      (if ${get("x")} (then ${step("x", 4 * bytes)}))
+      (br_if $l (local.tee $n (i32.sub ${get("n")} (i32.const 4)))))
+    ${lines(["sum0", "sum1", "fix0", "fix1"], (name, i) => `(v128.store offset=${16 * i} ${get("out")} ${get(name)})`)}
+  )`;
+}
+
+/** <name>_<type>(a, n): the extreme of n >= 1 values with four accumulators. */
+function extreme(name, type) {
+  const { bytes, lanes, shift } = elementType(type);
+  const vec = `${type}x${lanes}`;
+  const isMax = name.endsWith("max");
+  const skipsNaN = name.startsWith("nan");
+  const [compare, op] = isMax ? ["lt", "max"] : ["gt", "min"];
+  // pmax and pmin keep the first operand when the second is NaN.
+  const both = (a, b) => `(${vec}.${skipsNaN ? "p" : ""}${op} ${a} ${b})`;
+  const one = (a, b) =>
+    skipsNaN ? `(select ${b} ${a} (${type}.${compare} ${a} ${b}))` : `(${type}.${op} ${a} ${b})`;
+  const at = (offset) => `(v128.load offset=${offset} (i32.add ${get("a")} ${get("i")}))`;
+  const loop = (
+    width,
+    body
+  ) => `${set("end", `(i32.and (i32.shl ${get("n")} ${int(shift)}) ${int(-width)})`)}
+    (block $d (loop $l
+      (br_if $d (i32.ge_u ${get("i")} ${get("end")}))
+      ${body}
+      ${step("i", width)}
+      (br $l)))`;
+  return `(func (export "${name}_${type}") (param $a i32) (param $n i32) (result ${type})
+    ${locals("i32", ["i", "end"])} ${declare(range(4).map((i) => `m${i}`))} ${locals(type, ["m", "v"])}
+    ${lines(range(4), (i) => set(`m${i}`, `(${vec}.splat (${type}.const ${isMax ? "-inf" : "inf"}))`))}
+    ${loop(
+      64,
+      lines(range(4), (i) => set(`m${i}`, both(get(`m${i}`), at(16 * i))))
+    )}
+    ${set("m0", both(both(get("m0"), get("m1")), both(get("m2"), get("m3"))))}
+    ${loop(16, set("m0", both(get("m0"), at(0))))}
+    ${set("m", `(${vec}.extract_lane 0 ${get("m0")})`)}
+    ${lines(range(lanes).slice(1), (i) => `${set("v", `(${vec}.extract_lane ${i} ${get("m0")})`)} ${set("m", one(get("m"), get("v")))}`)}
+    ${loop(bytes, `${set("v", `(${type}.load (i32.add ${get("a")} ${get("i")}))`)} ${set("m", one(get("m"), get("v")))}`)}
+    ${get("m")}
+  )`;
+}
+
 /**
  * gemm_<type>(a, b, c, m, k, n, aRow, aCol, pack): C[m, n] = A @ B[k, n], where A[i, p] is at the
  * address a + i * aRow + p * aCol, so one kernel serves plain and transposed A. Every result is
@@ -1816,126 +2017,10 @@ ${guardedKernel({
     (local.get $s)
   )
 
-  ;; max_f32 / min_f32 (n >= 1, propagates NaN cleanly!)
-  (func (export "max_f32") (param $a i32) (param $n i32) (result f32)
-    (local $i i32) (local $end i32) (local $acc v128) (local $acc1 v128)
-    (local $acc2 v128) (local $acc3 v128) (local $m f32)
-    (local.set $m (f32.load (local.get $a)))
-    (if (i32.lt_u (local.get $n) (i32.const 4))
-      (then
-        (local.set $i (i32.const 4))
-        (local.set $end (i32.shl (local.get $n) (i32.const 2)))
-        (block $sd
-          (loop $sl
-            (br_if $sd (i32.ge_u (local.get $i) (local.get $end)))
-            (local.set $m (f32.max (local.get $m) (f32.load (i32.add (local.get $a) (local.get $i)))))
-            (local.set $i (i32.add (local.get $i) (i32.const 4)))
-            (br $sl)
-          )
-        )
-        (return (local.get $m))
-      )
-    )
-    (local.set $acc (v128.load (local.get $a)))
-    (local.set $acc1 (local.get $acc))
-    (local.set $acc2 (local.get $acc))
-    (local.set $acc3 (local.get $acc))
-    ;; Four accumulators so the loop is not limited by max latency.
-    (local.set $end (i32.shl (i32.and (local.get $n) (i32.const -16)) (i32.const 2)))
-    (block $d4
-      (loop $l4
-        (br_if $d4 (i32.ge_u (local.get $i) (local.get $end)))
-        (local.set $acc (f32x4.max (local.get $acc) (v128.load (i32.add (local.get $a) (local.get $i)))))
-        (local.set $acc1 (f32x4.max (local.get $acc1) (v128.load offset=16 (i32.add (local.get $a) (local.get $i)))))
-        (local.set $acc2 (f32x4.max (local.get $acc2) (v128.load offset=32 (i32.add (local.get $a) (local.get $i)))))
-        (local.set $acc3 (f32x4.max (local.get $acc3) (v128.load offset=48 (i32.add (local.get $a) (local.get $i)))))
-        (local.set $i (i32.add (local.get $i) (i32.const 64)))
-        (br $l4)
-      )
-    )
-    (local.set $acc (f32x4.max (f32x4.max (local.get $acc) (local.get $acc1)) (f32x4.max (local.get $acc2) (local.get $acc3))))
-    (local.set $end (i32.shl (i32.and (local.get $n) (i32.const -4)) (i32.const 2)))
-    (block $d
-      (loop $l
-        (br_if $d (i32.ge_u (local.get $i) (local.get $end)))
-        (local.set $acc (f32x4.max (local.get $acc) (v128.load (i32.add (local.get $a) (local.get $i)))))
-        (local.set $i (i32.add (local.get $i) (i32.const 16)))
-        (br $l)
-      )
-    )
-    (local.set $m (f32.max (f32.max (f32x4.extract_lane 0 (local.get $acc)) (f32x4.extract_lane 1 (local.get $acc)))
-                           (f32.max (f32x4.extract_lane 2 (local.get $acc)) (f32x4.extract_lane 3 (local.get $acc)))))
-    (local.set $end (i32.shl (local.get $n) (i32.const 2)))
-    (block $dt
-      (loop $lt
-        (br_if $dt (i32.ge_u (local.get $i) (local.get $end)))
-        (local.set $m (f32.max (local.get $m) (f32.load (i32.add (local.get $a) (local.get $i)))))
-        (local.set $i (i32.add (local.get $i) (i32.const 4)))
-        (br $lt)
-      )
-    )
-    (local.get $m)
-  )
-
-  (func (export "min_f32") (param $a i32) (param $n i32) (result f32)
-    (local $i i32) (local $end i32) (local $acc v128) (local $acc1 v128)
-    (local $acc2 v128) (local $acc3 v128) (local $m f32)
-    (local.set $m (f32.load (local.get $a)))
-    (if (i32.lt_u (local.get $n) (i32.const 4))
-      (then
-        (local.set $i (i32.const 4))
-        (local.set $end (i32.shl (local.get $n) (i32.const 2)))
-        (block $sd
-          (loop $sl
-            (br_if $sd (i32.ge_u (local.get $i) (local.get $end)))
-            (local.set $m (f32.min (local.get $m) (f32.load (i32.add (local.get $a) (local.get $i)))))
-            (local.set $i (i32.add (local.get $i) (i32.const 4)))
-            (br $sl)
-          )
-        )
-        (return (local.get $m))
-      )
-    )
-    (local.set $acc (v128.load (local.get $a)))
-    (local.set $acc1 (local.get $acc))
-    (local.set $acc2 (local.get $acc))
-    (local.set $acc3 (local.get $acc))
-    ;; Four accumulators so the loop is not limited by min latency.
-    (local.set $end (i32.shl (i32.and (local.get $n) (i32.const -16)) (i32.const 2)))
-    (block $d4
-      (loop $l4
-        (br_if $d4 (i32.ge_u (local.get $i) (local.get $end)))
-        (local.set $acc (f32x4.min (local.get $acc) (v128.load (i32.add (local.get $a) (local.get $i)))))
-        (local.set $acc1 (f32x4.min (local.get $acc1) (v128.load offset=16 (i32.add (local.get $a) (local.get $i)))))
-        (local.set $acc2 (f32x4.min (local.get $acc2) (v128.load offset=32 (i32.add (local.get $a) (local.get $i)))))
-        (local.set $acc3 (f32x4.min (local.get $acc3) (v128.load offset=48 (i32.add (local.get $a) (local.get $i)))))
-        (local.set $i (i32.add (local.get $i) (i32.const 64)))
-        (br $l4)
-      )
-    )
-    (local.set $acc (f32x4.min (f32x4.min (local.get $acc) (local.get $acc1)) (f32x4.min (local.get $acc2) (local.get $acc3))))
-    (local.set $end (i32.shl (i32.and (local.get $n) (i32.const -4)) (i32.const 2)))
-    (block $d
-      (loop $l
-        (br_if $d (i32.ge_u (local.get $i) (local.get $end)))
-        (local.set $acc (f32x4.min (local.get $acc) (v128.load (i32.add (local.get $a) (local.get $i)))))
-        (local.set $i (i32.add (local.get $i) (i32.const 16)))
-        (br $l)
-      )
-    )
-    (local.set $m (f32.min (f32.min (f32x4.extract_lane 0 (local.get $acc)) (f32x4.extract_lane 1 (local.get $acc)))
-                           (f32.min (f32x4.extract_lane 2 (local.get $acc)) (f32x4.extract_lane 3 (local.get $acc)))))
-    (local.set $end (i32.shl (local.get $n) (i32.const 2)))
-    (block $dt
-      (loop $lt
-        (br_if $dt (i32.ge_u (local.get $i) (local.get $end)))
-        (local.set $m (f32.min (local.get $m) (f32.load (i32.add (local.get $a) (local.get $i)))))
-        (local.set $i (i32.add (local.get $i) (i32.const 4)))
-        (br $lt)
-      )
-    )
-    (local.get $m)
-  )
+  ;; Largest and smallest value of n >= 1 values. max and min propagate NaN, nanmax and nanmin skip it.
+${["f32", "f64"].flatMap((type) => [extreme("nanmax", type), extreme("nanmin", type)]).join("\n")}
+${extreme("max", "f32")}
+${extreme("min", "f32")}
 
   ;; sumsq_centered_f32: sum((a[i] - mean)^2) in f64 (for variance / std / norm!)
   (func (export "sumsq_centered_f32") (param $a i32) (param $n i32) (param $mean f64) (result f64)
@@ -2102,6 +2187,13 @@ ${guardedKernel({
   },
   safe: (x) => `(call $hyp1_safe ${x} (i32.const 0))`,
 })}
+${exp2F32()}
+${atan2F32()}
+${where(4)}
+${where(8)}
+${trapezoids("f32")}
+${trapezoids("f64")}
+
   ;; arange_f32: writes f32(start + i * step) for i = 0..n-1 using exact f64x2 arithmetic
   (func (export "arange_f32") (param $out i32) (param $start f64) (param $step f64) (param $n i32)
     (local $i i32) (local $end4 i32) (local $stV v128) (local $spV v128) (local $idx0 v128) (local $idx1 v128) (local $inc v128)

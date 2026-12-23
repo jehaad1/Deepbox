@@ -41,6 +41,8 @@ type GemmByTransposeFn = (a: number, b: number, c: number, m: number, k: number,
 type BinFn = (a: number, b: number, out: number, n: number) => void;
 type UnFn = (a: number, out: number, n: number) => void;
 type RedFn = (a: number, n: number) => number;
+type WhereFn = (cond: number, x: number, y: number, out: number, n: number) => void;
+type TrapezoidsFn = (y: number, x: number, out: number, n: number) => void;
 
 interface SimdExports {
   memory: WebAssembly.Memory;
@@ -110,12 +112,22 @@ interface SimdExports {
   all_finite_f64: RedFn;
   max_f32: RedFn;
   min_f32: RedFn;
+  nanmax_f32: RedFn;
+  nanmin_f32: RedFn;
+  nanmax_f64: RedFn;
+  nanmin_f64: RedFn;
   sumsq_centered_f32: (a: number, n: number, mean: number) => number;
   sumsq_f64: RedFn;
   expm1_f32: UnFn;
   log1p_f32: UnFn;
   sinh_f32: UnFn;
   cosh_f32: UnFn;
+  exp2_f32: UnFn;
+  atan2_f32: (y: number, x: number, out: number, n: number, yStep: number, xStep: number) => void;
+  where_32: WhereFn;
+  where_64: WhereFn;
+  trapezoids_f32: TrapezoidsFn;
+  trapezoids_f64: TrapezoidsFn;
   arange_f32: (out: number, start: number, step: number, n: number) => void;
   cmp_f32: (a: number, b: number, out: number, n: number, mode: number) => void;
 }
@@ -149,6 +161,7 @@ export type SimdUnaryF32Op =
   | "tanh"
   | "log"
   | "expm1"
+  | "exp2"
   | "log1p"
   | "log2"
   | "log10"
@@ -235,12 +248,22 @@ function buildState(instance: WebAssembly.Instance): SimdState {
     all_finite_f64: raw["all_finite_f64"] as RedFn,
     max_f32: raw["max_f32"] as RedFn,
     min_f32: raw["min_f32"] as RedFn,
+    nanmax_f32: raw["nanmax_f32"] as RedFn,
+    nanmin_f32: raw["nanmin_f32"] as RedFn,
+    nanmax_f64: raw["nanmax_f64"] as RedFn,
+    nanmin_f64: raw["nanmin_f64"] as RedFn,
     sumsq_centered_f32: raw["sumsq_centered_f32"] as SimdExports["sumsq_centered_f32"],
     sumsq_f64: raw["sumsq_f64"] as RedFn,
     expm1_f32: raw["expm1_f32"] as UnFn,
     log1p_f32: raw["log1p_f32"] as UnFn,
     sinh_f32: raw["sinh_f32"] as UnFn,
     cosh_f32: raw["cosh_f32"] as UnFn,
+    exp2_f32: raw["exp2_f32"] as UnFn,
+    atan2_f32: raw["atan2_f32"] as SimdExports["atan2_f32"],
+    where_32: raw["where_32"] as WhereFn,
+    where_64: raw["where_64"] as WhereFn,
+    trapezoids_f32: raw["trapezoids_f32"] as TrapezoidsFn,
+    trapezoids_f64: raw["trapezoids_f64"] as TrapezoidsFn,
     arange_f32: raw["arange_f32"] as SimdExports["arange_f32"],
     cmp_f32: raw["cmp_f32"] as SimdExports["cmp_f32"],
   };
@@ -917,7 +940,8 @@ export function simdUnaryF32(op: SimdUnaryF32Op, a: Float32Array, out: Float32Ar
   const s = getState();
   if (s === null) return false;
   const n = a.length;
-  if (!ensureBytes(s, n * 4)) return false;
+  // Some kernels write whole vectors only, so round the size up.
+  if (!ensureBytes(s, align16(n * 4))) return false;
   s.f32.set(a, 0);
   const ex = s.exports;
   switch (op) {
@@ -968,6 +992,9 @@ export function simdUnaryF32(op: SimdUnaryF32Op, a: Float32Array, out: Float32Ar
       break;
     case "expm1":
       ex.expm1_f32(0, 0, n);
+      break;
+    case "exp2":
+      ex.exp2_f32(0, 0, n);
       break;
     case "log1p":
       ex.log1p_f32(0, 0, n);
@@ -1049,6 +1076,86 @@ export function simdSinCosF32(a: Float32Array, out: Float32Array, isCos: boolean
   return true;
 }
 
+/**
+ * Element-wise float32 `atan2(y, x)` for `out.length` >= 1 elements. An operand of length 1 is
+ * used for every element.
+ */
+export function simdAtan2F32(y: Float32Array, x: Float32Array, out: Float32Array): boolean {
+  const s = getState();
+  if (s === null) return false;
+  const n = out.length;
+  const yStep = y.length === 1 ? 0 : 16;
+  const xStep = x.length === 1 ? 0 : 16;
+  const outPtr = 32;
+  const xPtr = xStep === 0 ? 16 : outPtr + align16(n * 4);
+  const yPtr = yStep === 0 ? 0 : outPtr;
+  if (!ensureBytes(s, outPtr + 2 * align16(n * 4))) return false;
+  if (yStep === 0) s.f32.fill(y[0] as number, 0, 4);
+  else s.f32.set(y, yPtr >> 2);
+  if (xStep === 0) s.f32.fill(x[0] as number, 4, 8);
+  else s.f32.set(x, xPtr >> 2);
+  s.exports.atan2_f32(yPtr, xPtr, outPtr, n, yStep, xStep);
+  out.set(s.f32.subarray(outPtr >> 2, (outPtr >> 2) + n));
+  return true;
+}
+
+/**
+ * Elements of `x` where the byte of `cond` is not zero, else of `y`. All four have the length of
+ * `out`, which is at least 1.
+ */
+export function simdWhere(
+  cond: Uint8Array,
+  x: ArrayLike<number>,
+  y: ArrayLike<number>,
+  out: Float32Array | Float64Array | Int32Array
+): boolean {
+  const s = getState();
+  if (s === null) return false;
+  const n = out.length;
+  // The kernel works on 32 bytes at a time.
+  const bytes = align16(n * out.BYTES_PER_ELEMENT) + 16;
+  const condPtr = 2 * bytes;
+  if (!ensureBytes(s, condPtr + n + 16)) return false;
+  const view = out instanceof Float64Array ? s.f64 : out instanceof Float32Array ? s.f32 : s.i32;
+  view.set(x, 0);
+  view.set(y, bytes / out.BYTES_PER_ELEMENT);
+  s.u8.set(cond, condPtr);
+  if (view === s.f64) s.exports.where_64(condPtr, 0, bytes, 0, n);
+  else s.exports.where_32(condPtr, 0, bytes, 0, n);
+  out.set(view.subarray(0, n));
+  return true;
+}
+
+/**
+ * First differences of `a`, which holds `outer` blocks of `rows` rows of `inner` elements:
+ * every row but the last of a block becomes the next row minus this row. `out` is dense too.
+ */
+export function simdDiff(
+  a: Float32Array | Float64Array,
+  out: Float32Array | Float64Array,
+  outer: number,
+  rows: number,
+  inner: number
+): boolean {
+  const s = getState();
+  if (s === null) return false;
+  const bytes = a.BYTES_PER_ELEMENT;
+  if (!ensureBytes(s, a.length * bytes)) return false;
+  const isF32 = a instanceof Float32Array;
+  const view = isF32 ? s.f32 : s.f64;
+  view.set(a, 0);
+  const n = (rows - 1) * inner;
+  // The results are written over rows that have been read already.
+  for (let block = 0; block < outer; block++) {
+    const from = block * rows * inner * bytes;
+    const to = block * n * bytes;
+    if (isF32) s.exports.sub_f32(from + inner * bytes, from, to, n);
+    else s.exports.sub_f64(from + inner * bytes, from, to, n);
+  }
+  out.set(view.subarray(0, out.length));
+  return true;
+}
+
 /** Float32 classification: mode 0 = isnan, 1 = isinf, 2 = isfinite -> writes 0/1 bytes into `out`. */
 export function simdClassifyF32(a: Float32Array, out: Uint8Array, mode: 0 | 1 | 2): boolean {
   const s = getState();
@@ -1104,6 +1211,50 @@ export function simdMinF32(a: Float32Array): number | null {
   if (!ensureBytes(s, n * 4)) return null;
   s.f32.set(a, 0);
   return s.exports.min_f32(0, n);
+}
+
+/**
+ * Largest or smallest value of a non-empty array, skipping NaN. Without any other value the
+ * result is the identity, -Infinity for the maximum and Infinity for the minimum. The sign of a
+ * zero result is not specified.
+ */
+export function simdNanExtreme(a: Float32Array | Float64Array, isMax: boolean): number | null {
+  const s = getState();
+  if (s === null) return null;
+  const n = a.length;
+  if (!ensureBytes(s, n * a.BYTES_PER_ELEMENT)) return null;
+  if (a instanceof Float32Array) {
+    s.f32.set(a, 0);
+    return isMax ? s.exports.nanmax_f32(0, n) : s.exports.nanmin_f32(0, n);
+  }
+  s.f64.set(a, 0);
+  return isMax ? s.exports.nanmax_f64(0, n) : s.exports.nanmin_f64(0, n);
+}
+
+/**
+ * Sums of the first `terms` (a positive multiple of 4) terms of the trapezoidal rule:
+ * `y[i] + y[i + 1]`, or `(x[i + 1] - x[i]) * (y[i] + y[i + 1]) / 2` when `x` is given. Returns four
+ * partial sums followed by the rounding errors made in each of them, or null when unavailable.
+ */
+export function simdTrapezoids<T extends Float32Array | Float64Array>(
+  y: T,
+  x: T | null,
+  terms: number
+): Float64Array | null {
+  const s = getState();
+  if (s === null) return null;
+  const n = terms + 1;
+  const bytes = align16(n * y.BYTES_PER_ELEMENT);
+  const outPtr = 64;
+  const xPtr = x === null ? 0 : outPtr + bytes;
+  if (!ensureBytes(s, outPtr + 2 * bytes)) return null;
+  const isF32 = y instanceof Float32Array;
+  const view = isF32 ? s.f32 : s.f64;
+  view.set(y.subarray(0, n), outPtr / y.BYTES_PER_ELEMENT);
+  if (x !== null) view.set(x.subarray(0, n), xPtr / y.BYTES_PER_ELEMENT);
+  if (isF32) s.exports.trapezoids_f32(outPtr, xPtr, 0, terms);
+  else s.exports.trapezoids_f64(outPtr, xPtr, 0, terms);
+  return s.f64.slice(0, 8);
 }
 
 /** Centered sum of squares `sum((a[i] - mean)^2)` in float64 for float32 array. */
