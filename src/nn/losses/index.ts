@@ -19,6 +19,7 @@ import {
   Tensor,
   tensor,
 } from "../../ndarray";
+import { fusedSquaredError } from "../layers/_fused";
 import {
   asDtype,
   classIndexLoss,
@@ -274,6 +275,8 @@ export function mseLoss(
   // GradTensor path: preserves computation graph for .backward()
   if (GradTensor.isGradTensor(predictions)) {
     const [pred, tgt] = gradOperands(predictions, targets, "mseLoss");
+    const fused = reduction === "none" ? null : fusedSquaredError(pred, tgt, reduction);
+    if (fused) return fused;
     const diff = pred.sub(tgt);
     return reduceGradLoss(diff.mul(diff), reduction);
   }
@@ -495,6 +498,8 @@ export function rmseLoss(predictions: AnyTensor, targets: AnyTensor): AnyTensor;
 export function rmseLoss(predictions: AnyTensor, targets: AnyTensor): AnyTensor {
   if (GradTensor.isGradTensor(predictions)) {
     const [pred, tgt] = gradOperands(predictions, targets, "rmseLoss");
+    const fused = fusedSquaredError(pred, tgt, "mean");
+    if (fused) return fused.sqrt();
     const diff = pred.sub(tgt);
     return diff.mul(diff).mean().sqrt();
   }

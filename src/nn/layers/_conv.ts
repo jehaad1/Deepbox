@@ -13,41 +13,17 @@
 import { GradTensor, Tensor } from "../../ndarray";
 import { __accumulateNew, __isGradEnabled, __readGrad } from "../../ndarray/autograd/index";
 import { multiplyFloats } from "../../ndarray/linalg/index";
-import { readNumbers } from "../../ndarray/ops/_internal";
 import { gatherWindows, scatterWindows, type WindowPlan } from "../../ndarray/ops/conv";
 import { isContiguous } from "../../ndarray/tensor/strides";
-
-type Floats = Float32Array | Float64Array;
-
-/**
- * Multiplications in one group of images. It makes the setup of a product negligible, and it is
- * above the limits that decide between the kernels, so that groups round like the whole batch.
- */
-const GROUP_OPS = 2 ** 15;
-
-function floats(like: Floats, size: number): Floats {
-  return like instanceof Float32Array ? new Float32Array(size) : new Float64Array(size);
-}
-
-function read(t: Tensor): Floats {
-  return readNumbers(t, "conv") as Floats;
-}
+import { type Floats, floats, GROUP_OPS, read, sumLeading, WeightGradient } from "./_fused";
 
 /**
  * Sum `(batch, channels, height, width)` over all axes but the channels, one axis after the
  * other with rounding in between, like the gradient of a broadcast bias.
  */
 function channelSums(g: Floats, batch: number, channels: number, h: number, w: number): Floats {
-  let from = g;
+  let from = sumLeading(g, [batch]);
   let size = channels * h * w;
-  if (batch > 1) {
-    const total = new Float64Array(size);
-    for (let at = 0; at < g.length; at += size) {
-      for (let i = 0; i < size; i++) total[i] = (total[i] as number) + (g[at + i] as number);
-    }
-    from = floats(g, size);
-    from.set(total);
-  }
   for (const [n, inner] of [
     [h, w],
     [w, 1],
@@ -164,10 +140,8 @@ export function fusedConv(
       const gw = weight.requiresGrad ? floats(go, wT.size) : null;
       const rowsOut = floats(go, largest * p * outC);
       const windows = gx ? floats(go, largest * p * k) : null;
-      const each = gw ? floats(go, largest * k * outC) : null;
-      const total = gw ? new Float64Array(k * outC) : null;
+      const weightSum = gw ? new WeightGradient(go, largest, p, k, outC) : null;
       for (let g = 0; g < groups; g++) {
-        total?.fill(0);
         eachGroup((first, count) => {
           for (let i = 0; i < count; i++) {
             for (let c = 0; c < outC; c++) {
@@ -186,37 +160,11 @@ export function fusedConv(
               scatterWindows(windows, i * p * k, k, 1, gx, at, plan);
             }
           }
-          if (saved && each && total) {
-            const strides = { aSM: 1, aSK: k, bSK: outC, bSN: 1 };
-            const size = k * outC;
-            const a = Array.from({ length: count }, (_, i) => (g * batch + first + i) * p * k);
-            const b = a.map((_, i) => i * p * outC);
-            multiplyFloats(
-              saved,
-              a,
-              rowsOut,
-              b,
-              strides,
-              each.subarray(0, count * size),
-              k,
-              p,
-              outC
-            );
-            for (let at = 0; at < count * size; at += size) {
-              for (let i = 0; i < size; i++) {
-                total[i] = (total[i] as number) + (each[at + i] as number);
-              }
-            }
+          if (saved && weightSum) {
+            weightSum.add(saved, (g * batch + first) * p * k, rowsOut, 0, count);
           }
         });
-        if (gw && each && total) {
-          // A sum of several values never is -0, a single one can be.
-          const sums = batch * groups > 1 ? total : each;
-          for (let c = 0; c < outC; c++) {
-            const row = (g * outC + c) * k;
-            for (let i = 0; i < k; i++) gw[row + i] = sums[i * outC + c] as number;
-          }
-        }
+        if (gw) weightSum?.finish(gw, g * outC * k, batch * groups === 1);
       }
       if (gx) __accumulateNew(input, wrap(gx, xT.shape));
       if (gw) __accumulateNew(weight, wrap(gw, wT.shape));

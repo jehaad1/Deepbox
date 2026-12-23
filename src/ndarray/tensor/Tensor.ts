@@ -88,7 +88,7 @@ import {
 } from "../ops/reduction";
 import { argsort as argsortOp, sort as sortOp } from "../ops/sorting";
 import { cos as cosOp, sin as sinOp, tanh as tanhOp, tan as tanOp } from "../ops/trigonometry";
-import { clone as cloneOp, flip as flipOp } from "../ops/utils";
+import { clone as cloneOp, copyTyped, flip as flipOp } from "../ops/utils";
 import { roundToBFloat16, roundToFloat16 } from "./float16";
 import { gather as gatherOp } from "./indexing";
 import { transpose as transposeOp } from "./shape";
@@ -1020,32 +1020,8 @@ export class Tensor<S extends Shape = Shape, D extends DType = DType> implements
           newSize
         );
       }
-      const offsets = stridedOffsets(this.shape, this.strides, this.offset);
-      const data = this.data;
-      if (data instanceof BigInt64Array) {
-        const out = new BigInt64Array(this.size);
-        for (let i = 0; i < this.size; i++) {
-          out[i] = data[offsets[i] as number] ?? 0n;
-        }
-        return new Tensor<S2, D>(
-          out as TensorData<D>,
-          null,
-          newShape,
-          this.dtype,
-          this.device,
-          computeStrides(newShape),
-          0,
-          newSize
-        );
-      }
-      const Ctor = dtypeToTypedArrayCtor(this.dtype);
-      const out = new Ctor(this.size);
-      if (!(out instanceof BigInt64Array)) {
-        const numData = data as Exclude<TypedArray, BigInt64Array>;
-        for (let i = 0; i < this.size; i++) {
-          out[i] = numData[offsets[i] as number] ?? 0;
-        }
-      }
+      const out = new (dtypeToTypedArrayCtor(this.dtype))(this.size);
+      copyTyped(this.data, out, this.shape, this.strides, this.offset);
       return new Tensor<S2, D>(
         out as TensorData<D>,
         null,

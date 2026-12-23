@@ -17,6 +17,7 @@ import { readNumbers } from "../../ndarray/ops/_internal";
 import { Tensor } from "../../ndarray/tensor/Tensor";
 import { ModuleList } from "../containers/ModuleList";
 import { Module } from "../module/Module";
+import { fusedProjection } from "./_fused";
 import { allPlain, type LayerDType, resolveLayerDtype, settle } from "./_shared";
 import { Dropout } from "./dropout";
 import { Linear } from "./linear";
@@ -235,6 +236,14 @@ function copyModuleState<T extends Module>(source: Module, target: T): T {
   }
   target.train(source.training);
   return target;
+}
+
+/** `x @ weight^T + bias` for `x` of shape `(batch, length, features)`. */
+function project(x: GradTensor, weight: GradTensor, bias: GradTensor | undefined): GradTensor {
+  const fused = fusedProjection(x, weight, bias);
+  if (fused) return fused;
+  const out = x.matmul(weight.transpose());
+  return bias ? out.add(bias) : out;
 }
 
 /**
@@ -562,14 +571,9 @@ export class MultiheadAttention extends Module {
     // Linear projections
     // Q * WQ^T + bQ
     // (B, L, E) @ (E, E) -> (B, L, E)
-    let Q = q.matmul(this.wQ.transpose());
-    if (this.bQ) Q = Q.add(this.bQ);
-
-    let K = k.matmul(this.wK.transpose());
-    if (this.bK) K = K.add(this.bK);
-
-    let V = v.matmul(this.wV.transpose());
-    if (this.bV) V = V.add(this.bV);
+    let Q = project(q, this.wQ, this.bQ);
+    let K = project(k, this.wK, this.bK);
+    let V = project(v, this.wV, this.bV);
 
     // Split heads
     // (B, L, E) -> (B, L, H, D) -> (B, H, L, D)
@@ -615,8 +619,7 @@ export class MultiheadAttention extends Module {
       .reshape([batchSize, seqLenQ, this.embedDim]);
 
     // Output projection
-    let output = contextReshaped.matmul(this.wO.transpose());
-    if (this.bO) output = output.add(this.bO);
+    let output = project(contextReshaped, this.wO, this.bO);
 
     // If input was 2D, squeeze back
     const unbatched = query.ndim === 2;

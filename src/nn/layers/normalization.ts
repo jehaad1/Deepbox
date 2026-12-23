@@ -38,6 +38,7 @@ import { readNumbers } from "../../ndarray/ops/_internal";
 import { isContiguous } from "../../ndarray/tensor/strides";
 import { Tensor as TensorClass } from "../../ndarray/tensor/Tensor";
 import { Module } from "../module/Module";
+import { fusedNorm } from "./_fused";
 import { allPlain, settle } from "./_shared";
 
 type FloatDType = "float32" | "float64";
@@ -130,6 +131,18 @@ function materialize(input: GradTensor, dtype: FloatDType): GradTensor {
     return input;
   }
   return input.mul(GradTensor.scalar(1, { dtype }));
+}
+
+/** `(x - mean) / sqrt(variance + eps)` over the last axis. */
+function normalizeLast(x: GradTensor, eps: number, dtype: FloatDType): GradTensor {
+  // Keep dims on the mean to facilitate broadcasting (..., 1)
+  const mean = x.mean(-1, true);
+  // Biased variance (population, ddof=0) is used for normalization, matching PyTorch.
+  // varianceGrad reduces the axis without keepdims, so reshape it back to the
+  // kept-dims shape of `mean` for broadcasting.
+  const variance = varianceGrad(x, -1, 0).reshape(mean.shape);
+  const denom = variance.add(GradTensor.scalar(eps, { dtype })).sqrt();
+  return x.sub(mean).div(denom);
 }
 
 /**
@@ -497,24 +510,15 @@ export class LayerNorm extends Module {
     const normShape = this.normalizedShape;
     const suffixStart = matchTrailingShape(inputShape, normShape);
 
-    // Reshape input to (..., Product(normShape)) and reduce over the last dimension.
     const outerDims = inputShape.slice(0, suffixStart);
     const normSize = normShape.reduce((a, b) => a * b, 1);
+    const fused = fusedNorm(workingInput, outerDims, normSize, this.eps, this.gamma, this.beta);
+    if (fused) return fused;
+
+    // Reshape input to (..., Product(normShape)) and reduce over the last dimension.
     const inputReshaped = workingInput.reshape([...outerDims, normSize]);
 
-    // Keep dims on the mean to facilitate broadcasting (..., 1)
-    const mean = inputReshaped.mean(-1, true);
-    // Biased variance (population, ddof=0) is used for normalization, matching PyTorch.
-    // varianceGrad reduces the axis without keepdims, so reshape it back to the
-    // kept-dims shape of `mean` for broadcasting.
-    const varVal = varianceGrad(inputReshaped, -1, 0);
-    const varReshaped = varVal.reshape(mean.shape);
-
-    const epsTensor = GradTensor.scalar(this.eps, { dtype });
-    const denom = varReshaped.add(epsTensor).sqrt();
-    const normalizedReshaped = inputReshaped.sub(mean).div(denom);
-
-    let out = normalizedReshaped.reshape(inputShape);
+    let out = normalizeLast(inputReshaped, this.eps, dtype).reshape(inputShape);
 
     // gamma/beta have shape normShape, which matches the trailing dims of the input.
     if (this.gamma) {
@@ -651,13 +655,9 @@ export class GroupNorm extends Module {
     const groupShape = [batch, this.numGroups, channelsPerGroup * spatialSize];
 
     const reshaped = input.reshape(groupShape);
-    const mean = reshaped.mean(-1, true);
-    const varVal = varianceGrad(reshaped, -1, 0);
-    const varReshaped = varVal.reshape(mean.shape);
-
-    const epsTensor = GradTensor.scalar(this.eps, { dtype });
-    const denom = varReshaped.add(epsTensor).sqrt();
-    const normalized = reshaped.sub(mean).div(denom);
+    const normalized =
+      fusedNorm(reshaped, groupShape.slice(0, 2), channelsPerGroup * spatialSize, this.eps) ??
+      normalizeLast(reshaped, this.eps, dtype);
 
     let out = normalized.reshape(input.shape);
 

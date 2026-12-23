@@ -202,7 +202,7 @@ function strideCopy<V>(
 }
 
 /** {@link strideCopy} for buffers whose element type is only known at runtime. */
-function copyTyped(
+export function copyTyped(
   src: TypedArray,
   out: TypedArray,
   shape: readonly number[],
