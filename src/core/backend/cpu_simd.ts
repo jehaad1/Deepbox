@@ -123,6 +123,8 @@ interface SimdExports {
   sinh_f32: UnFn;
   cosh_f32: UnFn;
   exp2_f32: UnFn;
+  sign_f32: UnFn;
+  cbrt_f32: UnFn;
   atan2_f32: (y: number, x: number, out: number, n: number, yStep: number, xStep: number) => void;
   where_32: WhereFn;
   where_64: WhereFn;
@@ -162,6 +164,8 @@ export type SimdUnaryF32Op =
   | "log"
   | "expm1"
   | "exp2"
+  | "sign"
+  | "cbrt"
   | "log1p"
   | "log2"
   | "log10"
@@ -259,6 +263,8 @@ function buildState(instance: WebAssembly.Instance): SimdState {
     sinh_f32: raw["sinh_f32"] as UnFn,
     cosh_f32: raw["cosh_f32"] as UnFn,
     exp2_f32: raw["exp2_f32"] as UnFn,
+    sign_f32: raw["sign_f32"] as UnFn,
+    cbrt_f32: raw["cbrt_f32"] as UnFn,
     atan2_f32: raw["atan2_f32"] as SimdExports["atan2_f32"],
     where_32: raw["where_32"] as WhereFn,
     where_64: raw["where_64"] as WhereFn,
@@ -881,17 +887,33 @@ export function simdCholeskyF64(a: Float64Array, l: Float64Array, n: number): nu
   return failRow;
 }
 
-/** Element-wise binary float32 kernel (`add`, `sub`, `mul`, `div`, `max`, `min`). */
+/** Copy `src` to `at` as often as it takes to fill `n` elements, a multiple of its length. */
+function copyRepeated<T extends Float32Array | Float64Array>(
+  view: T,
+  at: number,
+  src: T,
+  n: number
+): void {
+  view.set(src, at);
+  for (let done = src.length; done < n; done *= 2) {
+    view.copyWithin(at + done, at, at + Math.min(done, n - done));
+  }
+}
+
+/**
+ * Element-wise binary float32 kernel (`add`, `sub`, `mul`, `div`, `max`, `min`). An operand that
+ * is shorter than the other one, by a whole factor, repeats.
+ */
 export function binaryF32(op: SimdBinaryOp, a: Float32Array, b: Float32Array): Float32Array | null {
   const s = getState();
   if (s === null) return null;
-  const n = a.length;
+  const n = Math.max(a.length, b.length);
   const aPtr = 0;
   const bPtr = align16(n * 4);
   const total = bPtr + n * 4;
   if (!ensureBytes(s, total)) return null;
-  s.f32.set(a, 0);
-  s.f32.set(b, bPtr >> 2);
+  copyRepeated(s.f32, 0, a, n);
+  copyRepeated(s.f32, bPtr >> 2, b, n);
   const ex = s.exports;
   if (op === "add") ex.add_f32(aPtr, bPtr, aPtr, n);
   else if (op === "sub") ex.sub_f32(aPtr, bPtr, aPtr, n);
@@ -902,17 +924,17 @@ export function binaryF32(op: SimdBinaryOp, a: Float32Array, b: Float32Array): F
   return new Float32Array(s.f32.subarray(0, n));
 }
 
-/** Element-wise binary float64 kernel (`add`, `sub`, `mul`, `div`, `max`, `min`). */
+/** The same as {@link binaryF32}, for float64. */
 export function binaryF64(op: SimdBinaryOp, a: Float64Array, b: Float64Array): Float64Array | null {
   const s = getState();
   if (s === null) return null;
-  const n = a.length;
+  const n = Math.max(a.length, b.length);
   const aPtr = 0;
   const bPtr = align16(n * 8);
   const total = bPtr + n * 8;
   if (!ensureBytes(s, total)) return null;
-  s.f64.set(a, 0);
-  s.f64.set(b, bPtr >> 3);
+  copyRepeated(s.f64, 0, a, n);
+  copyRepeated(s.f64, bPtr >> 3, b, n);
   const ex = s.exports;
   if (op === "add") ex.add_f64(aPtr, bPtr, aPtr, n);
   else if (op === "sub") ex.sub_f64(aPtr, bPtr, aPtr, n);
@@ -981,6 +1003,12 @@ function runUnaryF32(s: SimdState, op: SimdUnaryF32Op, a: Float32Array): boolean
       break;
     case "exp2":
       ex.exp2_f32(0, 0, n);
+      break;
+    case "sign":
+      ex.sign_f32(0, 0, n);
+      break;
+    case "cbrt":
+      ex.cbrt_f32(0, 0, n);
       break;
     case "log1p":
       ex.log1p_f32(0, 0, n);

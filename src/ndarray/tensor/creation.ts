@@ -834,12 +834,16 @@ export function linspace(
   if (numericDtype === "float32" || numericDtype === "float64") {
     const Ctor = numericDtype === "float32" ? Float32Array : Float64Array;
     assertAllocatable([num], num, Ctor.BYTES_PER_ELEMENT);
-    const arr = new Ctor(num);
+    const div = endpoint ? num - 1 : num;
+    const delta = stop - start;
+    const step = div > 0 ? delta / div : 0;
+    const fast =
+      num >= 128 && numericDtype === "float32" && step !== 0 ? arangeF32(num, start, step) : null;
+    const arr = fast ?? new Ctor(num);
     if (num > 0) {
-      const div = endpoint ? num - 1 : num;
-      const delta = stop - start;
-      const step = div > 0 ? delta / div : 0;
-      if (div <= 0) {
+      if (fast !== null) {
+        // Handled by WASM SIMD
+      } else if (div <= 0) {
         arr.fill(start);
       } else if (step === 0) {
         for (let i = 0; i < num; i++) arr[i] = (i / div) * delta + start;

@@ -204,122 +204,51 @@ function stridedBinaryNumeric(
   });
 }
 
+/** Whether repeating a dense tensor of shape `small` broadcasts it to `shape`. */
+function repeatsTo(small: Shape, shape: Shape): boolean {
+  const lead = shape.length - small.length;
+  if (lead < 0) return false;
+  // Leading dimensions of size 1 repeat the data after them.
+  let d = 0;
+  while (d < small.length && small[d] === 1) d++;
+  for (; d < small.length; d++) {
+    if (small[d] !== shape[lead + d]) return false;
+  }
+  return true;
+}
+
 /**
- * Contiguous last-axis 1-D broadcast fast path: `(..., C) op (C,)` (e.g., Linear bias add,
- * BatchNorm/LayerNorm scale/shift, StandardScaler). Avoids `broadcastApply` per-element closures.
+ * Dense float operands of which one repeats as a whole: a scalar, or `(..., C) op (C,)` as in a
+ * bias, a scale or a normalization. Avoids the closure per element of `broadcastApply`.
  */
-function broadcastLastAxisFloat(
+function repeatedBinaryFloat(
   op: "add" | "sub" | "mul" | "div",
   a: Tensor,
   b: Tensor
 ): Tensor | null {
   const dtype = a.dtype;
-  if (dtype !== "float32" && dtype !== "float64") return null;
-  if (a.size === 0 || b.size === 0) return null;
-  let main = a;
-  let vec = b;
-  let swapped = false;
-  if (a.ndim >= 2 && b.ndim === 1 && a.shape[a.ndim - 1] === b.shape[0]) {
-    // main = a, vec = b
-  } else if (
-    (op === "add" || op === "mul") &&
-    b.ndim >= 2 &&
-    a.ndim === 1 &&
-    b.shape[b.ndim - 1] === a.shape[0]
-  ) {
-    main = b;
-    vec = a;
-    swapped = true;
-  } else {
-    return null;
-  }
-  if (!isContiguous(main.shape, main.strides) || !isContiguous(vec.shape, vec.strides)) {
-    return null;
-  }
-  const cols = vec.shape[0] as number;
+  if ((dtype !== "float32" && dtype !== "float64") || a.size === 0 || b.size === 0) return null;
+  const aRepeats = repeatsTo(a.shape, b.shape);
+  if (!aRepeats && !repeatsTo(b.shape, a.shape)) return null;
+  if (!isContiguous(a.shape, a.strides) || !isContiguous(b.shape, b.strides)) return null;
+  const main = aRepeats ? b : a;
   const size = main.size;
-  const rows = size / cols;
-  const mOff = main.offset;
-  const vOff = vec.offset;
-  const mData = main.data;
-  const vData = vec.data;
-  if (dtype === "float32" && mData instanceof Float32Array && vData instanceof Float32Array) {
-    const out = new Float32Array(size);
-    if (op === "add") {
-      for (let r = 0; r < rows; r++) {
-        const base = r * cols;
-        const mBase = mOff + base;
-        for (let c = 0; c < cols; c++)
-          out[base + c] = (mData[mBase + c] as number) + (vData[vOff + c] as number);
-      }
-    } else if (op === "sub") {
-      for (let r = 0; r < rows; r++) {
-        const base = r * cols;
-        const mBase = mOff + base;
-        for (let c = 0; c < cols; c++)
-          out[base + c] = (mData[mBase + c] as number) - (vData[vOff + c] as number);
-      }
-    } else if (op === "mul") {
-      for (let r = 0; r < rows; r++) {
-        const base = r * cols;
-        const mBase = mOff + base;
-        for (let c = 0; c < cols; c++)
-          out[base + c] = (mData[mBase + c] as number) * (vData[vOff + c] as number);
-      }
-    } else {
-      for (let r = 0; r < rows; r++) {
-        const base = r * cols;
-        const mBase = mOff + base;
-        for (let c = 0; c < cols; c++)
-          out[base + c] = (mData[mBase + c] as number) / (vData[vOff + c] as number);
-      }
+  const aArr = denseArray(a);
+  const bArr = denseArray(b);
+  let out = size >= 256 ? binaryKernel(op, aArr, bArr, 1) : null;
+  if (out === null) {
+    out = dtype === "float32" ? new Float32Array(size) : new Float64Array(size);
+    const aLen = aArr.length;
+    const bLen = bArr.length;
+    for (let i = 0, ai = 0, bi = 0; i < size; i++) {
+      const x = aArr[ai] as number;
+      const y = bArr[bi] as number;
+      out[i] = op === "add" ? x + y : op === "sub" ? x - y : op === "mul" ? x * y : x / y;
+      if (++ai === aLen) ai = 0;
+      if (++bi === bLen) bi = 0;
     }
-    return Tensor.fromTypedArray({
-      data: out,
-      shape: main.shape,
-      dtype: "float32",
-      device: swapped ? b.device : a.device,
-    });
   }
-  if (dtype === "float64" && mData instanceof Float64Array && vData instanceof Float64Array) {
-    const out = new Float64Array(size);
-    if (op === "add") {
-      for (let r = 0; r < rows; r++) {
-        const base = r * cols;
-        const mBase = mOff + base;
-        for (let c = 0; c < cols; c++)
-          out[base + c] = (mData[mBase + c] as number) + (vData[vOff + c] as number);
-      }
-    } else if (op === "sub") {
-      for (let r = 0; r < rows; r++) {
-        const base = r * cols;
-        const mBase = mOff + base;
-        for (let c = 0; c < cols; c++)
-          out[base + c] = (mData[mBase + c] as number) - (vData[vOff + c] as number);
-      }
-    } else if (op === "mul") {
-      for (let r = 0; r < rows; r++) {
-        const base = r * cols;
-        const mBase = mOff + base;
-        for (let c = 0; c < cols; c++)
-          out[base + c] = (mData[mBase + c] as number) * (vData[vOff + c] as number);
-      }
-    } else {
-      for (let r = 0; r < rows; r++) {
-        const base = r * cols;
-        const mBase = mOff + base;
-        for (let c = 0; c < cols; c++)
-          out[base + c] = (mData[mBase + c] as number) / (vData[vOff + c] as number);
-      }
-    }
-    return Tensor.fromTypedArray({
-      data: out,
-      shape: main.shape,
-      dtype: "float64",
-      device: swapped ? b.device : a.device,
-    });
-  }
-  return null;
+  return Tensor.fromTypedArray({ data: out, shape: main.shape, dtype, device: main.device });
 }
 
 /**
@@ -354,7 +283,8 @@ function mapBinaryNumbers(
   if (sameDenseLayout(a, b)) {
     const aArr = denseArray(a);
     const bArr = denseArray(b);
-    for (let i = 0; i < out.length; i++) {
+    const size = a.size;
+    for (let i = 0; i < size; i++) {
       out[i] = f(aArr[i] as number, bArr[i] as number);
     }
     return result;
@@ -502,6 +432,41 @@ function modFloat(a: number, b: number): number {
   return b < 0 !== m < 0 ? m + b : m;
 }
 
+/**
+ * {@link modFloat} for float32 values. The product of a 24-bit divisor and a quotient below 2^29
+ * is exact in float64, and so is the remainder, which saves the slow `%`. A remainder of zero or
+ * with the wrong sign means that the quotient was rounded to an integer; those take the slow way.
+ */
+function modFloat32(a: number, b: number): number {
+  const q = Math.floor(a / b);
+  if (Math.abs(q) < 536870912 && Math.abs(b) < Number.POSITIVE_INFINITY) {
+    const m = a - q * b;
+    if (m !== 0 && m < 0 === b < 0) return m;
+  }
+  return modFloat(a, b);
+}
+
+/** {@link floorDivFloat32} or {@link modFloat32} of dense operands, with direct calls. */
+function denseDivMod(
+  a: Tensor,
+  b: Tensor,
+  f: typeof floorDivFloat32 | typeof modFloat32
+): Tensor | null {
+  if (!sameDenseLayout(a, b)) return null;
+  const x = denseArray(a);
+  const y = denseArray(b);
+  if (!(x instanceof Float32Array && y instanceof Float32Array)) return null;
+  const size = x.length;
+  const out = new Float32Array(size);
+  if (f === modFloat32) {
+    for (let i = 0; i < size; i++) out[i] = modFloat32(x[i] as number, y[i] as number);
+  } else {
+    for (let i = 0; i < size; i++) out[i] = floorDivFloat32(x[i] as number, y[i] as number);
+  }
+  const dtype = a.dtype as NumericDType;
+  return Tensor.fromTypedArray({ data: out, shape: a.shape, dtype, device: a.device });
+}
+
 /** Integer floor division; division by zero yields 0 like NumPy. */
 function floorDivInt(a: number, b: number): number {
   return b === 0 ? 0 : Math.floor(a / b);
@@ -579,14 +544,20 @@ function addCore(a0: Tensor, b0: Tensor): Tensor {
   if (sameDenseLayout(a, b)) {
     const aArr = denseArray(a);
     const bArr = denseArray(b);
+    const size = a.size;
     const fast = binaryKernel("add", aArr, bArr, 256);
-    const out = fast ?? new (dtypeToTypedArrayCtor(a.dtype))(a.size);
+    const out = fast ?? new (dtypeToTypedArrayCtor(a.dtype))(size);
     if (isBool) {
-      for (let i = 0; i < out.length; i++) {
+      for (let i = 0; i < size; i++) {
         out[i] = (aArr[i] as number) !== 0 || (bArr[i] as number) !== 0 ? 1 : 0;
       }
+    } else if (a.dtype === "int32") {
+      // A loop of its own, which only ever sees one kind of array.
+      for (let i = 0; i < size; i++) {
+        out[i] = (aArr[i] as number) + (bArr[i] as number);
+      }
     } else if (fast === null) {
-      for (let i = 0; i < out.length; i++) {
+      for (let i = 0; i < size; i++) {
         out[i] = (aArr[i] as number) + (bArr[i] as number);
       }
     }
@@ -601,7 +572,7 @@ function addCore(a0: Tensor, b0: Tensor): Tensor {
   if (!isBool) {
     const strided = stridedBinaryNumeric("add", a, b);
     if (strided) return strided;
-    const bcast = broadcastLastAxisFloat("add", a, b);
+    const bcast = repeatedBinaryFloat("add", a, b);
     if (bcast) return bcast;
   }
 
@@ -690,10 +661,16 @@ function subCore(a0: Tensor, b0: Tensor): Tensor {
   if (sameDenseLayout(a, b)) {
     const aArr = denseArray(a);
     const bArr = denseArray(b);
+    const size = a.size;
     const fast = binaryKernel("sub", aArr, bArr, 256);
-    const out = fast ?? new (dtypeToTypedArrayCtor(a.dtype))(a.size);
-    if (fast === null) {
-      for (let i = 0; i < out.length; i++) {
+    const out = fast ?? new (dtypeToTypedArrayCtor(a.dtype))(size);
+    if (a.dtype === "int32") {
+      // A loop of its own, which only ever sees one kind of array.
+      for (let i = 0; i < size; i++) {
+        out[i] = (aArr[i] as number) - (bArr[i] as number);
+      }
+    } else if (fast === null) {
+      for (let i = 0; i < size; i++) {
         out[i] = (aArr[i] as number) - (bArr[i] as number);
       }
     }
@@ -707,7 +684,7 @@ function subCore(a0: Tensor, b0: Tensor): Tensor {
 
   const strided = stridedBinaryNumeric("sub", a, b);
   if (strided) return strided;
-  const bcast = broadcastLastAxisFloat("sub", a, b);
+  const bcast = repeatedBinaryFloat("sub", a, b);
   if (bcast) return bcast;
 
   const outShape = getOutShape(a, b);
@@ -783,14 +760,15 @@ function mulCore(a0: Tensor, b0: Tensor): Tensor {
   if (sameDenseLayout(a, b)) {
     const aArr = denseArray(a);
     const bArr = denseArray(b);
+    const size = a.size;
     const fast = binaryKernel("mul", aArr, bArr, 256);
-    const out = fast ?? new (dtypeToTypedArrayCtor(a.dtype))(a.size);
+    const out = fast ?? new (dtypeToTypedArrayCtor(a.dtype))(size);
     if (int32) {
-      for (let i = 0; i < out.length; i++) {
+      for (let i = 0; i < size; i++) {
         out[i] = Math.imul(aArr[i] as number, bArr[i] as number);
       }
     } else if (fast === null) {
-      for (let i = 0; i < out.length; i++) {
+      for (let i = 0; i < size; i++) {
         out[i] = (aArr[i] as number) * (bArr[i] as number);
       }
     }
@@ -804,7 +782,7 @@ function mulCore(a0: Tensor, b0: Tensor): Tensor {
 
   const strided = stridedBinaryNumeric("mul", a, b);
   if (strided) return strided;
-  const bcast = broadcastLastAxisFloat("mul", a, b);
+  const bcast = repeatedBinaryFloat("mul", a, b);
   if (bcast) return bcast;
 
   const outShape = getOutShape(a, b);
@@ -886,10 +864,11 @@ function divCore(a0: Tensor, b0: Tensor): Tensor {
   if (outDtype === a.dtype && sameDenseLayout(a, b)) {
     const aArr = denseArray(a);
     const bArr = denseArray(b);
+    const size = a.size;
     const fast = binaryKernel("div", aArr, bArr, 256);
-    const out = fast ?? new (dtypeToTypedArrayCtor(outDtype))(a.size);
+    const out = fast ?? new (dtypeToTypedArrayCtor(outDtype))(size);
     if (fast === null) {
-      for (let i = 0; i < out.length; i++) {
+      for (let i = 0; i < size; i++) {
         out[i] = (aArr[i] as number) / (bArr[i] as number);
       }
     }
@@ -903,7 +882,7 @@ function divCore(a0: Tensor, b0: Tensor): Tensor {
 
   const strided = stridedBinaryNumeric("div", a, b);
   if (strided) return strided;
-  const bcast = broadcastLastAxisFloat("div", a, b);
+  const bcast = repeatedBinaryFloat("div", a, b);
   if (bcast) return bcast;
 
   return mapBinaryNumbers(
@@ -956,9 +935,12 @@ function scalarArithmetic(t: Tensor, s: number, op: "add" | "mul", name: string)
   if (isFloatDType(dtype)) {
     const sv = dtype === "float64" ? s : Math.fround(s);
     const src = readNumbers(t, name);
-    const Ctor = dtypeToTypedArrayCtor(dtype);
-    const out = new Ctor(size) as Float32Array | Float64Array;
-    if (op === "add") {
+    const Ctor = dtypeToTypedArrayCtor(dtype) as typeof Float32Array | typeof Float64Array;
+    const fast = size >= 768 ? binaryKernel(op, src, Ctor.of(sv), 1) : null;
+    const out = fast ?? new Ctor(size);
+    if (fast !== null) {
+      // Handled by WASM SIMD
+    } else if (op === "add") {
       for (let i = 0; i < size; i++) out[i] = (src[i] as number) + sv;
     } else {
       for (let i = 0; i < size; i++) out[i] = (src[i] as number) * sv;
@@ -1105,9 +1087,11 @@ function floorDivCore(a0: Tensor, b0: Tensor): Tensor {
 
   const outShape = getOutShape(a, b);
   if (a.dtype === "int64") return mapBinaryBigInt(a, b, outShape, floorDivBigInt);
-  const kernel =
-    a.dtype === "float64" ? floorDivFloat : isFloatDType(a.dtype) ? floorDivFloat32 : floorDivInt;
-  return mapBinaryNumbers(a, b, outShape, a.dtype, kernel);
+  if (a.dtype === "float64") return mapBinaryNumbers(a, b, outShape, a.dtype, floorDivFloat);
+  if (!isFloatDType(a.dtype)) return mapBinaryNumbers(a, b, outShape, a.dtype, floorDivInt);
+  return (
+    denseDivMod(a, b, floorDivFloat32) ?? mapBinaryNumbers(a, b, outShape, a.dtype, floorDivFloat32)
+  );
 }
 
 /**
@@ -1146,7 +1130,9 @@ function modCore(a0: Tensor, b0: Tensor): Tensor {
 
   const outShape = getOutShape(a, b);
   if (a.dtype === "int64") return mapBinaryBigInt(a, b, outShape, modBigInt);
-  return mapBinaryNumbers(a, b, outShape, a.dtype, isFloatDType(a.dtype) ? modFloat : modInt);
+  if (a.dtype === "float64") return mapBinaryNumbers(a, b, outShape, a.dtype, modFloat);
+  if (!isFloatDType(a.dtype)) return mapBinaryNumbers(a, b, outShape, a.dtype, modInt);
+  return denseDivMod(a, b, modFloat32) ?? mapBinaryNumbers(a, b, outShape, a.dtype, modFloat32);
 }
 
 /**
@@ -1342,9 +1328,10 @@ export function neg(t: Tensor): Tensor {
   }
 
   const src = readNumbers(t, "neg");
-  const fast = src.length >= 256 ? unaryKernel("neg", src, toFloatDType(t.dtype)) : null;
-  const out = fast ?? new (dtypeToTypedArrayCtor(t.dtype))(t.size);
-  if (fast === null) for (let i = 0; i < out.length; i++) out[i] = -(src[i] as number);
+  const size = t.size;
+  const fast = size >= 256 ? unaryKernel("neg", src, toFloatDType(t.dtype)) : null;
+  const out = fast ?? new (dtypeToTypedArrayCtor(t.dtype))(size);
+  if (fast === null) for (let i = 0; i < size; i++) out[i] = -(src[i] as number);
 
   return Tensor.fromTypedArray({
     data: out,
@@ -1395,9 +1382,10 @@ export function abs(t: Tensor): Tensor {
   }
 
   const src = readNumbers(t, "abs");
-  const fast = src.length >= 256 ? unaryKernel("abs", src, toFloatDType(t.dtype)) : null;
-  const out = fast ?? new (dtypeToTypedArrayCtor(t.dtype))(t.size);
-  if (fast === null) for (let i = 0; i < out.length; i++) out[i] = Math.abs(src[i] as number);
+  const size = t.size;
+  const fast = size >= 256 ? unaryKernel("abs", src, toFloatDType(t.dtype)) : null;
+  const out = fast ?? new (dtypeToTypedArrayCtor(t.dtype))(size);
+  if (fast === null) for (let i = 0; i < size; i++) out[i] = Math.abs(src[i] as number);
 
   return Tensor.fromTypedArray({
     data: out,
@@ -1433,6 +1421,18 @@ export function sign(t: Tensor): Tensor {
   if (t.device !== "cpu") {
     const onDevice = dispatchUnary("sign", t);
     if (onDevice) return onDevice;
+  }
+
+  if (t.size >= 128 && t.data instanceof Float32Array) {
+    const fast = unaryF32("sign", readNumbers(t, "sign") as Float32Array);
+    if (fast !== null) {
+      return Tensor.fromTypedArray({
+        data: fast,
+        shape: t.shape,
+        dtype: t.dtype,
+        device: t.device,
+      });
+    }
   }
 
   const Ctor = dtypeToTypedArrayCtor(t.dtype);
@@ -1545,10 +1545,11 @@ export function maximum(a0: Tensor, b0: Tensor): Tensor {
   if (sameDenseLayout(a, b)) {
     const aArr = denseArray(a);
     const bArr = denseArray(b);
-    const fast = binaryKernel("max", aArr, bArr, 1024);
-    const fpOut = fast ?? new (dtypeToTypedArrayCtor(a.dtype))(a.size);
+    const size = a.size;
+    const fast = binaryKernel("max", aArr, bArr, 256);
+    const fpOut = fast ?? new (dtypeToTypedArrayCtor(a.dtype))(size);
     if (fast === null) {
-      for (let i = 0; i < fpOut.length; i++) {
+      for (let i = 0; i < size; i++) {
         fpOut[i] = Math.max(aArr[i] as number, bArr[i] as number);
       }
     }
@@ -1603,10 +1604,11 @@ export function minimum(a0: Tensor, b0: Tensor): Tensor {
   if (sameDenseLayout(a, b)) {
     const aArr = denseArray(a);
     const bArr = denseArray(b);
-    const fast = binaryKernel("min", aArr, bArr, 1024);
-    const fpOut = fast ?? new (dtypeToTypedArrayCtor(a.dtype))(a.size);
+    const size = a.size;
+    const fast = binaryKernel("min", aArr, bArr, 256);
+    const fpOut = fast ?? new (dtypeToTypedArrayCtor(a.dtype))(size);
     if (fast === null) {
-      for (let i = 0; i < fpOut.length; i++) {
+      for (let i = 0; i < size; i++) {
         fpOut[i] = Math.min(aArr[i] as number, bArr[i] as number);
       }
     }
@@ -1717,7 +1719,7 @@ function clipCore(t: Tensor, min?: number, max?: number): Tensor {
     const l = lo ?? Number.NEGATIVE_INFINITY;
     const h = hi ?? Number.POSITIVE_INFINITY;
     const fast =
-      size >= 1024 &&
+      size >= 256 &&
       src instanceof Float32Array &&
       (lo === undefined || Number.isNaN(lo) || Math.abs(lo) <= 3.4e38) &&
       (hi === undefined || Number.isNaN(hi) || Math.abs(hi) <= 3.4e38)

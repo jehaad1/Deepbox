@@ -318,6 +318,8 @@ export function cbrt(t: Tensor): Tensor {
   const src = readNumbers(t, "cbrt");
   const n = t.size;
   const dtype = toFloatDType(t.dtype);
+  const fast = n >= 128 && src instanceof Float32Array ? unaryF32("cbrt", src) : null;
+  if (fast !== null) return floatResult(fast, t.shape, dtype, t.device);
   const out = allocFloat(dtype, n);
   for (let i = 0; i < n; i++) {
     const x = src[i] as number;

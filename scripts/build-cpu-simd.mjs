@@ -499,6 +499,75 @@ const wholeVectors = (body) => `(loop $l
       ${body}
       (br_if $l (i32.gt_s (local.tee $n (i32.sub (local.get $n) (i32.const 4))) (i32.const 0))))`;
 
+/** sign_f32(a, out, n): 1 or -1 with the sign of a, 0 for a zero of either sign, NaN for NaN. */
+function signF32() {
+  return `(func (export "sign_f32") (param $a i32) (param $out i32) (param $n i32)
+    ${declare(["x", "one", "zero", "signBit"])}
+    ${init({ one: f4("1"), zero: f4("0"), ...SIGN_BIT })}
+    ${wholeVectors(`${set("x", `(v128.load ${get("a")})`)}
+      (v128.store ${get("out")} (v128.bitselect
+        ${orSign(get("one"), "x")}
+        ${add(get("x"), get("zero"))}
+        (f32x4.gt (f32x4.abs ${get("x")}) ${get("zero")})))
+      ${step("a", 16)} ${step("out", 16)}`)}
+  )`;
+}
+
+/**
+ * cbrt_f32(a, out, n): the algorithm of FreeBSD's cbrt in float64, which V8 uses for Math.cbrt, so
+ * the results have the same bits there. A third of the exponent and leading mantissa bits gives
+ * the first estimate; a polynomial and one Newton step refine it.
+ */
+function cbrtF32() {
+  const f8 = (value) => `(f64x2.splat (f64.const ${value}))`;
+  const i8 = (value) => `(i64x2.splat (i64.const ${value}))`;
+  const [plus, minus, times, over] = ["add", "sub", "mul", "div"].map(
+    (name) => (a, b) => `(f64x2.${name} ${a} ${b})`
+  );
+  const constants = {
+    p0: f8("1.87595182427177009643"),
+    p1: f8("-1.88497979543377169875"),
+    p2: f8("1.621429720105354466140"),
+    p3: f8("-0.758397934778766047437"),
+    p4: f8("0.145996192886612446982"),
+    // Bits of 2^52: OR-ing an integer below 2^32 gives 2^52 plus that integer.
+    magic: i8("0x4330000000000000"),
+    // 2^52 - 0.5, and 2^52 + 715094163, whose low word corrects the exponent bias.
+    less: f8("4503599627370495.5"),
+    more: f8("4503600342464659"),
+    third: f8("0.3333333333333333"),
+    signBit8: i8("0x8000000000000000"),
+    half: i8("0x80000000"),
+    upper: i8("0xffffffffc0000000"),
+  };
+  const highWord = `(i64x2.shr_u (v128.andnot ${get("x")} ${get("signBit8")}) (i32.const 32))`;
+  const biased = `(f64x2.floor ${times(minus(`(v128.or ${highWord} ${get("magic")})`, get("less")), get("third"))})`;
+  const [x, t, r] = ["x", "t", "r"].map(get);
+  const low = plus(get("p0"), times(r, plus(get("p1"), times(r, get("p2")))));
+  const high = times(times(times(r, r), r), plus(get("p3"), times(r, get("p4"))));
+  const root = (source) => `${set("x", `(f64x2.promote_low_f32x4 ${source})`)}
+      ${set("t", `(v128.or (i64x2.shl ${plus(biased, get("more"))} (i32.const 32)) (v128.and ${x} ${get("signBit8")}))`)}
+      ${set("r", times(times(t, t), over(t, x)))}
+      ${set("t", times(t, plus(low, high)))}
+      ${set("t", `(v128.and (i64x2.add ${t} ${get("half")}) ${get("upper")})`)}
+      ${set("r", over(x, times(t, t)))}
+      ${set("r", over(minus(r, t), plus(plus(t, t), r)))}
+      ${set("t", `(f32x4.demote_f64x2_zero ${plus(t, times(t, r))})`)}`;
+  return `(func (export "cbrt_f32") (param $a i32) (param $out i32) (param $n i32)
+    ${declare(["v", "x", "t", "r", "low", ...Object.keys(constants)])}
+    ${init(constants)}
+    ${wholeVectors(`${set("v", `(v128.load ${get("a")})`)}
+      ${root(get("v"))}
+      ${set("low", t)}
+      ${root(`(i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 ${get("v")} ${get("v")})`)}
+      ${set("t", `(i8x16.shuffle 0 1 2 3 4 5 6 7 16 17 18 19 20 21 22 23 ${get("low")} ${t})`)}
+      ${set("x", `(f32x4.abs ${get("v")})`)}
+      (v128.store ${get("out")} (v128.bitselect ${t} ${add(get("v"), get("v"))}
+        (v128.and (f32x4.gt ${x} ${f4("0")}) (f32x4.lt ${x} ${f4("inf")}))))
+      ${step("a", 16)} ${step("out", 16)}`)}
+  )`;
+}
+
 /**
  * exp2_f32(a, out, n): 2^x = 2^k * 2^r with k = round(x), so r is exact and powers of two are too.
  * 2^k is applied in two halves, which rounds once when the result is subnormal and overflows to
@@ -2167,6 +2236,8 @@ ${guardedKernel({
   safe: (x) => `(call $hyp1_safe ${x} (i32.const 0))`,
 })}
 ${exp2F32()}
+${signF32()}
+${cbrtF32()}
 ${atan2F32()}
 ${where(4)}
 ${where(8)}
