@@ -1234,13 +1234,14 @@ export function logicalU8(
  * The elements of a transposed dense matrix in row-major order, or `null` for any other layout and
  * for small matrices.
  */
-export function transposeF32(
+export function transpose32(
   data: unknown,
   offset: number,
   shape: readonly number[],
   strides: readonly number[]
-): Float32Array | null {
-  if (shape.length !== 2 || strides[0] !== 1 || !(data instanceof Float32Array)) return null;
+): Float32Array | Int32Array | null {
+  if (shape.length !== 2 || strides[0] !== 1) return null;
+  if (!(data instanceof Float32Array || data instanceof Int32Array)) return null;
   const rows = shape[0] as number;
   const cols = shape[1] as number;
   const n = rows * cols;
@@ -1250,9 +1251,14 @@ export function transposeF32(
   const outPtr = align16(n * 4);
   if (!ensureBytes(s, outPtr + n * 4)) return null;
   const at = outPtr >> 2;
-  s.f32.set(data.subarray(offset, offset + n), 0);
+  // The kernel moves 32-bit lanes and never reads them as numbers.
+  const memory = data instanceof Int32Array ? new Int32Array(s.f32.buffer) : s.f32;
+  memory.set(data.subarray(offset, offset + n), 0);
   s.exports.transpose_f32(0, outPtr, rows, cols);
-  const out = new Float32Array(s.f32.subarray(at, at + n));
+  const out =
+    memory instanceof Int32Array
+      ? new Int32Array(memory.subarray(at, at + n))
+      : new Float32Array(memory.subarray(at, at + n));
   const wholeRows = rows & -4;
   const wholeCols = cols & -4;
   for (let r = 0; r < rows; r++) {

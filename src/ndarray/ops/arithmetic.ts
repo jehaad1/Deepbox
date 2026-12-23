@@ -108,18 +108,21 @@ function binaryKernel(
 }
 
 /**
- * Dense float operands of which one repeats as a whole, such as a scalar, a bias or a scale.
- * `null` for other operands, and for `max` and `min` when no WASM kernel runs.
+ * Float operands of which one repeats as a whole, such as a scalar, a bias or a scale, and
+ * strided operands of equal shape. `null` for other operands, and for `max` and `min` when no WASM kernel runs.
  */
 function repeatedBinaryFloat(op: SimdBinaryOp, a: Tensor, b: Tensor): Tensor | null {
   const dtype = a.dtype;
   if (dtype === "string" || !isFloatDType(dtype) || a.size === 0 || b.size === 0) return null;
   const main = a.size < b.size ? b : a;
   if (!repeatsTo((main === a ? b : a).shape, main.shape)) return null;
-  if (!isContiguous(a.shape, a.strides) || !isContiguous(b.shape, b.strides)) return null;
-  const x = denseArray(a);
-  const y = denseArray(b);
   const size = main.size;
+  if (!isContiguous(a.shape, a.strides) || !isContiguous(b.shape, b.strides)) {
+    // Copying a strided float32 operand is fast, and pays off when each element is used once.
+    if (size < 256 || a.size !== b.size || !(a.data instanceof Float32Array)) return null;
+  }
+  const x = readNumericContiguous(a) as NumericTypedArray;
+  const y = readNumericContiguous(b) as NumericTypedArray;
   let data = size >= 256 ? binaryKernel(op, x, y, 1) : null;
   if (data === null) {
     if (op === "max" || op === "min") return null;
@@ -164,8 +167,9 @@ function broadcastArithmetic(
       for (let r = 0; r < rows; r++) {
         let p = i + r * iRow;
         let q = j + r * jRow;
-        for (let k = 0; k < n; k++, p += iStep, q += jStep) {
-          out[at++] = (x[p] as number) + (y[q] as number);
+        const end = at + n;
+        for (; at < end; at++, p += iStep, q += jStep) {
+          out[at] = (x[p] as number) + (y[q] as number);
         }
       }
     };
@@ -175,8 +179,9 @@ function broadcastArithmetic(
       for (let r = 0; r < rows; r++) {
         let p = i + r * iRow;
         let q = j + r * jRow;
-        for (let k = 0; k < n; k++, p += iStep, q += jStep) {
-          out[at++] = (x[p] as number) - (y[q] as number);
+        const end = at + n;
+        for (; at < end; at++, p += iStep, q += jStep) {
+          out[at] = (x[p] as number) - (y[q] as number);
         }
       }
     };
@@ -186,8 +191,9 @@ function broadcastArithmetic(
       for (let r = 0; r < rows; r++) {
         let p = i + r * iRow;
         let q = j + r * jRow;
-        for (let k = 0; k < n; k++, p += iStep, q += jStep) {
-          out[at++] = (x[p] as number) / (y[q] as number);
+        const end = at + n;
+        for (; at < end; at++, p += iStep, q += jStep) {
+          out[at] = (x[p] as number) / (y[q] as number);
         }
       }
     };
@@ -198,8 +204,9 @@ function broadcastArithmetic(
       for (let r = 0; r < rows; r++) {
         let p = i + r * iRow;
         let q = j + r * jRow;
-        for (let k = 0; k < n; k++, p += iStep, q += jStep) {
-          out[at++] = Math.imul(x[p] as number, y[q] as number);
+        const end = at + n;
+        for (; at < end; at++, p += iStep, q += jStep) {
+          out[at] = Math.imul(x[p] as number, y[q] as number);
         }
       }
     };
@@ -209,8 +216,9 @@ function broadcastArithmetic(
       for (let r = 0; r < rows; r++) {
         let p = i + r * iRow;
         let q = j + r * jRow;
-        for (let k = 0; k < n; k++, p += iStep, q += jStep) {
-          out[at++] = (x[p] as number) * (y[q] as number);
+        const end = at + n;
+        for (; at < end; at++, p += iStep, q += jStep) {
+          out[at] = (x[p] as number) * (y[q] as number);
         }
       }
     };
@@ -263,8 +271,9 @@ function mapBinaryNumbers(
     for (let r = 0; r < rows; r++) {
       let p = i + r * iRow;
       let q = j + r * jRow;
-      for (let k = 0; k < n; k++, p += iStep, q += jStep) {
-        out[at++] = f(aData[p] as number, bData[q] as number);
+      const end = at + n;
+      for (; at < end; at++, p += iStep, q += jStep) {
+        out[at] = f(aData[p] as number, bData[q] as number);
       }
     }
   });

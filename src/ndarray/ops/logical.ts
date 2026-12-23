@@ -63,8 +63,9 @@ function logicalBlock(
       for (let r = 0; r < rows; r++) {
         let p = i + r * iRow;
         let q = j + r * jRow;
-        for (let k = 0; k < n; k++, p += iStep, q += jStep) {
-          out[at++] = (x[p] as number) !== 0 && (y[q] as number) !== 0 ? 1 : 0;
+        const end = at + n;
+        for (; at < end; at++, p += iStep, q += jStep) {
+          out[at] = (x[p] as number) !== 0 && (y[q] as number) !== 0 ? 1 : 0;
         }
       }
     };
@@ -75,8 +76,9 @@ function logicalBlock(
       for (let r = 0; r < rows; r++) {
         let p = i + r * iRow;
         let q = j + r * jRow;
-        for (let k = 0; k < n; k++, p += iStep, q += jStep) {
-          out[at++] = (x[p] as number) !== 0 || (y[q] as number) !== 0 ? 1 : 0;
+        const end = at + n;
+        for (; at < end; at++, p += iStep, q += jStep) {
+          out[at] = (x[p] as number) !== 0 || (y[q] as number) !== 0 ? 1 : 0;
         }
       }
     };
@@ -86,11 +88,38 @@ function logicalBlock(
     for (let r = 0; r < rows; r++) {
       let p = i + r * iRow;
       let q = j + r * jRow;
-      for (let k = 0; k < n; k++, p += iStep, q += jStep) {
-        out[at++] = ((x[p] as number) !== 0) !== ((y[q] as number) !== 0) ? 1 : 0;
+      const end = at + n;
+      for (; at < end; at++, p += iStep, q += jStep) {
+        out[at] = ((x[p] as number) !== 0) !== ((y[q] as number) !== 0) ? 1 : 0;
       }
     }
   };
+}
+
+/** Combine every number of `t` with one truth value. `out` starts as zeros. */
+function logicalWithScalar(
+  op: LogicalOp,
+  scalar: boolean,
+  t: Tensor,
+  x: Exclude<TypedArray, BigInt64Array>,
+  out: Uint8Array
+): void {
+  if (op === "and" && !scalar) return;
+  if (op === "or" && scalar) {
+    out.fill(1);
+    return;
+  }
+  // What is left is the truth value of each number, or its opposite.
+  const zero = op === "xor" && scalar ? 1 : 0;
+  const other = 1 - zero;
+  broadcastBlocks(t.shape, t, t, (rows, n, to, i, iRow, iStep) => {
+    let at = to;
+    for (let r = 0; r < rows; r++) {
+      let p = i + r * iRow;
+      const end = at + n;
+      for (; at < end; at++, p += iStep) out[at] = (x[p] as number) === 0 ? zero : other;
+    }
+  });
 }
 
 function logicalBinary(a: Tensor, b: Tensor, op: LogicalOp): Tensor {
@@ -136,7 +165,13 @@ function logicalBinary(a: Tensor, b: Tensor, op: LogicalOp): Tensor {
   const bData = requireTypedArray(b);
 
   if (!isBigIntArray(aData) && !isBigIntArray(bData)) {
-    broadcastBlocks(outShape, a, b, logicalBlock(op, aData, bData, out));
+    if (isScalar(a)) {
+      logicalWithScalar(op, (aData[a.offset] as number) !== 0, b, bData, out);
+    } else if (isScalar(b)) {
+      logicalWithScalar(op, (bData[b.offset] as number) !== 0, a, aData, out);
+    } else {
+      broadcastBlocks(outShape, a, b, logicalBlock(op, aData, bData, out));
+    }
     return result;
   }
 

@@ -398,6 +398,23 @@ describe("where over every kind of broadcasting", () => {
     expect(flip(a).shape).not.toBe(a.shape);
   });
 
+  it("combines numbers with a scalar truth value on either side", () => {
+    const values = [0, -0, 1, -3, Number.NaN, 0.5];
+    const x = tensor(values, { dtype: "float64" });
+    const truth = values.map((v) => v !== 0);
+    const bits = (list: readonly boolean[]): number[] => list.map(Number);
+    for (const s of [0, -0, 2, Number.NaN]) {
+      const scalar = tensor(s, { dtype: "float64" });
+      const on = s !== 0;
+      for (const swap of [false, true]) {
+        const [a, b] = swap ? [scalar, x] : [x, scalar];
+        expect(elements(logicalAnd(a, b))).toEqual(bits(truth.map((t) => t && on)));
+        expect(elements(logicalOr(a, b))).toEqual(bits(truth.map((t) => t || on)));
+        expect(elements(logicalXor(a, b))).toEqual(bits(truth.map((t) => t !== on)));
+      }
+    }
+  });
+
   it("calls a value that is not a tensor unequal", () => {
     const other: unknown = [1, 2];
     expect(arrayEqual(tensor([1, 2]), other as Tensor)).toBe(false);

@@ -292,8 +292,9 @@ function runComparison(a: Tensor, b: Tensor, op: CompareOp): Tensor {
         for (let r = 0; r < rows; r++) {
           let p = i + r * iRow;
           let q = j + r * jRow;
-          for (let k = 0; k < n; k++, p += iStep, q += jStep) {
-            out[at++] = (aData[p] as number) === (bData[q] as number) ? 1 : 0;
+          const end = at + n;
+          for (; at < end; at++, p += iStep, q += jStep) {
+            out[at] = (aData[p] as number) === (bData[q] as number) ? 1 : 0;
           }
         }
       };
@@ -304,8 +305,9 @@ function runComparison(a: Tensor, b: Tensor, op: CompareOp): Tensor {
         for (let r = 0; r < rows; r++) {
           let p = i + r * iRow;
           let q = j + r * jRow;
-          for (let k = 0; k < n; k++, p += iStep, q += jStep) {
-            out[at++] = (aData[p] as number) !== (bData[q] as number) ? 1 : 0;
+          const end = at + n;
+          for (; at < end; at++, p += iStep, q += jStep) {
+            out[at] = (aData[p] as number) !== (bData[q] as number) ? 1 : 0;
           }
         }
       };
@@ -316,8 +318,9 @@ function runComparison(a: Tensor, b: Tensor, op: CompareOp): Tensor {
         for (let r = 0; r < rows; r++) {
           let p = i + r * iRow;
           let q = j + r * jRow;
-          for (let k = 0; k < n; k++, p += iStep, q += jStep) {
-            out[at++] = (aData[p] as number) > (bData[q] as number) ? 1 : 0;
+          const end = at + n;
+          for (; at < end; at++, p += iStep, q += jStep) {
+            out[at] = (aData[p] as number) > (bData[q] as number) ? 1 : 0;
           }
         }
       };
@@ -328,8 +331,9 @@ function runComparison(a: Tensor, b: Tensor, op: CompareOp): Tensor {
         for (let r = 0; r < rows; r++) {
           let p = i + r * iRow;
           let q = j + r * jRow;
-          for (let k = 0; k < n; k++, p += iStep, q += jStep) {
-            out[at++] = (aData[p] as number) >= (bData[q] as number) ? 1 : 0;
+          const end = at + n;
+          for (; at < end; at++, p += iStep, q += jStep) {
+            out[at] = (aData[p] as number) >= (bData[q] as number) ? 1 : 0;
           }
         }
       };
@@ -340,8 +344,9 @@ function runComparison(a: Tensor, b: Tensor, op: CompareOp): Tensor {
         for (let r = 0; r < rows; r++) {
           let p = i + r * iRow;
           let q = j + r * jRow;
-          for (let k = 0; k < n; k++, p += iStep, q += jStep) {
-            out[at++] = (aData[p] as number) < (bData[q] as number) ? 1 : 0;
+          const end = at + n;
+          for (; at < end; at++, p += iStep, q += jStep) {
+            out[at] = (aData[p] as number) < (bData[q] as number) ? 1 : 0;
           }
         }
       };
@@ -352,8 +357,9 @@ function runComparison(a: Tensor, b: Tensor, op: CompareOp): Tensor {
         for (let r = 0; r < rows; r++) {
           let p = i + r * iRow;
           let q = j + r * jRow;
-          for (let k = 0; k < n; k++, p += iStep, q += jStep) {
-            out[at++] = (aData[p] as number) <= (bData[q] as number) ? 1 : 0;
+          const end = at + n;
+          for (; at < end; at++, p += iStep, q += jStep) {
+            out[at] = (aData[p] as number) <= (bData[q] as number) ? 1 : 0;
           }
         }
       };
@@ -572,9 +578,10 @@ export function isclose(
     for (let r = 0; r < rows; r++) {
       let p = i + r * iRow;
       let q = j + r * jRow;
-      for (let k = 0; k < n; k++, p += iStep, q += jStep) {
+      const end = at + n;
+      for (; at < end; at++, p += iStep, q += jStep) {
         const close = scalarIsClose(aData[p] as number, bData[q] as number, rtol, atol, equalNan);
-        out[at++] = close ? 1 : 0;
+        out[at] = close ? 1 : 0;
       }
     }
   });

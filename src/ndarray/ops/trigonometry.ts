@@ -315,8 +315,9 @@ export function atan2(y: Tensor, x: Tensor): Tensor {
     for (let r = 0; r < rows; r++) {
       let p = i + r * iRow;
       let q = j + r * jRow;
-      for (let k = 0; k < n; k++, p += iStep, q += jStep) {
-        out[at++] = Math.atan2(readAsNumberSafe(yData, p), readAsNumberSafe(xData, q));
+      const end = at + n;
+      for (; at < end; at++, p += iStep, q += jStep) {
+        out[at] = Math.atan2(readAsNumberSafe(yData, p), readAsNumberSafe(xData, q));
       }
     }
   });

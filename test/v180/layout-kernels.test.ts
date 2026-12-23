@@ -63,6 +63,15 @@ describe("copies of transposed matrices", () => {
     }
   });
 
+  it("int32 values whose bits read as a float32 NaN stay exact", () => {
+    const special = [0x7fa00001, -0x5fffff, 0x7f800000, -(2 ** 31), 2 ** 31 - 1, -1];
+    const x = Array.from({ length: 17 * 19 }, (_, i) => special[i % 6] as number);
+    const t = transpose(tensor(x, { dtype: "int32" }).reshape([19, 17]));
+    expect(clone(t).data).toBeInstanceOf(Int32Array);
+    expect(values(clone(t))).toEqual(want(x, 17, 19));
+    expect(values(t.reshape([17 * 19]))).toEqual(want(x, 17, 19));
+  });
+
   it("NaN and -0 keep their place", () => {
     const x = new Array<number>(400).fill(-0);
     x[21] = Number.NaN;

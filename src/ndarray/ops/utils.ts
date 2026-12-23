@@ -45,7 +45,7 @@ import {
   ShapeError,
   shapeToSize,
 } from "../../core";
-import { selectWhere, simdNanExtreme, transposeF32 } from "../../core/backend/cpu_simd";
+import { selectWhere, simdNanExtreme, transpose32 } from "../../core/backend/cpu_simd";
 import { promoteTypes } from "../../core/utils/dtype_utils";
 import { isContiguous } from "../tensor/strides";
 import { computeStrides, Tensor } from "../tensor/Tensor";
@@ -333,7 +333,7 @@ function materializeNumeric(t: Tensor): TypedArray {
   if (isContiguous(t.shape, t.strides)) {
     return data.slice(t.offset, t.offset + size);
   }
-  const transposed = transposeF32(data, t.offset, t.shape, t.strides);
+  const transposed = transpose32(data, t.offset, t.shape, t.strides);
   if (transposed !== null) return transposed;
   const out = new (dtypeToTypedArrayCtor(t.dtype))(size);
   copyTyped(data, out, t.shape, t.strides, t.offset);
@@ -643,8 +643,9 @@ export function where(condition: Tensor, x: Tensor, y: Tensor): Tensor {
             let p = i + r * iRow;
             let q = j + r * jRow;
             let m = c + r * cRow;
-            for (let k = 0; k < n; k++, p += iStep, q += jStep, m += cStep) {
-              outData[at++] =
+            const end = at + n;
+            for (; at < end; at++, p += iStep, q += jStep, m += cStep) {
+              outData[at] =
                 (condData[m] as number) !== 0 ? (xData[p] as number) : (yData[q] as number);
             }
           }
@@ -655,9 +656,10 @@ export function where(condition: Tensor, x: Tensor, y: Tensor): Tensor {
             let p = i + r * iRow;
             let q = j + r * jRow;
             let m = c + r * cRow;
-            for (let k = 0; k < n; k++, p += iStep, q += jStep, m += cStep) {
-              if (readAsNumber(condData, m) !== 0) writeElement(outData, at++, xData, p);
-              else writeElement(outData, at++, yData, q);
+            const end = at + n;
+            for (; at < end; at++, p += iStep, q += jStep, m += cStep) {
+              if (readAsNumber(condData, m) !== 0) writeElement(outData, at, xData, p);
+              else writeElement(outData, at, yData, q);
             }
           }
         };
