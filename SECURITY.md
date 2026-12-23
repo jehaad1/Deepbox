@@ -6,7 +6,9 @@ Security fixes are issued for supported release lines only.
 
 | Version | Supported |
 | --- | --- |
-| `1.6.x` | Yes |
+| `1.8.x` | Yes |
+| `1.7.x` | Security fixes only |
+| `1.6.x` | Security fixes only |
 | `1.5.x` | Security fixes only |
 | `1.0.x` | Yes |
 | `0.2.x` | No |

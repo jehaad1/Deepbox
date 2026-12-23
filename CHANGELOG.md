@@ -5,6 +5,63 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - Unreleased
+
+A correctness, security and performance release built on top of 1.7.0. Upgrade
+from 1.7.0 if you use `maximum` or `minimum` on float32 tensors. No public
+exports were removed or renamed.
+
+### Upgrading from 1.7
+
+- **Last digits of some results change.** float32 `sin`, `cos`, `tanh`, `sinh`,
+  `cosh`, `expm1`, `log1p`, `log2` and `log10`, and `pairwiseEuclidean`, are more
+  accurate, so stored outputs can differ in their last digits.
+- **Damaged archives throw.** The dataset loaders raise `DataValidationError` for
+  a truncated tar archive or an unreadable size, instead of returning part of the
+  data.
+- **Browser downloads have limits.** `DataFrame.readCsv` and `DataFrame.readJson`
+  stop at 1 GB or 10 minutes when they fetch a URL. Set `maxBytes` or `timeout` to
+  change that. Files read through Node.js are not affected.
+
+### Fixed
+
+- **Element-wise `maximum` and `minimum` on float32 tensors.** In 1.7.0, for two
+  contiguous tensors of the same shape with 1,024 or more elements, both functions
+  returned the first operand unchanged, and large inputs could throw
+  `RuntimeError: memory access out of bounds`. The `Tensor` and `GradTensor`
+  methods of the same name were affected too. 1.6.0 and earlier are not affected.
+- **float32 math functions.** `sin` and `cos` lost all correct digits near some
+  multiples of pi / 2 and are now within 2 ULP for inputs up to 8,192. `log1p` and
+  `expm1` are within 3 ULP, `tanh` within 4, and `sinh` and `cosh` within 6.
+  `log2` of powers of two and `log10` of powers of ten are exact, and negative zero
+  keeps its sign.
+- **Overflow in products and solvers.** A matrix product whose partial sums
+  overflow float32 no longer returns Infinity or NaN when the result is finite.
+  `inv` and `solve` raise `DataValidationError` when elimination overflows, instead
+  of returning wrong values.
+- **`pairwiseEuclidean` for rows that are close together.** Distances could have no
+  correct digits when rows were close compared with their size.
+- **bfloat16 rounding.** float64 values are rounded once instead of twice.
+- **Seeded matrices without WebAssembly SIMD.** `makeSPDMatrix` and
+  `makeLowRankMatrix` give the same matrix for a seed in every runtime, up to
+  rounding.
+
+### Security
+
+- **Linear-time parsing.** Long runs of digits or spaces in `DataFrame.query` and
+  `eval` expressions, CSV and Excel cells, `astype("number")` and plot colors could
+  block the process for minutes.
+- **Parquet row counts.** A small file that declares an impossible number of rows is
+  rejected before memory is allocated.
+- **Download limits.** `readCsv` and `readJson` over a URL, and the JSON mirrors of
+  the text datasets, are limited in size, and the readers in time as well.
+
+### Performance
+
+- **float32 kernels.** The `max` and `min` reductions use four accumulators, and the
+  `sin`, `cos`, `tanh`, `sinh`, `cosh`, `expm1` and logarithm kernels keep their
+  constants in registers.
+
 ## [1.7.0] - 2026-12-11
 
 A performance, footprint, security and accuracy release built on top of 1.6.0.

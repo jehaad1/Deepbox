@@ -5,7 +5,7 @@
 > Examples: https://deepbox.dev/examples
 > Projects: https://deepbox.dev/projects
 
-Thanks for contributing. This document covers the workflow and standards for the Deepbox repository (release line 1.6).
+Thanks for contributing. This document covers the workflow and standards for the Deepbox repository (release line 1.8).
 
 ## Code of Conduct
 

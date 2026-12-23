@@ -4,7 +4,6 @@
 
 ## The TypeScript Toolkit for AI & Numerical Computing
 
-[![CI](https://github.com/jehaad1/Deepbox/actions/workflows/ci.yml/badge.svg)](https://github.com/jehaad1/Deepbox/actions/workflows/ci.yml)
 [![npm version](https://img.shields.io/npm/v/deepbox)](https://www.npmjs.com/package/deepbox)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -296,7 +295,7 @@ Run `npm run bench:all` to reproduce. Full results are in benchmarks/RESULTS.md.
 ## Repository Contents
 
 - [`src`](./src) holds the library, one folder per module.
-- [`test`](./test) holds the Vitest suite. Regression tests for the 1.5.0, 1.6.0 and 1.7.0 audits are in [`test/v150`](./test/v150), [`test/v151`](./test/v151) and [`test/v170`](./test/v170).
+- [`test`](./test) holds the Vitest suite. Regression tests for the 1.5.0 to 1.8.0 audits are in [`test/v150`](./test/v150), [`test/v151`](./test/v151), [`test/v170`](./test/v170) and [`test/v180`](./test/v180).
 - [`docs/examples`](./docs/examples) holds the numbered examples, each runnable on its own.
 - [`docs/projects`](./docs/projects) holds larger end-to-end projects.
 - [`CHANGELOG.md`](./CHANGELOG.md) lists the changes in each release.

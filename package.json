@@ -321,7 +321,7 @@
     "SKILL.md"
   ],
   "devDependencies": {
-    "@arethetypeswrong/cli": "0.18.5",
+    "@arethetypeswrong/cli": "0.18.6",
     "@biomejs/biome": "~2.5.0",
     "@types/node": "^25.9.3",
     "@vitest/coverage-v8": "^4.1.9",
