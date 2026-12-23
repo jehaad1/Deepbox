@@ -79,9 +79,10 @@ exports were removed or renamed.
 
 ### Performance
 
-- **Matrix products.** `dot` and `matmul` use wider kernels, and strided, doubly
-  transposed, mixed float32 and float64, batched and small float64 products now use
-  the accelerator too. Results are the same bits as before, except where a product overflowed.
+- **Matrix products.** `dot` and `matmul` use wider kernels, with separate ones for x86 and
+  ARM processors, and strided, doubly transposed, mixed float32 and float64, batched and
+  small float64 products now use the accelerator too. Results are the same bits as before,
+  except where a product overflowed.
 - **New element-wise kernels.** float32 `exp2`, `atan` and `atan2`, and float32 and
   float64 `where`, `diff`, `trapz`, `nanmax` and `nanmin`, run on the accelerator from
   128 to 256 elements.

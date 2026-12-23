@@ -14,11 +14,11 @@ Measured on an Apple M5 Pro with Node.js 26.12.1, both versions alternating on t
 
 | Metric | 1.7.0 | 1.8.0 | Change |
 | --- | --- | --- | --- |
-| Tests | n/a | 15,161 passed in 604 files | |
+| Tests | n/a | 15,167 passed in 605 files, on Node.js 22.23.4, 24.22.1 and 26.12.1 | |
 | Coverage (statements, branches, functions, lines) | n/a | 95.2%, 86.1%, 97.9%, 96.1% | |
 | Public exports | 1,086 | 1,086 | None removed or renamed |
-| npm tarball (packed) | 1,431,179 bytes | 1,377,113 bytes | 4% smaller |
-| npm package (unpacked) | 6,088,580 bytes | 5,671,573 bytes | 7% smaller |
+| npm tarball (packed) | 1,431,179 bytes | 1,378,378 bytes | 4% smaller |
+| npm package (unpacked) | 6,088,580 bytes | 5,685,505 bytes | 7% smaller |
 | Cold import of the root entry, median | 61.1 ms | 53.1 ms | About 10% faster over two runs |
 | Heap per `add` of 100 elements | 1,018 bytes | 417 bytes | 59% less |
 | Heap per training step, small multilayer perceptron | 54,246 bytes | 19,104 bytes | 65% less |
@@ -77,3 +77,5 @@ Measured on an Apple M5 Pro with Node.js 26.12.1, both versions alternating on t
 - D6. Tensors stay in JavaScript memory, not WebAssembly memory, so JavaScript still frees them automatically.
 - D7. Security fixes go to 1.8, 1.7 and 1.6.
 - D8. Benchmarks time the same work on both sides, even where that lowers the number of wins.
+- D9. Matrix products use one set of kernels for x86 processors, which have 16 vector registers, and one for ARM, which has 32. Both give the same bits, and a test checks that.
+- D10. Neighbor searches stop early only where a sample of the queries shows that it pays off, so clustered or sorted data is about as fast as in 1.7.0 and spread out data is faster.
