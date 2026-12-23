@@ -112,7 +112,7 @@ exports were removed or renamed.
 - **Machine learning.** `KNeighborsClassifier`, `KNeighborsRegressor`, `LinearRegression`
   and `PCA` are about twice as fast, and `SVC`, `NuSVC`, `SVR` and `LocalOutlierFactor` 1.2 to
   1.5 times, with identical models and predictions.
-- **Package size and startup.** The package is 5% smaller to download and 7% smaller on
+- **Package size and startup.** The package is 4% smaller to download and 7% smaller on
   disk than 1.7.0, and imports about 10% faster.
 
 ## [1.7.0] - 2026-12-11
