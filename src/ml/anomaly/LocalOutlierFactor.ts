@@ -4,6 +4,7 @@
 
 import { InvalidParameterError, NotFittedError } from "../../core";
 import { type Tensor, tensor } from "../../ndarray";
+import { squaredDistances } from "../_distances";
 import { assertKnownOptions, optionKeys } from "../_internal";
 import {
   percentileSorted,
@@ -53,10 +54,10 @@ function kSmallest(dist: Float64Array, k: number, skip: number): Int32Array {
   // Insertion into a small sorted buffer: O(n * take) with no allocation per row.
   const idx = new Int32Array(take);
   let size = 0;
+  let limit = Number.POSITIVE_INFINITY;
   for (let i = 0; i < n; i++) {
-    if (i === skip) continue;
     const d = dist[i] as number;
-    if (size === take && d >= (dist[idx[take - 1] as number] as number)) continue;
+    if ((d >= limit && size === take) || i === skip) continue;
     let pos = size < take ? size : take - 1;
     while (pos > 0 && d < (dist[idx[pos - 1] as number] as number)) {
       idx[pos] = idx[pos - 1] as number;
@@ -64,6 +65,7 @@ function kSmallest(dist: Float64Array, k: number, skip: number): Int32Array {
     }
     idx[pos] = i;
     if (size < take) size++;
+    if (size === take) limit = dist[idx[take - 1] as number] as number;
   }
   return idx;
 }
@@ -148,17 +150,9 @@ export class LocalOutlierFactor implements OutlierDetector {
 
   /** Euclidean distances from `query` (row `qOff` of `q`) to every training row. */
   private distancesToTrain(q: Float64Array, qOff: number, out: Float64Array): void {
-    const train = this.trainData_ as Float64Array;
-    const d = this.nFeaturesIn_;
-    for (let t = 0; t < this.nTrain_; t++) {
-      let sum = 0;
-      const tOff = t * d;
-      for (let j = 0; j < d; j++) {
-        const diff = (q[qOff + j] as number) - (train[tOff + j] as number);
-        sum += diff * diff;
-      }
-      out[t] = Math.sqrt(sum);
-    }
+    const n = this.nTrain_;
+    squaredDistances(q, qOff, this.trainData_ as Float64Array, n, this.nFeaturesIn_, out);
+    for (let t = 0; t < n; t++) out[t] = Math.sqrt(out[t] as number);
   }
 
   /**

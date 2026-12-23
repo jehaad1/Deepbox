@@ -7,6 +7,7 @@
 
 import { DataValidationError, InvalidParameterError, NotFittedError, ShapeError } from "../../core";
 import { type Tensor, tensor } from "../../ndarray";
+import { squaredDistances } from "../_distances";
 import { assertKnownOptions, optionKeys } from "../_internal";
 import {
   assertContiguous,
@@ -106,6 +107,8 @@ abstract class KNeighborsBase {
 
   /** Row-major snapshot of the training samples (taken at fit time). */
   protected xTrain_?: Float64Array;
+  /** Buffer for the squared distances of one query to all training samples. */
+  private distances_ = new Float64Array(0);
   protected nTrain_ = 0;
   protected nFeaturesIn_ = 0;
   protected fitted = false;
@@ -150,6 +153,7 @@ abstract class KNeighborsBase {
     this.xTrain_ = new Float64Array(toFloat64View(X));
     this.nTrain_ = X.shape[0] ?? 0;
     this.nFeaturesIn_ = X.shape[1] ?? 0;
+    this.distances_ = new Float64Array(this.nTrain_);
   }
 
   /**
@@ -175,11 +179,15 @@ abstract class KNeighborsBase {
     let limit = Number.POSITIVE_INFINITY;
 
     if (euclidean) {
+      // With many features it pays off to stop inside a row that is already too far away.
+      const all = nF <= 32 ? this.distances_ : null;
+      if (all !== null) squaredDistances(query, offset, train, nTrain, nF, all);
       for (let i = 0; i < nTrain; i++) {
+        if (all !== null && (all[i] as number) >= limit) continue;
         if (i === exclude) continue;
         const base = i * nF;
-        let acc = 0;
-        for (let f = 0; f < nF; f++) {
+        let acc = all === null ? 0 : (all[i] as number);
+        for (let f = all === null ? 0 : nF; f < nF; f++) {
           const diff = (query[offset + f] as number) - (train[base + f] as number);
           acc += diff * diff;
           if (acc >= limit) break;

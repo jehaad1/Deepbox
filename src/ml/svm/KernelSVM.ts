@@ -18,6 +18,7 @@ import {
   warn,
 } from "../../core";
 import { type Tensor, tensor } from "../../ndarray";
+import { rowProducts, squaredDistances } from "../_distances";
 import { assertKnownOptions, optionKeys } from "../_internal";
 import { toFloat64View, validateFitInputs, validatePredictInputs } from "../_validation";
 import type { Classifier, Regressor } from "../base";
@@ -460,47 +461,17 @@ export function kernelAgainst(
   kp: SvmKernelParams,
   out: Float64Array
 ): void {
-  switch (kp.kernel) {
-    case "rbf": {
-      const g = -kp.gamma;
-      for (let j = 0; j < m; j++) {
-        const bo = j * d;
-        let s = 0;
-        for (let k = 0; k < d; k++) {
-          const t = (a[aOff + k] as number) - (B[bo + k] as number);
-          s += t * t;
-        }
-        out[j] = Math.exp(g * s);
-      }
-      return;
-    }
-    case "linear": {
-      for (let j = 0; j < m; j++) {
-        const bo = j * d;
-        let s = 0;
-        for (let k = 0; k < d; k++) s += (a[aOff + k] as number) * (B[bo + k] as number);
-        out[j] = s;
-      }
-      return;
-    }
-    case "poly": {
-      for (let j = 0; j < m; j++) {
-        const bo = j * d;
-        let s = 0;
-        for (let k = 0; k < d; k++) s += (a[aOff + k] as number) * (B[bo + k] as number);
-        out[j] = (kp.gamma * s + kp.coef0) ** kp.degree;
-      }
-      return;
-    }
-    case "sigmoid": {
-      for (let j = 0; j < m; j++) {
-        const bo = j * d;
-        let s = 0;
-        for (let k = 0; k < d; k++) s += (a[aOff + k] as number) * (B[bo + k] as number);
-        out[j] = Math.tanh(kp.gamma * s + kp.coef0);
-      }
-      return;
-    }
+  if (kp.kernel === "rbf") {
+    squaredDistances(a, aOff, B, m, d, out);
+    const g = -kp.gamma;
+    for (let j = 0; j < m; j++) out[j] = Math.exp(g * (out[j] as number));
+    return;
+  }
+  rowProducts(a, aOff, B, m, d, out);
+  if (kp.kernel === "poly") {
+    for (let j = 0; j < m; j++) out[j] = (kp.gamma * (out[j] as number) + kp.coef0) ** kp.degree;
+  } else if (kp.kernel === "sigmoid") {
+    for (let j = 0; j < m; j++) out[j] = Math.tanh(kp.gamma * (out[j] as number) + kp.coef0);
   }
 }
 
@@ -739,10 +710,23 @@ export function solveSmo(
   const QD = Q.QD;
   const G = Float64Array.from(p);
   const status = new Uint8Array(l);
+  // With v = -y G, the first variable has the largest v among those that can move up, and the
+  // second one is chosen among those that can move down. The penalties keep the others out of the
+  // comparisons without a branch per variable.
+  const sign = new Float64Array(l);
+  const upPenalty = new Float64Array(l);
+  const downPenalty = new Float64Array(l);
   const updateStatus = (i: number): void => {
     const a = alpha[i] as number;
     const ci = C[i] as number;
-    status[i] = !(ci > 0) ? FIXED : a >= ci ? UPPER : a <= 0 ? LOWER : FREE;
+    const state = !(ci > 0) ? FIXED : a >= ci ? UPPER : a <= 0 ? LOWER : FREE;
+    status[i] = state;
+    const positive = y[i] === 1;
+    sign[i] = positive ? -1 : 1;
+    const canGrow = state === FREE || state === LOWER;
+    const canShrink = state === FREE || state === UPPER;
+    upPenalty[i] = (positive ? canGrow : canShrink) ? 0 : Number.NEGATIVE_INFINITY;
+    downPenalty[i] = (positive ? canShrink : canGrow) ? 0 : Number.POSITIVE_INFINITY;
   };
   for (let i = 0; i < l; i++) updateStatus(i);
   for (let i = 0; i < l; i++) {
@@ -762,50 +746,28 @@ export function solveSmo(
     let jSel = -1;
     if (!nuMode) {
       let gMax = Number.NEGATIVE_INFINITY;
-      let gMax2 = Number.NEGATIVE_INFINITY;
-      let objMin = Number.POSITIVE_INFINITY;
       for (let t = 0; t < l; t++) {
-        if (status[t] === FIXED) continue;
-        if (y[t] === 1) {
-          if (status[t] !== UPPER && -(G[t] as number) >= gMax) {
-            gMax = -(G[t] as number);
-            iSel = t;
-          }
-        } else if (status[t] !== LOWER && (G[t] as number) >= gMax) {
-          gMax = G[t] as number;
+        const v = (sign[t] as number) * (G[t] as number) + (upPenalty[t] as number);
+        if (v >= gMax) {
+          gMax = v;
           iSel = t;
         }
       }
-      const Qi = iSel >= 0 ? Q.getQ(iSel) : empty;
-      for (let j = 0; j < l; j++) {
-        if (status[j] === FIXED) continue;
-        const Gj = G[j] as number;
-        if (y[j] === 1) {
-          if (status[j] !== LOWER) {
-            const gradDiff = gMax + Gj;
-            if (Gj >= gMax2) gMax2 = Gj;
-            if (gradDiff > 0) {
-              const quad =
-                (QD[iSel] as number) +
-                (QD[j] as number) -
-                2 * (y[iSel] as number) * (Qi[j] as number);
-              const objDiff =
-                quad > 0 ? -(gradDiff * gradDiff) / quad : -(gradDiff * gradDiff) / TAU;
-              if (objDiff <= objMin) {
-                jSel = j;
-                objMin = objDiff;
-              }
-            }
-          }
-        } else if (status[j] !== UPPER) {
-          const gradDiff = gMax - Gj;
-          if (-Gj >= gMax2) gMax2 = -Gj;
+      if (gMax === Number.NEGATIVE_INFINITY) iSel = -1;
+      let vMin = Number.POSITIVE_INFINITY;
+      let objMin = Number.POSITIVE_INFINITY;
+      if (iSel >= 0) {
+        const Qi = Q.getQ(iSel);
+        const qi = QD[iSel] as number;
+        const twice = 2 * (y[iSel] as number);
+        for (let j = 0; j < l; j++) {
+          const sj = sign[j] as number;
+          const v = sj * (G[j] as number) + (downPenalty[j] as number);
+          if (v <= vMin) vMin = v;
+          const gradDiff = gMax - v;
           if (gradDiff > 0) {
-            const quad =
-              (QD[iSel] as number) +
-              (QD[j] as number) +
-              2 * (y[iSel] as number) * (Qi[j] as number);
-            const objDiff = quad > 0 ? -(gradDiff * gradDiff) / quad : -(gradDiff * gradDiff) / TAU;
+            const quad = qi + (QD[j] as number) + twice * sj * (Qi[j] as number);
+            const objDiff = -(gradDiff * gradDiff) / (quad > 0 ? quad : TAU);
             if (objDiff <= objMin) {
               jSel = j;
               objMin = objDiff;
@@ -813,6 +775,7 @@ export function solveSmo(
           }
         }
       }
+      const gMax2 = -vMin;
       if (gMax + gMax2 < eps || jSel === -1) {
         converged = true;
         break;

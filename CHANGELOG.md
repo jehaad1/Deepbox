@@ -100,6 +100,9 @@ exports were removed or renamed.
 - **Random and statistics.** Normal, gamma, chi-squared and beta samples, `bootstrap`,
   `gaussian_kde`, shuffling and the solvers that shuffle (`LinearSVC`, `LinearSVR`) are
   faster. Seeded sequences do not change.
+- **Machine learning.** `KNeighborsClassifier`, `KNeighborsRegressor`, `LinearRegression`
+  and `PCA` are about twice as fast, and `SVC`, `NuSVC`, `SVR` and `LocalOutlierFactor` 1.2 to
+  1.5 times, with identical models and predictions.
 - **Package size and startup.** The package is 5% smaller to download and 7% smaller on
   disk than 1.7.0, and imports about 10% faster.
 
