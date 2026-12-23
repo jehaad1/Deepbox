@@ -41,6 +41,8 @@ const DEFERRED_TAGS = new Set(["lazy-view", "spec-build"]);
 interface Suite {
   benchmark: string;
   platform: string;
+  system?: { version?: string; os?: string; arch?: string; cpu?: string };
+  methodology?: { rounds?: number };
   results: Result[];
 }
 
@@ -155,6 +157,16 @@ function load(file: string): Suite | null {
   return JSON.parse(readFileSync(path, "utf-8"));
 }
 
+/** One sentence that names the machine and how many rounds the medians come from. */
+function describeMachine(suite: Suite | null): string {
+  const { cpu, os, arch, version } = suite?.system ?? {};
+  if (!cpu) return "";
+  const rounds = suite?.methodology?.rounds ?? 1;
+  const repeated =
+    rounds > 1 ? ` Every case ran in ${rounds} rounds, and its median round counts.` : "";
+  return `Measured on ${cpu} (${os} ${arch}) with Node.js ${version}.${repeated}`;
+}
+
 function metric(result: Result): number {
   return result.median_ms ?? result.mean_ms ?? 0;
 }
@@ -206,6 +218,7 @@ let realizedDs = 0,
   realizedLib = 0;
 let totalLocalOnly = 0;
 const sections: { name: string; lib: string; rows: Row[] }[] = [];
+const machine = describeMachine(load("deepbox-ndarray.json"));
 
 console.log(`\n${"=".repeat(100)}`);
 console.log("  DEEPBOX vs PYTHON PACKAGES: BENCHMARK COMPARISON");
@@ -324,7 +337,7 @@ md += `- Inputs are built before timing and use the same data type on both sides
 md += `- NumPy and SciPy use C and Fortran BLAS backends. Deepbox is pure TypeScript on V8.\n`;
 md += `- PyTorch uses the C++ ATen backend. All measurements are CPU-only.\n`;
 md += `- scikit-learn uses Cython and C extensions for core algorithms.\n`;
-md += `- Results depend on the hardware. Compare only on the same machine.\n`;
+md += `- Results depend on the hardware. Compare only on the same machine.${machine ? ` ${machine}` : ""}\n`;
 
 writeFileSync("benchmarks/RESULTS.md", md);
 console.log("\n  Written: benchmarks/RESULTS.md");
@@ -390,7 +403,7 @@ if (existsSync(readmePath)) {
     const activeCount = sections.filter((s) => s.rows.length > 0).length;
     let perfSection = `## Performance\n\n`;
     perfSection += `Deepbox is pure TypeScript with no native addons and no C bindings. Operations run on V8's JIT compiler with \`TypedArray\` backing. The Python libraries it is compared with use hand-tuned C and Fortran (BLAS, LAPACK, ATen).\n\n`;
-    perfSection += `${total} head-to-head benchmarks across ${activeCount} categories, run on the same machine with identical data sizes and median-based winner selection. Deepbox-only local cases are tracked separately and excluded from the win totals.\n\n`;
+    perfSection += `${total} head-to-head benchmarks across ${activeCount} categories, run on the same machine with identical data sizes and median-based winner selection. Deepbox-only local cases are tracked separately and excluded from the win totals.${machine ? ` ${machine}` : ""}\n\n`;
     perfSection += `Two win rates are reported. Overall: ${totalDs}/${total} (${pct(totalDs)}). Realized-work, which excludes ${floorExcluded} sub-microsecond lazy-view and spec-build cases that only rewrite shape and stride metadata: ${realizedDs}/${realizedTotal} (${realizedPct(realizedDs)}). See benchmarks/RESULTS.md for the per-case breakdown.\n\n`;
     perfSection += `| Category | Deepbox Wins | Python Package Wins | Competing Against |\n`;
     perfSection += `| --- | ---: | ---: | --- |\n`;
