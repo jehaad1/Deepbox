@@ -1,9 +1,9 @@
 /**
  * Recurrent neural-network layers: RNN, LSTM, GRU.
  *
- * These layers are fully differentiable: the forward pass is built from
- * composable GradTensor operations (matmul/add/tanh/sigmoid/slice/stack/
- * concat), so backpropagation-through-time flows to every registered weight.
+ * These layers are fully differentiable: backpropagation through time reaches every registered
+ * weight. float32 layers run as one graph node per layer and direction. Other layers are built
+ * from GradTensor operations, which give the same values.
  *
  * @see {@link https://deepbox.dev/docs/nn-layers | Deepbox documentation}
  */
