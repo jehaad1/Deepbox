@@ -40,7 +40,7 @@ function requireFiniteParam(value: number, param: string, fn: string): void {
 }
 
 /** Numerically stable logistic function: never exponentiates a positive argument. */
-function sigmoidScalar(x: number): number {
+export function sigmoidScalar(x: number): number {
   if (x >= 0) return 1 / (1 + Math.exp(-x));
   const e = Math.exp(x);
   return e / (1 + e);

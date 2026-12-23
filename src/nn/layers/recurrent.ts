@@ -20,6 +20,7 @@ import {
   zeros,
 } from "../../ndarray";
 import { Module } from "../module/Module";
+import { type CellKind, fusedRecurrent, type RecurrentParams } from "./_recurrent";
 import { allPlain, resolveLayerDtype, settle, uniformTensor, zeroed } from "./_shared";
 
 function validatePositiveInt(name: string, value: number): void {
@@ -46,11 +47,10 @@ function validateDropout(dropout: number): void {
 }
 
 /**
- * Dropout applied to the output of a layer before it feeds the next one: active in training
- * mode only. `p = 1` zeroes the output (the plain dropout op needs `p < 1`).
+ * Dropout applied to the output of a layer before it feeds the next one. `p = 1` zeroes the output (the plain dropout op needs `p < 1`).
  */
-function interLayerDropout(x: GradTensor, p: number, training: boolean): GradTensor {
-  if (!training || p === 0) return x;
+function interLayerDropout(x: GradTensor, p: number): GradTensor {
+  if (p === 0) return x;
   return p === 1 ? zeroed(x) : dropoutGrad(x, p, true);
 }
 
@@ -110,6 +110,65 @@ function timestep(seq: GradTensor, t: number): GradTensor {
   return seq.slice({}, t);
 }
 
+/** One recurrent layer stack: every layer and direction over the whole sequence. */
+function runLayers(spec: {
+  readonly kind: CellKind;
+  readonly input: GradTensor;
+  /** Initial states of each layer and direction, `[batch, hidden]`. */
+  readonly h0: readonly GradTensor[];
+  readonly c0: readonly GradTensor[] | null;
+  readonly numLayers: number;
+  readonly bidirectional: boolean;
+  readonly dropout: number;
+  /** Whether the final states are needed. Without them `h` and `c` stay empty. */
+  readonly wantState: boolean;
+  readonly paramsFor: (layer: number, reverse: boolean) => RecurrentParams;
+  /** One step built from tensor operations, for the inputs that the fused kernels leave out. */
+  readonly cell: (
+    xt: GradTensor,
+    h: GradTensor,
+    c: GradTensor | null,
+    p: RecurrentParams
+  ) => { readonly h: GradTensor; readonly c: GradTensor | null };
+}): { output: GradTensor; h: GradTensor[]; c: GradTensor[] } {
+  const { kind, numLayers, wantState } = spec;
+  const steps = spec.input.shape[1] ?? 0;
+  const finalH: GradTensor[] = [];
+  const finalC: GradTensor[] = [];
+  let input = spec.input; // [batch, steps, features]
+  for (let layer = 0; layer < numLayers; layer++) {
+    const outputs: GradTensor[] = [];
+    for (const reverse of spec.bidirectional ? [false, true] : [false]) {
+      const index = spec.bidirectional ? 2 * layer + Number(reverse) : layer;
+      const p = spec.paramsFor(layer, reverse);
+      let h = spec.h0[index] as GradTensor;
+      let c = spec.c0 === null ? null : (spec.c0[index] as GradTensor);
+      const cellState = wantState && c !== null;
+      const states = fusedRecurrent(kind, input, h, c, p, reverse, cellState);
+      if (states !== null) {
+        const sequence = cellState ? states.slice({ end: steps }) : states;
+        outputs.push(sequence.transpose([1, 0, 2]));
+        if (wantState) finalH.push(states.slice(reverse ? 0 : steps - 1));
+        if (cellState) finalC.push(states.slice(steps));
+        continue;
+      }
+      const perStep: GradTensor[] = new Array(steps);
+      for (let s = 0; s < steps; s++) {
+        const t = reverse ? steps - 1 - s : s;
+        ({ h, c } = spec.cell(timestep(input, t), h, c, p));
+        perStep[t] = h;
+      }
+      // [steps, batch, hidden] -> [batch, steps, hidden]
+      outputs.push(stackGrad(perStep).transpose([1, 0, 2]));
+      if (wantState) finalH.push(h);
+      if (wantState && c !== null) finalC.push(c);
+    }
+    input = outputs.length === 1 ? (outputs[0] as GradTensor) : concatGrad(outputs, 2);
+    if (layer < numLayers - 1) input = interLayerDropout(input, spec.dropout);
+  }
+  return { output: input, h: finalH, c: finalC };
+}
+
 /** Restore output from internal [batch, seqLen, hidden] to the caller's layout. */
 function restoreOutput(out: GradTensor, batchFirst: boolean, isUnbatched: boolean): GradTensor {
   if (isUnbatched) {
@@ -122,13 +181,6 @@ function restoreOutput(out: GradTensor, batchFirst: boolean, isUnbatched: boolea
   // [batch, seqLen, hidden] -> [seqLen, batch, hidden]
   return out.transpose([1, 0, 2]);
 }
-
-type Params = {
-  readonly wIh: GradTensor;
-  readonly wHh: GradTensor;
-  readonly bIh?: GradTensor | undefined;
-  readonly bHh?: GradTensor | undefined;
-};
 
 /** Linear projection y = x @ W^T (+ b). x: [batch, in], W: [out, in]. */
 function linear(x: GradTensor, w: GradTensor, b?: GradTensor): GradTensor {
@@ -252,16 +304,20 @@ export class RNN extends Module {
     });
   }
 
-  private paramsFor(layer: number, reverse: boolean): Params {
+  private paramsFor(layer: number, reverse: boolean): RecurrentParams {
     return gatherParams((n) => this.getParameter(n), layer, reverse, this.bias);
   }
 
-  private cell(xt: GradTensor, hPrev: GradTensor, p: Params): GradTensor {
+  private cell(xt: GradTensor, hPrev: GradTensor, p: RecurrentParams): GradTensor {
     const pre = linear(xt, p.wIh, p.bIh).add(linear(hPrev, p.wHh, p.bHh));
     return this.nonlinearity === "tanh" ? pre.tanh() : pre.relu();
   }
 
-  private runAll(input: GradTensor, hx?: GradTensor): { output: GradTensor; h: GradTensor } {
+  private runAll(
+    input: GradTensor,
+    hx: GradTensor | undefined,
+    wantState: boolean
+  ): { output: GradTensor; h: () => GradTensor } {
     ensureNumericInput(input, "RNN");
     const norm = normalizeSeqInput(input, this.batchFirst);
     if (norm.feat !== this.inputSize) {
@@ -283,35 +339,22 @@ export class RNN extends Module {
       paramDtype
     );
 
-    let layerInput = norm.x.astype(paramDtype); // [batch, seqLen, feat]
-    const finalStates: GradTensor[] = [];
-
-    for (let layer = 0; layer < this.numLayers; layer++) {
-      const dirOutputs: GradTensor[] = [];
-      for (let dir = 0; dir < numDir; dir++) {
-        const reverse = dir === 1;
-        const stateIdx = layer * numDir + dir;
-        const p = this.paramsFor(layer, reverse);
-        let hCur = h0[stateIdx]!;
-        const perStep: GradTensor[] = new Array(norm.seqLen);
-        for (let s = 0; s < norm.seqLen; s++) {
-          const t = reverse ? norm.seqLen - 1 - s : s;
-          hCur = this.cell(timestep(layerInput, t), hCur, p);
-          perStep[t] = hCur;
-        }
-        // [seqLen, batch, hidden] -> [batch, seqLen, hidden]
-        dirOutputs.push(stackGrad(perStep).transpose([1, 0, 2]));
-        finalStates[stateIdx] = hCur;
-      }
-      layerInput = numDir === 1 ? dirOutputs[0]! : concatGrad(dirOutputs, 2);
-      if (layer < this.numLayers - 1) {
-        layerInput = interLayerDropout(layerInput, this.dropout, this.training);
-      }
-    }
-
-    const output = restoreOutput(layerInput, this.batchFirst, norm.isUnbatched);
-    const h = packStates(finalStates, norm.isUnbatched);
-    return { output, h };
+    const run = runLayers({
+      kind: this.nonlinearity,
+      input: norm.x.astype(paramDtype),
+      h0,
+      c0: null,
+      numLayers: this.numLayers,
+      bidirectional: this.bidirectional,
+      dropout: this.training ? this.dropout : 0,
+      wantState,
+      paramsFor: (layer, reverse) => this.paramsFor(layer, reverse),
+      cell: (xt, h, _c, p) => ({ h: this.cell(xt, h, p), c: null }),
+    });
+    return {
+      output: restoreOutput(run.output, this.batchFirst, norm.isUnbatched),
+      h: () => packStates(run.h, norm.isUnbatched),
+    };
   }
 
   forward(input: GradTensor, hx?: AnyTensor): GradTensor;
@@ -330,7 +373,7 @@ export class RNN extends Module {
     }
     const input = asGrad(inputs[0]);
     const hx = inputs[1] === undefined ? undefined : asGrad(inputs[1]);
-    return this.runAll(input, hx).output;
+    return this.runAll(input, hx, false).output;
   }
 
   /**
@@ -345,9 +388,13 @@ export class RNN extends Module {
   forwardWithState(input: Tensor, hx?: AnyTensor): [AnyTensor, AnyTensor];
   forwardWithState(input: AnyTensor, hx?: AnyTensor): [AnyTensor, AnyTensor];
   forwardWithState(input: AnyTensor, hx?: AnyTensor): [AnyTensor, AnyTensor] {
-    const { output, h } = this.runAll(asGrad(input), hx === undefined ? undefined : asGrad(hx));
+    const { output, h } = this.runAll(
+      asGrad(input),
+      hx === undefined ? undefined : asGrad(hx),
+      true
+    );
     const plain = allPlain(...(hx === undefined ? [input] : [input, hx]));
-    return [settle(output, plain), settle(h, plain)];
+    return [settle(output, plain), settle(h(), plain)];
   }
 
   override toString(): string {
@@ -455,7 +502,7 @@ export class LSTM extends Module {
     });
   }
 
-  private paramsFor(layer: number, reverse: boolean): Params {
+  private paramsFor(layer: number, reverse: boolean): RecurrentParams {
     return gatherParams((n) => this.getParameter(n), layer, reverse, this.bias);
   }
 
@@ -463,7 +510,7 @@ export class LSTM extends Module {
     xt: GradTensor,
     hPrev: GradTensor,
     cPrev: GradTensor,
-    p: Params
+    p: RecurrentParams
   ): { h: GradTensor; c: GradTensor } {
     const H = this.hiddenSize;
     const gates = linear(xt, p.wIh, p.bIh).add(linear(hPrev, p.wHh, p.bHh)); // [batch, 4H]
@@ -478,9 +525,10 @@ export class LSTM extends Module {
 
   private runAll(
     input: GradTensor,
-    hx?: GradTensor,
-    cx?: GradTensor
-  ): { output: GradTensor; h: GradTensor; c: GradTensor } {
+    hx: GradTensor | undefined,
+    cx: GradTensor | undefined,
+    wantState: boolean
+  ): { output: GradTensor; h: () => GradTensor; c: () => GradTensor } {
     ensureNumericInput(input, "LSTM");
     if ((hx === undefined) !== (cx === undefined)) {
       throw new InvalidParameterError(
@@ -505,40 +553,22 @@ export class LSTM extends Module {
     const h0 = parseInitialState(hx, total, norm.batch, this.hiddenSize, paramDtype);
     const c0 = parseInitialState(cx, total, norm.batch, this.hiddenSize, paramDtype);
 
-    let layerInput = norm.x.astype(paramDtype);
-    const finalH: GradTensor[] = [];
-    const finalC: GradTensor[] = [];
-
-    for (let layer = 0; layer < this.numLayers; layer++) {
-      const dirOutputs: GradTensor[] = [];
-      for (let dir = 0; dir < numDir; dir++) {
-        const reverse = dir === 1;
-        const stateIdx = layer * numDir + dir;
-        const p = this.paramsFor(layer, reverse);
-        let hCur = h0[stateIdx]!;
-        let cCur = c0[stateIdx]!;
-        const perStep: GradTensor[] = new Array(norm.seqLen);
-        for (let s = 0; s < norm.seqLen; s++) {
-          const t = reverse ? norm.seqLen - 1 - s : s;
-          const res = this.cell(timestep(layerInput, t), hCur, cCur, p);
-          hCur = res.h;
-          cCur = res.c;
-          perStep[t] = hCur;
-        }
-        dirOutputs.push(stackGrad(perStep).transpose([1, 0, 2]));
-        finalH[stateIdx] = hCur;
-        finalC[stateIdx] = cCur;
-      }
-      layerInput = numDir === 1 ? dirOutputs[0]! : concatGrad(dirOutputs, 2);
-      if (layer < this.numLayers - 1) {
-        layerInput = interLayerDropout(layerInput, this.dropout, this.training);
-      }
-    }
-
+    const run = runLayers({
+      kind: "lstm",
+      input: norm.x.astype(paramDtype),
+      h0,
+      c0: c0,
+      numLayers: this.numLayers,
+      bidirectional: this.bidirectional,
+      dropout: this.training ? this.dropout : 0,
+      wantState,
+      paramsFor: (layer, reverse) => this.paramsFor(layer, reverse),
+      cell: (xt, h, c, p) => this.cell(xt, h, c as GradTensor, p),
+    });
     return {
-      output: restoreOutput(layerInput, this.batchFirst, norm.isUnbatched),
-      h: packStates(finalH, norm.isUnbatched),
-      c: packStates(finalC, norm.isUnbatched),
+      output: restoreOutput(run.output, this.batchFirst, norm.isUnbatched),
+      h: () => packStates(run.h, norm.isUnbatched),
+      c: () => packStates(run.c, norm.isUnbatched),
     };
   }
 
@@ -563,7 +593,7 @@ export class LSTM extends Module {
     const input = asGrad(inputs[0]);
     const hx = inputs[1] === undefined ? undefined : asGrad(inputs[1]);
     const cx = inputs[2] === undefined ? undefined : asGrad(inputs[2]);
-    return this.runAll(input, hx, cx).output;
+    return this.runAll(input, hx, cx, false).output;
   }
 
   /**
@@ -598,13 +628,14 @@ export class LSTM extends Module {
     const { output, h, c } = this.runAll(
       asGrad(input),
       hx === undefined ? undefined : asGrad(hx),
-      cx === undefined ? undefined : asGrad(cx)
+      cx === undefined ? undefined : asGrad(cx),
+      true
     );
     const given: AnyTensor[] = [input];
     if (hx !== undefined) given.push(hx);
     if (cx !== undefined) given.push(cx);
     const plain = allPlain(...given);
-    return [settle(output, plain), [settle(h, plain), settle(c, plain)]];
+    return [settle(output, plain), [settle(h(), plain), settle(c(), plain)]];
   }
 
   override toString(): string {
@@ -700,11 +731,11 @@ export class GRU extends Module {
     });
   }
 
-  private paramsFor(layer: number, reverse: boolean): Params {
+  private paramsFor(layer: number, reverse: boolean): RecurrentParams {
     return gatherParams((n) => this.getParameter(n), layer, reverse, this.bias);
   }
 
-  private cell(xt: GradTensor, hPrev: GradTensor, p: Params): GradTensor {
+  private cell(xt: GradTensor, hPrev: GradTensor, p: RecurrentParams): GradTensor {
     const H = this.hiddenSize;
     // Separate input and hidden projections: the new-gate applies the reset
     // gate only to the hidden contribution (PyTorch GRU convention).
@@ -727,7 +758,11 @@ export class GRU extends Module {
     return one.sub(zGate).mul(nGate).add(zGate.mul(hPrev));
   }
 
-  private runAll(input: GradTensor, hx?: GradTensor): { output: GradTensor; h: GradTensor } {
+  private runAll(
+    input: GradTensor,
+    hx: GradTensor | undefined,
+    wantState: boolean
+  ): { output: GradTensor; h: () => GradTensor } {
     ensureNumericInput(input, "GRU");
     const norm = normalizeSeqInput(input, this.batchFirst);
     if (norm.feat !== this.inputSize) {
@@ -749,34 +784,21 @@ export class GRU extends Module {
       paramDtype
     );
 
-    let layerInput = norm.x.astype(paramDtype);
-    const finalStates: GradTensor[] = [];
-
-    for (let layer = 0; layer < this.numLayers; layer++) {
-      const dirOutputs: GradTensor[] = [];
-      for (let dir = 0; dir < numDir; dir++) {
-        const reverse = dir === 1;
-        const stateIdx = layer * numDir + dir;
-        const p = this.paramsFor(layer, reverse);
-        let hCur = h0[stateIdx]!;
-        const perStep: GradTensor[] = new Array(norm.seqLen);
-        for (let s = 0; s < norm.seqLen; s++) {
-          const t = reverse ? norm.seqLen - 1 - s : s;
-          hCur = this.cell(timestep(layerInput, t), hCur, p);
-          perStep[t] = hCur;
-        }
-        dirOutputs.push(stackGrad(perStep).transpose([1, 0, 2]));
-        finalStates[stateIdx] = hCur;
-      }
-      layerInput = numDir === 1 ? dirOutputs[0]! : concatGrad(dirOutputs, 2);
-      if (layer < this.numLayers - 1) {
-        layerInput = interLayerDropout(layerInput, this.dropout, this.training);
-      }
-    }
-
+    const run = runLayers({
+      kind: "gru",
+      input: norm.x.astype(paramDtype),
+      h0,
+      c0: null,
+      numLayers: this.numLayers,
+      bidirectional: this.bidirectional,
+      dropout: this.training ? this.dropout : 0,
+      wantState,
+      paramsFor: (layer, reverse) => this.paramsFor(layer, reverse),
+      cell: (xt, h, _c, p) => ({ h: this.cell(xt, h, p), c: null }),
+    });
     return {
-      output: restoreOutput(layerInput, this.batchFirst, norm.isUnbatched),
-      h: packStates(finalStates, norm.isUnbatched),
+      output: restoreOutput(run.output, this.batchFirst, norm.isUnbatched),
+      h: () => packStates(run.h, norm.isUnbatched),
     };
   }
 
@@ -796,7 +818,7 @@ export class GRU extends Module {
     }
     const input = asGrad(inputs[0]);
     const hx = inputs[1] === undefined ? undefined : asGrad(inputs[1]);
-    return this.runAll(input, hx).output;
+    return this.runAll(input, hx, false).output;
   }
 
   /**
@@ -811,9 +833,13 @@ export class GRU extends Module {
   forwardWithState(input: Tensor, hx?: AnyTensor): [AnyTensor, AnyTensor];
   forwardWithState(input: AnyTensor, hx?: AnyTensor): [AnyTensor, AnyTensor];
   forwardWithState(input: AnyTensor, hx?: AnyTensor): [AnyTensor, AnyTensor] {
-    const { output, h } = this.runAll(asGrad(input), hx === undefined ? undefined : asGrad(hx));
+    const { output, h } = this.runAll(
+      asGrad(input),
+      hx === undefined ? undefined : asGrad(hx),
+      true
+    );
     const plain = allPlain(...(hx === undefined ? [input] : [input, hx]));
-    return [settle(output, plain), settle(h, plain)];
+    return [settle(output, plain), settle(h(), plain)];
   }
 
   override toString(): string {
@@ -875,7 +901,7 @@ function gatherParams(
   layer: number,
   reverse: boolean,
   bias: boolean
-): Params {
+): RecurrentParams {
   const suffix = reverse ? "_reverse" : "";
   const wIh = get(`weight_ih_l${layer}${suffix}`);
   const wHh = get(`weight_hh_l${layer}${suffix}`);

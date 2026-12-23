@@ -580,6 +580,17 @@ function accumulateNew(node: GradTensor, grad: Tensor): void {
   addGrad(node, grad, true);
 }
 
+/** {@link accumulateNew} for the layers. @internal */
+export function __accumulateNew(node: GradTensor, grad: Tensor): void {
+  addGrad(node, grad, true);
+}
+
+/** Accumulate a gradient whose buffer the caller overwrites afterwards. @internal */
+export function __accumulateCopy(node: GradTensor, grad: Tensor): void {
+  if (storedGrad(node) === null) addGrad(node, ownTensor(grad), true);
+  else addGrad(node, grad, false);
+}
+
 /** `accumulateGrad`; `isNew` tells that nothing else refers to the buffer of `grad`. */
 let addGrad: (node: GradTensor, grad: Tensor, isNew: boolean) => void;
 

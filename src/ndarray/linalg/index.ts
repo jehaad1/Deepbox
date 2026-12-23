@@ -362,7 +362,7 @@ function batchOffsetTable(
 }
 
 /** Smallest number of multiplications for which each accelerated kernel is used. */
-const MIN_OPS = {
+export const MIN_OPS = {
   /** float32 kernels. They accumulate in float32, so this limit also decides the last digits. */
   float32: 1024,
   /** float64 with `b` transposed. It adds in lane order, so this limit also decides the last digits. */
@@ -394,7 +394,7 @@ function gemmLayout(s: ProductStrides, m: number, k: number, n: number): GemmLay
  * Batch of float products. The accelerator computes them when they are large enough, and the
  * TypeScript kernels the others, together with those that overflow in the accelerator.
  */
-function multiplyFloats(
+export function multiplyFloats(
   a: NumericOut,
   aOffsets: readonly number[],
   b: NumericOut,
