@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { expNonPositive } from "../../src/core/utils/exp";
-import { rand, randn, setSeed } from "../../src/random";
-import { __SeededRandom } from "../../src/random/random";
+import { svd } from "../../src/linalg";
+import { tensor } from "../../src/ndarray";
+import { beta, chi2, gamma, rand, randn, setSeed } from "../../src/random";
+import { __gammaLarge, __randomBelow, __SeededRandom } from "../../src/random/random";
 import { bootstrap, gaussian_kde } from "../../src/stats";
 
 describe("seeded normal samples", () => {
@@ -29,6 +31,98 @@ describe("seeded normal samples", () => {
     // Beyond 3.4426 a sample comes from the tail.
     expect(largest).toBeGreaterThan(3.4426);
     expect(bulk.nextUint32()).toBe(single.nextUint32());
+  });
+});
+
+describe("gamma, chi2 and beta samples", () => {
+  const next = () => rand([1], { dtype: "float64" }).data[0];
+
+  it("are the same in bulk and one by one", () => {
+    for (const shape of [1, 1.5, 7, 400]) {
+      setSeed(5);
+      const bulk = [...(gamma(shape, 3, [3000], { dtype: "float64" }).data as Float64Array)];
+      const after = next();
+      setSeed(5);
+      expect(bulk).toEqual(Array.from({ length: 3000 }, () => __gammaLarge(shape) * 3));
+      expect(next()).toBe(after);
+      setSeed(5);
+      const squares = [...(chi2(2 * shape, [3000], { dtype: "float64" }).data as Float64Array)];
+      setSeed(5);
+      expect(squares).toEqual(Array.from({ length: 3000 }, () => __gammaLarge(shape) * 2));
+    }
+  });
+
+  it("give beta samples from alternating shapes, across blocks", () => {
+    setSeed(6);
+    const values = [...(beta(2, 5, [2500], { dtype: "float64" }).data as Float64Array)];
+    const after = next();
+    setSeed(6);
+    const expected = Array.from({ length: 2500 }, () => {
+      const x = __gammaLarge(2);
+      return x / (x + __gammaLarge(5));
+    });
+    expect(values).toEqual(expected);
+    expect(next()).toBe(after);
+  });
+
+  it("give beta samples for shapes whose sum overflows", () => {
+    // 1.7.0 threw here.
+    const values = beta(1.7e308, 1.7e308, [4], { dtype: "float64" }).data as Float64Array;
+    for (const value of values) expect(value).toBeCloseTo(0.5, 10);
+  });
+});
+
+describe("__randomBelow", () => {
+  it("reduces a word exactly like integer arithmetic", () => {
+    let state = 1;
+    const word = () => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return state;
+    };
+    let different = 0;
+    for (let i = 0; i < 50_000; i++) {
+      const bound = i % 3 === 0 ? 1 + (i % 50) : 2_097_152 - (i % 5000);
+      let w = word();
+      const first = w;
+      let used = 0;
+      const threshold = 2n ** 32n % BigInt(bound);
+      while ((BigInt(w) * BigInt(bound)) % 2n ** 32n < threshold) w = word();
+      const expected = Number((BigInt(w) * BigInt(bound)) >> 32n);
+      const end = state;
+      state = first;
+      const got = __randomBelow(() => (used++ === 0 ? first : word()) / 2 ** 32, bound);
+      if (got !== expected || state !== end) different++;
+    }
+    expect(different).toBe(0);
+  });
+});
+
+describe("svd", () => {
+  it("rebuilds tall, wide, square and rank-deficient matrices", () => {
+    for (const [m, n] of [
+      [9, 4],
+      [4, 9],
+      [12, 12],
+      [1, 5],
+      [5, 1],
+    ] as const) {
+      for (const deficient of [false, true]) {
+        const a = Array.from({ length: m }, (_, i) =>
+          Array.from({ length: n }, (_, j) => (deficient ? (i + 1) * (j + 1) : Math.sin(i * n + j)))
+        );
+        const [u, s, vt] = svd(tensor(a, { dtype: "float64" }), false);
+        const k = Math.min(m, n);
+        for (let i = 0; i < m; i++) {
+          for (let j = 0; j < n; j++) {
+            let sum = 0;
+            for (let r = 0; r < k; r++) {
+              sum += Number(u.at(i, r)) * Number(s.at(r)) * Number(vt.at(r, j));
+            }
+            expect(Math.abs(sum - (a[i]?.[j] as number))).toBeLessThan(1e-12 * (1 + m * n));
+          }
+        }
+      }
+    }
   });
 });
 

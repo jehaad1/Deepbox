@@ -103,6 +103,16 @@ function completeOrthonormalColumns(
   }
 }
 
+/** Apply a plane rotation to the columns `x[p .. p + len)` and `x[q .. q + len)`. */
+function rotate(x: Float64Array, p: number, q: number, len: number, c: number, s: number): void {
+  for (let i = 0; i < len; i++) {
+    const y = x[p + i] as number;
+    const z = x[q + i] as number;
+    x[p + i] = y * c + z * s;
+    x[q + i] = z * c - y * s;
+  }
+}
+
 /**
  * Golub-Reinsch core: Householder bidiagonalization followed by implicit-shift
  * QR on the bidiagonal. Requires `m >= n`.
@@ -120,10 +130,13 @@ function golubReinschCore(
   n: number,
   wantVectors: boolean
 ): { readonly a: Float64Array; readonly w: Float64Array; readonly vmat: Float64Array | null } {
-  const a = new Float64Array(Ain); // working copy; holds the reduced U on exit
+  // Column j of the matrix is a[j * m .. (j + 1) * m), so every loop below reads memory in order.
+  const a = transposeDense(Ain, m, n);
   const w = new Float64Array(n);
   const rv1 = new Float64Array(n);
   const vmat = wantVectors ? new Float64Array(n * n) : null;
+  const row = new Float64Array(n);
+  const sums = new Float64Array(m);
 
   let g = 0;
   let scale = 0;
@@ -137,26 +150,27 @@ function golubReinschCore(
     g = 0;
     let s = 0;
     scale = 0;
+    const ci = i * m;
     if (i < m) {
-      for (let k = i; k < m; k++) scale += Math.abs(a[k * n + i] as number);
+      for (let k = i; k < m; k++) scale += Math.abs(a[ci + k] as number);
       if (scale !== 0) {
         for (let k = i; k < m; k++) {
-          const val = (a[k * n + i] as number) / scale;
-          a[k * n + i] = val;
+          const val = (a[ci + k] as number) / scale;
+          a[ci + k] = val;
           s += val * val;
         }
-        let f = a[i * n + i] as number;
+        let f = a[ci + i] as number;
         g = -sign(Math.sqrt(s), f);
         const h = f * g - s;
-        a[i * n + i] = f - g;
+        a[ci + i] = f - g;
         for (let j = l; j < n; j++) {
+          const cj = j * m;
           let sum = 0;
-          for (let k = i; k < m; k++) sum += (a[k * n + i] as number) * (a[k * n + j] as number);
+          for (let k = i; k < m; k++) sum += (a[ci + k] as number) * (a[cj + k] as number);
           f = sum / h;
-          for (let k = i; k < m; k++)
-            a[k * n + j] = (a[k * n + j] as number) + f * (a[k * n + i] as number);
+          for (let k = i; k < m; k++) a[cj + k] = (a[cj + k] as number) + f * (a[ci + k] as number);
         }
-        for (let k = i; k < m; k++) a[k * n + i] = (a[k * n + i] as number) * scale;
+        for (let k = i; k < m; k++) a[ci + k] = (a[ci + k] as number) * scale;
       }
     }
     w[i] = scale * g;
@@ -164,25 +178,35 @@ function golubReinschCore(
     s = 0;
     scale = 0;
     if (i < m && i !== n - 1) {
-      for (let k = l; k < n; k++) scale += Math.abs(a[i * n + k] as number);
+      for (let k = l; k < n; k++) {
+        const val = a[k * m + i] as number;
+        row[k] = val;
+        scale += Math.abs(val);
+      }
       if (scale !== 0) {
         for (let k = l; k < n; k++) {
-          const val = (a[i * n + k] as number) / scale;
-          a[i * n + k] = val;
+          const val = (row[k] as number) / scale;
+          row[k] = val;
           s += val * val;
         }
-        const f = a[i * n + l] as number;
+        const f = row[l] as number;
         g = -sign(Math.sqrt(s), f);
         const h = f * g - s;
-        a[i * n + l] = f - g;
-        for (let k = l; k < n; k++) rv1[k] = (a[i * n + k] as number) / h;
-        for (let j = l; j < m; j++) {
-          let sum = 0;
-          for (let k = l; k < n; k++) sum += (a[j * n + k] as number) * (a[i * n + k] as number);
-          for (let k = l; k < n; k++)
-            a[j * n + k] = (a[j * n + k] as number) + sum * (rv1[k] as number);
+        row[l] = f - g;
+        for (let k = l; k < n; k++) rv1[k] = (row[k] as number) / h;
+        // sums[j] is the product of row j with the Householder vector.
+        sums.fill(0, l);
+        for (let k = l; k < n; k++) {
+          const ck = k * m;
+          const rk = row[k] as number;
+          for (let j = l; j < m; j++) sums[j] = (sums[j] as number) + (a[ck + j] as number) * rk;
         }
-        for (let k = l; k < n; k++) a[i * n + k] = (a[i * n + k] as number) * scale;
+        for (let k = l; k < n; k++) {
+          const ck = k * m;
+          const rk = rv1[k] as number;
+          for (let j = l; j < m; j++) a[ck + j] = (a[ck + j] as number) + (sums[j] as number) * rk;
+        }
+        for (let k = l; k < n; k++) a[k * m + i] = (row[k] as number) * scale;
       }
     }
     anorm = Math.max(anorm, Math.abs(w[i] as number) + Math.abs(rv1[i] as number));
@@ -191,48 +215,49 @@ function golubReinschCore(
   if (vmat !== null) {
     // Accumulation of right-hand transformations (V).
     for (let i = n - 1; i >= 0; i--) {
+      const vi = i * n;
       if (i < n - 1) {
         if (g !== 0) {
+          for (let k = l; k < n; k++) row[k] = a[k * m + i] as number;
+          for (let j = l; j < n; j++) vmat[vi + j] = (row[j] as number) / (row[l] as number) / g;
           for (let j = l; j < n; j++) {
-            vmat[j * n + i] = (a[i * n + j] as number) / (a[i * n + l] as number) / g;
-          }
-          for (let j = l; j < n; j++) {
+            const vj = j * n;
             let sum = 0;
+            for (let k = l; k < n; k++) sum += (row[k] as number) * (vmat[vj + k] as number);
             for (let k = l; k < n; k++)
-              sum += (a[i * n + k] as number) * (vmat[k * n + j] as number);
-            for (let k = l; k < n; k++)
-              vmat[k * n + j] = (vmat[k * n + j] as number) + sum * (vmat[k * n + i] as number);
+              vmat[vj + k] = (vmat[vj + k] as number) + sum * (vmat[vi + k] as number);
           }
         }
         for (let j = l; j < n; j++) {
-          vmat[i * n + j] = 0;
           vmat[j * n + i] = 0;
+          vmat[vi + j] = 0;
         }
       }
-      vmat[i * n + i] = 1;
+      vmat[vi + i] = 1;
       g = rv1[i] as number;
       l = i;
     }
 
     // Accumulation of left-hand transformations (U, stored back into a).
     for (let i = Math.min(m, n) - 1; i >= 0; i--) {
+      const ci = i * m;
       l = i + 1;
       g = w[i] as number;
-      for (let j = l; j < n; j++) a[i * n + j] = 0;
+      for (let j = l; j < n; j++) a[j * m + i] = 0;
       if (g !== 0) {
         g = 1 / g;
         for (let j = l; j < n; j++) {
+          const cj = j * m;
           let sum = 0;
-          for (let k = l; k < m; k++) sum += (a[k * n + i] as number) * (a[k * n + j] as number);
-          const f = (sum / (a[i * n + i] as number)) * g;
-          for (let k = i; k < m; k++)
-            a[k * n + j] = (a[k * n + j] as number) + f * (a[k * n + i] as number);
+          for (let k = l; k < m; k++) sum += (a[ci + k] as number) * (a[cj + k] as number);
+          const f = (sum / (a[ci + i] as number)) * g;
+          for (let k = i; k < m; k++) a[cj + k] = (a[cj + k] as number) + f * (a[ci + k] as number);
         }
-        for (let j = i; j < m; j++) a[j * n + i] = (a[j * n + i] as number) * g;
+        for (let j = i; j < m; j++) a[ci + j] = (a[ci + j] as number) * g;
       } else {
-        for (let j = i; j < m; j++) a[j * n + i] = 0;
+        for (let j = i; j < m; j++) a[ci + j] = 0;
       }
-      a[i * n + i] = (a[i * n + i] as number) + 1;
+      a[ci + i] = (a[ci + i] as number) + 1;
     }
   }
 
@@ -264,14 +289,7 @@ function golubReinschCore(
           h = 1 / h;
           c = g * h;
           s = -f * h;
-          if (wantVectors) {
-            for (let j = 0; j < m; j++) {
-              const y = a[j * n + nm] as number;
-              const z = a[j * n + i] as number;
-              a[j * n + nm] = y * c + z * s;
-              a[j * n + i] = z * c - y * s;
-            }
-          }
+          if (wantVectors) rotate(a, nm * m, i * m, m, c, s);
         }
       }
       const z0 = w[k] as number;
@@ -280,7 +298,7 @@ function golubReinschCore(
         if (z0 < 0) {
           w[k] = -z0;
           if (vmat !== null) {
-            for (let j = 0; j < n; j++) vmat[j * n + k] = -(vmat[j * n + k] as number);
+            for (let j = k * n; j < (k + 1) * n; j++) vmat[j] = -(vmat[j] as number);
           }
         }
         break;
@@ -315,14 +333,7 @@ function golubReinschCore(
         g = g * c - x * s;
         h = y * s;
         y *= c;
-        if (vmat !== null) {
-          for (let jj = 0; jj < n; jj++) {
-            const xx = vmat[jj * n + j] as number;
-            const zz = vmat[jj * n + i] as number;
-            vmat[jj * n + j] = xx * c + zz * s;
-            vmat[jj * n + i] = zz * c - xx * s;
-          }
-        }
+        if (vmat !== null) rotate(vmat, j * n, i * n, n, c, s);
         z = pythag(f, h);
         w[j] = z;
         if (z !== 0) {
@@ -332,14 +343,7 @@ function golubReinschCore(
         }
         f = c * g + s * y;
         x = c * y - s * g;
-        if (wantVectors) {
-          for (let jj = 0; jj < m; jj++) {
-            const yy = a[jj * n + j] as number;
-            const zz = a[jj * n + i] as number;
-            a[jj * n + j] = yy * c + zz * s;
-            a[jj * n + i] = zz * c - yy * s;
-          }
-        }
+        if (wantVectors) rotate(a, j * m, i * m, m, c, s);
       }
       rv1[l] = 0;
       rv1[k] = f;
@@ -377,8 +381,8 @@ function golubReinschSVD(
   for (let jj = 0; jj < n; jj++) {
     const col = idx[jj] ?? 0;
     s[jj] = Math.max(0, w[col] as number);
-    for (let i = 0; i < m; i++) U[i * n + jj] = a[i * n + col] as number;
-    for (let i = 0; i < n; i++) V[i * n + jj] = vmat[i * n + col] as number;
+    for (let i = 0; i < m; i++) U[i * n + jj] = a[col * m + i] as number;
+    for (let i = 0; i < n; i++) V[i * n + jj] = vmat[col * n + i] as number;
   }
   return { U, s, V };
 }

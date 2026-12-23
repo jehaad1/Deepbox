@@ -51,6 +51,8 @@ exports were removed or renamed.
 - **Seeded matrices without WebAssembly SIMD.** `makeSPDMatrix` and
   `makeLowRankMatrix` give the same matrix for a seed in every runtime, up to
   rounding.
+- **`random.beta` with very large shapes.** It threw when the sum of the two shapes
+  overflows. It now returns samples.
 
 ### Security
 
@@ -75,8 +77,9 @@ exports were removed or renamed.
 - **float32 kernels.** The `sum`, `max` and `min` reductions use four accumulators, and
   the `sin`, `cos`, `tanh`, `sinh`, `cosh`, `expm1` and logarithm kernels keep their
   constants in registers.
-- **Random and statistics.** Normal samples, `bootstrap` and `gaussian_kde` are faster.
-  Seeded sequences do not change.
+- **Random and statistics.** Normal, gamma, chi-squared and beta samples, `bootstrap`,
+  `gaussian_kde`, shuffling and the solvers that shuffle (`LinearSVC`, `LinearSVR`) are
+  faster. Seeded sequences do not change.
 
 ## [1.7.0] - 2026-12-11
 

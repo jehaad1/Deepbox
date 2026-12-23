@@ -308,6 +308,82 @@ export class __SeededRandom {
     s[2] = c;
     s[3] = d;
   }
+
+  /**
+   * Fill `target` with Gamma(shape, 1) samples times `scale` (Marsaglia and Tsang), for shapes of
+   * at least 1. Elements with an odd index use `oddShape`.
+   *
+   * The state lives in locals, as in {@link fillNormal}.
+   */
+  fillGamma(
+    target: Float64Array | Float32Array,
+    shape: number,
+    scale: number,
+    oddShape: number = shape
+  ): void {
+    const even = shape - 1 / 3;
+    const evenC = 1 / Math.sqrt(9 * even);
+    const odd = oddShape - 1 / 3;
+    const oddC = 1 / Math.sqrt(9 * odd);
+    const kn = zigKn ?? zigInit();
+    const wn = zigWn;
+    const s = this.s;
+    let s0 = s[0] as number;
+    let s1 = s[1] as number;
+    let s2 = s[2] as number;
+    let s3 = s[3] as number;
+    for (let i = 0; i < target.length; i++) {
+      const d = (i & 1) === 0 ? even : odd;
+      const c = (i & 1) === 0 ? evenC : oddC;
+      for (;;) {
+        let sum = (s0 + s3) | 0;
+        const hz = (((sum << 7) | (sum >>> 25)) + s0) | 0;
+        let t = (s1 << 9) | 0;
+        s2 = (s2 ^ s0) | 0;
+        s3 = (s3 ^ s1) | 0;
+        s1 = (s1 ^ s2) | 0;
+        s0 = (s0 ^ s3) | 0;
+        s2 = (s2 ^ t) | 0;
+        s3 = (s3 << 11) | (s3 >>> 21) | 0;
+        const iz = hz & 127;
+        let x: number;
+        if (Math.abs(hz) < (kn[iz] as number)) {
+          x = hz * (wn[iz] as number);
+        } else {
+          s[0] = s0;
+          s[1] = s1;
+          s[2] = s2;
+          s[3] = s3;
+          x = this.normalTail(hz, iz);
+          s0 = s[0] as number;
+          s1 = s[1] as number;
+          s2 = s[2] as number;
+          s3 = s[3] as number;
+        }
+        let v = 1 + c * x;
+        if (v <= 0) continue;
+        v = v * v * v;
+        sum = (s0 + s3) | 0;
+        const u = ((((sum << 7) | (sum >>> 25)) + s0) >>> 0) / 4294967296;
+        t = (s1 << 9) | 0;
+        s2 = (s2 ^ s0) | 0;
+        s3 = (s3 ^ s1) | 0;
+        s1 = (s1 ^ s2) | 0;
+        s0 = (s0 ^ s3) | 0;
+        s2 = (s2 ^ t) | 0;
+        s3 = (s3 << 11) | (s3 >>> 21) | 0;
+        const x2 = x * x;
+        if (u < 1 - 0.0331 * x2 * x2 || Math.log(u) < 0.5 * x2 + d * (1 - v + Math.log(v))) {
+          target[i] = d * v * scale;
+          break;
+        }
+      }
+    }
+    s[0] = s0;
+    s[1] = s1;
+    s[2] = s2;
+    s[3] = s3;
+  }
 }
 
 /**
@@ -346,17 +422,16 @@ export function __randomBelow(random: () => number, bound: number): number {
     return Math.floor((x / 4294967296) * bound);
   }
   if (bound <= 2097152) {
-    let m = x * bound;
-    let low = m % 4294967296;
+    // The low 32 bits of the exact product. An integer product is much faster than a remainder.
+    let low = Math.imul(x, bound) >>> 0;
     if (low < bound) {
       const threshold = 4294967296 % bound;
       while (low < threshold) {
         x = random() * 4294967296;
-        m = x * bound;
-        low = m % 4294967296;
+        low = Math.imul(x, bound) >>> 0;
       }
     }
-    return Math.floor(m / 4294967296);
+    return Math.floor((x * bound) / 4294967296);
   }
   if (bound <= 4294967296) {
     const limit = Math.floor(4294967296 / bound) * bound;
@@ -671,33 +746,7 @@ export function __gammaLarge(shape: number): number {
 
   // Marsaglia-Tsang constants.
   const d = shape - 1 / 3;
-  const c = 1 / Math.sqrt(9 * d);
-
-  // Rejection sampling loop.
-  while (true) {
-    let x: number;
-    let v: number;
-
-    // Generate a candidate using a standard normal.
-    do {
-      x = __normalRandom();
-      v = 1 + c * x;
-    } while (v <= 0);
-
-    // Cube v.
-    v = v * v * v;
-    const u = __random();
-
-    // Quick acceptance.
-    if (u < 1 - 0.0331 * x * x * x * x) {
-      return d * v;
-    }
-
-    // Squeeze test.
-    if (Math.log(u) < 0.5 * x * x + d * (1 - v + Math.log(v))) {
-      return d * v;
-    }
-  }
+  return __gammaLargePrecomputed(d, 1 / Math.sqrt(9 * d));
 }
 
 /**
@@ -724,5 +773,26 @@ export function __gammaLargePrecomputed(d: number, c: number): number {
     if (Math.log(u) < 0.5 * x2 + d * (1 - v + Math.log(v))) {
       return d * v;
     }
+  }
+}
+
+/**
+ * Fill `target` with Gamma(shape, 1) samples times `scale`, for `shape >= 1`. The samples are the
+ * same as from repeated {@link __gammaLarge} calls. Elements with an odd index use `oddShape`.
+ *
+ * @internal
+ */
+export function __fillGammaLarge(
+  target: Float64Array | Float32Array,
+  shape: number,
+  scale: number,
+  oddShape: number = shape
+): void {
+  if (__rng) {
+    __rng.fillGamma(target, shape, scale, oddShape);
+    return;
+  }
+  for (let i = 0; i < target.length; i++) {
+    target[i] = __gammaLarge((i & 1) === 0 ? shape : oddShape) * scale;
   }
 }

@@ -15,6 +15,7 @@ import { simdUnaryF32 } from "../core/backend/cpu_simd";
 import { type Tensor, Tensor as TensorClass, type TypedArray } from "../ndarray";
 import {
   __clearSeed,
+  __fillGammaLarge,
   __fillNormal,
   __fillUint32,
   __fillUniform,
@@ -1400,8 +1401,10 @@ export function gamma(
   const dtype = resolveFloatDType(opts.dtype, "gamma");
   const data = allocateFloatBuffer(dtype, size);
 
-  for (let i = 0; i < size; i++) {
-    data[i] = sampleGammaUnit(shape_param) * scale;
+  if (shape_param >= 1) {
+    __fillGammaLarge(data, shape_param, scale);
+  } else {
+    for (let i = 0; i < size; i++) data[i] = sampleGammaUnit(shape_param) * scale;
   }
 
   return TensorClass.fromTypedArray({
@@ -1473,28 +1476,19 @@ export function beta(
         : 1 / (1 + Math.exp(diff));
     }
   } else {
-    for (let i = 0; i < size; i++) {
-      let sampled = false;
-      for (let attempt = 0; attempt < 1024; attempt++) {
-        const x = sampleGammaUnit(alpha);
-        const y = sampleGammaUnit(beta_param);
+    // Pairs of gamma samples (x, y) in blocks. Their sum is positive and finite: a shape of at
+    // least 1 cannot give 0, and dividing first avoids overflow for very large shapes.
+    const pairs = new Float64Array(2 * Math.min(size, 1024));
+    const scale = 1 / Math.max(alpha, beta_param);
+    for (let start = 0; start < size; start += 1024) {
+      const count = Math.min(size - start, 1024);
+      __fillGammaLarge(pairs.subarray(0, 2 * count), alpha, 1, beta_param);
+      for (let i = 0; i < count; i++) {
+        const x = pairs[2 * i] as number;
+        const y = pairs[2 * i + 1] as number;
         const sum = x + y;
-        if (!Number.isFinite(sum) || sum <= 0) {
-          continue;
-        }
-        const value = x / sum;
-        if (Number.isFinite(value) && value >= 0 && value <= 1) {
-          data[i] = value;
-          sampled = true;
-          break;
-        }
-      }
-      if (!sampled) {
-        throw new InvalidParameterError(
-          "beta sampling failed to produce a finite sample",
-          "alpha/beta_param",
-          { alpha, beta_param }
-        );
+        data[start + i] =
+          sum < Number.POSITIVE_INFINITY ? x / sum : (x * scale) / (x * scale + y * scale);
       }
     }
   }
@@ -2855,8 +2849,10 @@ export function chi2(df: number, shape: Shape = [], opts: RandomOptions = {}): T
   const dtype = resolveFloatDType(opts.dtype, "chi2");
   const data = allocateFloatBuffer(dtype, size);
 
-  for (let i = 0; i < size; i++) {
-    data[i] = sampleGamma(df / 2, 2);
+  if (df >= 2) {
+    __fillGammaLarge(data, df / 2, 2);
+  } else {
+    for (let i = 0; i < size; i++) data[i] = sampleGamma(df / 2, 2);
   }
 
   return TensorClass.fromTypedArray({
