@@ -36,6 +36,9 @@ exports were removed or renamed.
   returned the first operand unchanged, and large inputs could throw
   `RuntimeError: memory access out of bounds`. The `Tensor` and `GradTensor`
   methods of the same name were affected too. 1.6.0 and earlier are not affected.
+- **Element-wise operations on tensors made from a longer array.** In 1.7.0, `add`, `sub`,
+  `mul` and `div` of tensors with 256 or more elements threw `RangeError: offset is out of
+  bounds` when the array passed to `Tensor.fromTypedArray` was longer than the tensor.
 - **float32 math functions.** `sin` and `cos` lost all correct digits near some
   multiples of pi / 2 and are now within 2 ULP for inputs up to 8,192. `log1p` and
   `expm1` are within 3 ULP, `tanh` within 4, and `sinh` and `cosh` within 6.
@@ -75,10 +78,18 @@ exports were removed or renamed.
 
 - **Matrix products.** `dot` and `matmul` use wider kernels, and strided, doubly
   transposed, mixed float32 and float64, batched and small float64 products now use
-  the accelerator too. Results are the same bits as before.
+  the accelerator too. Results are the same bits as before, except where a product overflowed.
 - **New element-wise kernels.** float32 `exp2`, `atan` and `atan2`, and float32 and
   float64 `where`, `diff`, `trapz`, `nanmax` and `nanmin`, run on the accelerator from
   128 to 256 elements.
+- **Broadcasting.** Element-wise operations, comparisons, logical operations and `where`
+  with a scalar, a row, a column or any other axis of size 1 no longer call a function per
+  element. Common cases with 100,000 elements are 5 to 35 times faster.
+- **Less overhead per operation.** Creating a tensor and checking shapes allocates less, so
+  small operations are faster too: `add` of 100 elements uses 60% less heap memory, `slice`
+  95% less.
+- **More accelerated operations.** float32 `sign` and `cbrt`, `mod`, transposed copies, and
+  logical operations on bool tensors.
 - **float32 kernels.** The `sum`, `max` and `min` reductions use four accumulators, and
   the `sin`, `cos`, `tanh`, `sinh`, `cosh`, `expm1` and logarithm kernels keep their
   constants in registers.
