@@ -15,13 +15,14 @@ import {
   im2colGrad,
   parameter,
 } from "../../ndarray";
-import { readAsNumber, requireNumericData } from "../../ndarray/ops/_internal";
 import { dispatchPool2d, dispatchPool2dBackward } from "../../ndarray/ops/device_dispatch";
-import { isContiguous, offsetFromFlatIndex } from "../../ndarray/tensor/strides";
-import { computeStrides, Tensor } from "../../ndarray/tensor/Tensor";
+import { Tensor } from "../../ndarray/tensor/Tensor";
 import { Module } from "../module/Module";
+import { fusedConv } from "./_conv";
 import {
   allPlain,
+  denseFloat64,
+  hostNumbers,
   type LayerDType,
   resolveLayerDtype,
   settle,
@@ -71,39 +72,14 @@ function promoteFloat(...dtypes: DType[]): DType {
   return dtypes.includes("float64") ? "float64" : "float32";
 }
 
-/**
- * Materialize any numeric tensor (including non-contiguous views) into a
- * contiguous, logical-order Float64Array. Used by convolution layers whose
- * hand-written forward/backward kernels index elements in row-major order.
- */
-function denseFloat64(t: Tensor): Float64Array {
-  if (t.isDeviceTensor) {
-    throw new DeviceError(
-      `This layer runs on the host and cannot read a tensor stored on device "${t.device}"; ` +
-        "move it back with `await tensor.cpu()` first"
-    );
-  }
-  const out = new Float64Array(t.size);
-  const data = requireNumericData(t.data, "conv");
-  const contig = isContiguous(t.shape, t.strides);
-  const logical = computeStrides(t.shape);
-  for (let i = 0; i < t.size; i++) {
-    const off = contig ? t.offset + i : offsetFromFlatIndex(i, logical, t.strides, t.offset);
-    out[i] = readAsNumber(data, off);
-  }
-  return out;
-}
-
 function floatTensor(
-  data: Float64Array,
+  data: Float32Array | Float64Array,
   shape: readonly number[],
   device: Tensor["device"],
   dtype: DType
 ): Tensor {
-  return castTo(
-    Tensor.fromTypedArray({ data, shape: [...shape], dtype: "float64", device }),
-    dtype
-  );
+  const from = data instanceof Float32Array ? "float32" : "float64";
+  return castTo(Tensor.fromTypedArray({ data, shape: [...shape], dtype: from, device }), dtype);
 }
 
 /** Input window `[lo, hi)` of a sliding kernel at output index `o`, clipped to `[0, inSize)`. */
@@ -173,8 +149,10 @@ function pool3d(
   const outW = aW.lo.length;
   const inPlane = inD * inH * inW;
   const outSize = planes * outD * outH * outW;
-  const x = denseFloat64(input.tensor);
-  const out = new Float64Array(outSize);
+  const x = hostNumbers(input.tensor, "conv");
+  const outDtype = isFloatDType(input.tensor.dtype) ? input.tensor.dtype : "float64";
+  const single = outDtype === "float32";
+  const out = single ? new Float32Array(outSize) : new Float64Array(outSize);
   const argmax = mode === "max" ? new Int32Array(outSize).fill(-1) : null;
 
   const windowCount = (od: number, oh: number, ow: number): number =>
@@ -231,15 +209,19 @@ function pool3d(
 
   const inShape = input.tensor.shape;
   const device = input.tensor.device;
-  const outDtype = isFloatDType(input.tensor.dtype) ? input.tensor.dtype : "float64";
   const outTensor = floatTensor(out, outShape, device, outDtype);
+  // Without overlap every element gets at most one contribution, so no float64 sum is needed.
+  const disjoint = axes.every(({ lo, hi }) =>
+    lo.every((at, i) => i === 0 || at >= (hi[i - 1] ?? 0))
+  );
 
   return customOp(outTensor, [
     [
       input,
       (g: Tensor): Tensor => {
-        const go = denseFloat64(g);
-        const gi = new Float64Array(input.tensor.size);
+        const go = hostNumbers(g, "conv");
+        const size = input.tensor.size;
+        const gi = single && disjoint ? new Float32Array(size) : new Float64Array(size);
         if (argmax) {
           for (let k = 0; k < outSize; k++) {
             const idx = argmax[k] ?? -1;
@@ -268,7 +250,7 @@ function pool3d(
             }
           }
         }
-        return gradLike(floatTensor(gi, inShape, device, "float64"), input.tensor);
+        return floatTensor(gi, inShape, device, outDtype);
       },
     ],
   ]);
@@ -674,6 +656,32 @@ function conv2dForward(
   const groups = geo.groups;
   const groupOut = outC / groups;
 
+  const fullH = convOutSize(inH, kH, geo.stride[0], dH, padH, padH);
+  const fullW = convOutSize(inW, kW, geo.stride[1], dW, padW, padW);
+  // Surplus leading outputs of an uneven "same" padding.
+  const leadH = padH - geo.before[0];
+  const leadW = padW - geo.before[1];
+
+  if (dH === 1 && dW === 1 && leadH === 0 && leadW === 0) {
+    const fused = fusedConv(
+      input,
+      weight,
+      bias,
+      {
+        channels: groupIn,
+        height: inH,
+        width: inW,
+        kernel: geo.kernel,
+        stride: geo.stride,
+        padding: [padH, padW],
+        outH: fullH,
+        outW: fullW,
+      },
+      groups
+    );
+    if (fused) return fused;
+  }
+
   // (outC, groupIn * kEffH * kEffW)
   let weightFlat: GradTensor;
   if (dH === 1 && dW === 1) {
@@ -705,13 +713,8 @@ function conv2dForward(
   }
   const out = parts.length === 1 ? (parts[0] as GradTensor) : concatGrad(parts, 2);
 
-  const fullH = convOutSize(inH, kH, geo.stride[0], dH, padH, padH);
-  const fullW = convOutSize(inW, kW, geo.stride[1], dW, padW, padW);
   let result = out.transpose([0, 2, 1]).reshape([batch, outC, fullH, fullW]);
 
-  // Crop the surplus leading outputs of an uneven "same" padding.
-  const leadH = padH - geo.before[0];
-  const leadW = padW - geo.before[1];
   if (leadH > 0 || leadW > 0) {
     const outH = convOutSize(inH, kH, geo.stride[0], dH, geo.before[0], geo.after[0]);
     const outW = convOutSize(inW, kW, geo.stride[1], dW, geo.before[1], geo.after[1]);
@@ -1688,9 +1691,9 @@ export class ConvTranspose2d extends Module {
     const inputTensor = input.tensor;
     const weightTensor = this.weight_.tensor;
     const biasTensor = this.useBias && this.bias_ ? this.bias_.tensor : null;
-    const inFlat = denseFloat64(inputTensor);
-    const wFlat = denseFloat64(weightTensor);
-    const biasFlat = biasTensor ? denseFloat64(biasTensor) : null;
+    const inFlat = denseFloat64(inputTensor, "conv");
+    const wFlat = denseFloat64(weightTensor, "conv");
+    const biasFlat = biasTensor ? denseFloat64(biasTensor, "conv") : null;
 
     const outC = this.outChannels;
     const inPerGroup = inC / this.groups;
@@ -1750,7 +1753,7 @@ export class ConvTranspose2d extends Module {
     grads.push([
       input,
       (g: Tensor): Tensor => {
-        const go = denseFloat64(g);
+        const go = denseFloat64(g, "conv");
         const gi = new Float64Array(batch * inC * inPlane);
         for (let b = 0; b < batch; b++) {
           for (let ic = 0; ic < inC; ic++) {
@@ -1787,7 +1790,7 @@ export class ConvTranspose2d extends Module {
     grads.push([
       this.weight_,
       (g: Tensor): Tensor => {
-        const go = denseFloat64(g);
+        const go = denseFloat64(g, "conv");
         const gw = new Float64Array(inC * outPerGroup * kArea);
         for (let b = 0; b < batch; b++) {
           for (let ic = 0; ic < inC; ic++) {
@@ -1827,7 +1830,7 @@ export class ConvTranspose2d extends Module {
       grads.push([
         this.bias_,
         (g: Tensor): Tensor => {
-          const go = denseFloat64(g);
+          const go = denseFloat64(g, "conv");
           const gb = new Float64Array(outC);
           for (let b = 0; b < batch; b++) {
             for (let oc = 0; oc < outC; oc++) {
@@ -2521,9 +2524,9 @@ export class ConvTranspose1d extends Module {
     const inputTensor = input.tensor;
     const weightTensor = this.weight_.tensor;
     const biasTensor = this.useBias && this.bias_ ? this.bias_.tensor : null;
-    const inFlat = denseFloat64(inputTensor);
-    const wFlat = denseFloat64(weightTensor);
-    const biasFlat = biasTensor ? denseFloat64(biasTensor) : null;
+    const inFlat = denseFloat64(inputTensor, "conv");
+    const wFlat = denseFloat64(weightTensor, "conv");
+    const biasFlat = biasTensor ? denseFloat64(biasTensor, "conv") : null;
     const outC = this.outChannels;
 
     const outArr = new Float64Array(batch * outC * outL);
@@ -2566,7 +2569,7 @@ export class ConvTranspose1d extends Module {
       [
         input,
         (g: Tensor): Tensor => {
-          const go = denseFloat64(g);
+          const go = denseFloat64(g, "conv");
           const gi = new Float64Array(batch * inC * inL);
           for (let b = 0; b < batch; b++) {
             for (let ic = 0; ic < inC; ic++) {
@@ -2592,7 +2595,7 @@ export class ConvTranspose1d extends Module {
       [
         this.weight_,
         (g: Tensor): Tensor => {
-          const go = denseFloat64(g);
+          const go = denseFloat64(g, "conv");
           const gw = new Float64Array(inC * outC * kS);
           for (let b = 0; b < batch; b++) {
             for (let ic = 0; ic < inC; ic++) {
@@ -2621,7 +2624,7 @@ export class ConvTranspose1d extends Module {
       grads.push([
         this.bias_,
         (g: Tensor): Tensor => {
-          const go = denseFloat64(g);
+          const go = denseFloat64(g, "conv");
           const gb = new Float64Array(outC);
           for (let b = 0; b < batch; b++) {
             for (let oc = 0; oc < outC; oc++) {
@@ -2843,9 +2846,9 @@ export class Conv3d extends Module {
     const inputTensor = input.tensor;
     const weightTensor = this.weight_.tensor;
     const biasTensor = this.useBias && this.bias_ ? this.bias_.tensor : null;
-    const inFlat = denseFloat64(inputTensor);
-    const wFlat = denseFloat64(weightTensor);
-    const biasFlat = biasTensor ? denseFloat64(biasTensor) : null;
+    const inFlat = denseFloat64(inputTensor, "conv");
+    const wFlat = denseFloat64(weightTensor, "conv");
+    const biasFlat = biasTensor ? denseFloat64(biasTensor, "conv") : null;
     const outC = this.outChannels;
 
     const inHW = inH * inW;
@@ -2900,7 +2903,7 @@ export class Conv3d extends Module {
       [
         input,
         (g: Tensor): Tensor => {
-          const go = denseFloat64(g);
+          const go = denseFloat64(g, "conv");
           const gi = new Float64Array(batch * inC * inVol);
           for (let b = 0; b < batch; b++) {
             for (let oc = 0; oc < outC; oc++) {
@@ -2944,7 +2947,7 @@ export class Conv3d extends Module {
       [
         this.weight_,
         (g: Tensor): Tensor => {
-          const go = denseFloat64(g);
+          const go = denseFloat64(g, "conv");
           const gw = new Float64Array(outC * groupIn * kVol);
           for (let b = 0; b < batch; b++) {
             for (let oc = 0; oc < outC; oc++) {
@@ -2991,7 +2994,7 @@ export class Conv3d extends Module {
       grads.push([
         this.bias_,
         (g: Tensor): Tensor => {
-          const go = denseFloat64(g);
+          const go = denseFloat64(g, "conv");
           const gb = new Float64Array(outC);
           for (let b = 0; b < batch; b++) {
             for (let oc = 0; oc < outC; oc++) {

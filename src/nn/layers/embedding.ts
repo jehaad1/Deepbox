@@ -8,32 +8,13 @@
  * @see {@link https://deepbox.dev/docs/nn-module | Deepbox documentation}
  */
 
-import { DeviceError, type DType, DTypeError, InvalidParameterError, ShapeError } from "../../core";
+import { type DType, DTypeError, InvalidParameterError, ShapeError } from "../../core";
 import { type AnyTensor, customOp, GradTensor, parameter, randn } from "../../ndarray";
-import { readAsNumber, requireNumericData } from "../../ndarray/ops/_internal";
-import { isContiguous, offsetFromFlatIndex } from "../../ndarray/tensor/strides";
-import { computeStrides, Tensor } from "../../ndarray/tensor/Tensor";
+import { requireNumericData } from "../../ndarray/ops/_internal";
+import { isContiguous } from "../../ndarray/tensor/strides";
+import { Tensor } from "../../ndarray/tensor/Tensor";
 import { Module } from "../module/Module";
-import { allPlain, type LayerDType, resolveLayerDtype, settle } from "./_shared";
-
-/** Materialize a numeric tensor into a contiguous logical-order Float64Array. */
-function denseFloat64Embed(t: Tensor): Float64Array {
-  if (t.isDeviceTensor) {
-    throw new DeviceError(
-      `This layer runs on the host and cannot read a tensor stored on device "${t.device}"; ` +
-        "move it back with `await tensor.cpu()` first"
-    );
-  }
-  const out = new Float64Array(t.size);
-  const data = requireNumericData(t.data, "Embedding");
-  const contig = isContiguous(t.shape, t.strides);
-  const logical = computeStrides(t.shape);
-  for (let i = 0; i < t.size; i++) {
-    const off = contig ? t.offset + i : offsetFromFlatIndex(i, logical, t.strides, t.offset);
-    out[i] = readAsNumber(data, off);
-  }
-  return out;
-}
+import { allPlain, hostNumbers, type LayerDType, resolveLayerDtype, settle } from "./_shared";
 
 /**
  * Read the logical elements of an index tensor and check that each one is an
@@ -42,7 +23,7 @@ function denseFloat64Embed(t: Tensor): Float64Array {
  * @throws {InvalidParameterError} If an index is NaN, infinite, not an integer, or out of range
  */
 function readIndices(t: Tensor, layer: string, limit: number): Int32Array {
-  const values = denseFloat64Embed(t);
+  const values = hostNumbers(t, "Embedding");
   const out = new Int32Array(values.length);
   for (let i = 0; i < values.length; i++) {
     const v = values[i] as number;
@@ -117,15 +98,15 @@ function zeroRow(weight: GradTensor, row: number, embeddingDim: number): void {
 }
 
 /** Cast a float64 result to the dtype of the weight table. */
-function weightTyped(data: Float64Array, shape: readonly number[], like: Tensor): Tensor {
-  const out = Tensor.fromTypedArray({
-    data,
-    shape: [...shape],
-    dtype: "float64",
-    device: like.device,
-  });
+function weightTyped(
+  data: Float32Array | Float64Array,
+  shape: readonly number[],
+  like: Tensor
+): Tensor {
+  const from = data instanceof Float32Array ? "float32" : "float64";
+  const out = Tensor.fromTypedArray({ data, shape: [...shape], dtype: from, device: like.device });
   const dtype: DType = like.dtype;
-  return dtype === "float64" || dtype === "string" ? out : out.astype(dtype);
+  return dtype === from || dtype === "string" ? out : out.astype(dtype);
 }
 
 /**
@@ -254,7 +235,7 @@ export class Embedding extends Module {
     if (target instanceof BigInt64Array || Array.isArray(target)) {
       throw new DTypeError("Embedding weight storage must be floating point");
     }
-    const values = denseFloat64Embed(source);
+    const values = hostNumbers(source, "Embedding");
     for (let i = 0; i < values.length; i++) target[i] = values[i] as number;
     if (options.freeze ?? true) layer.freezeParameters(["weight"]);
     return layer;
@@ -296,13 +277,15 @@ export class Embedding extends Module {
     const direct =
       !(weightData instanceof BigInt64Array) &&
       isContiguous(weightTensor.shape, weightTensor.strides);
-    const table: ArrayLike<number> = direct ? weightData : denseFloat64Embed(weightTensor);
+    const table: ArrayLike<number> = direct ? weightData : hostNumbers(weightTensor, "Embedding");
     const tableBase = direct ? weightTensor.offset : 0;
 
     // Output shape: (*indices.shape, embeddingDim). The padding row is returned like any
     // other row (PyTorch); only its gradient is blocked in the backward pass.
     const outShape = [...idx.shape, embDim];
-    const outData = new Float64Array(numIdx * embDim);
+    const outSize = numIdx * embDim;
+    const outData =
+      weightTensor.dtype === "float32" ? new Float32Array(outSize) : new Float64Array(outSize);
     for (let i = 0; i < numIdx; i++) {
       const index = resolved[i] as number;
       const rowStart = tableBase + index * embDim;
@@ -316,7 +299,7 @@ export class Embedding extends Module {
       [
         this.weight_,
         (g: Tensor): Tensor => {
-          const go = denseFloat64Embed(g);
+          const go = hostNumbers(g, "Embedding");
           const gw = new Float64Array(numEmbeddings * embDim);
           for (let i = 0; i < numIdx; i++) {
             const index = resolved[i] as number;
@@ -496,7 +479,7 @@ export class EmbeddingBag extends Module {
       if (off.ndim !== 1) {
         throw new ShapeError(`EmbeddingBag offsets must be 1-D; got ${off.ndim}-D`);
       }
-      const given = denseFloat64Embed(off);
+      const given = hostNumbers(off, "Embedding");
       const total = idx.size;
       const numBags = this.includeLastOffset ? Math.max(0, given.length - 1) : given.length;
       starts = new Int32Array(numBags + 1);
@@ -538,7 +521,7 @@ export class EmbeddingBag extends Module {
     const direct =
       !(weightData instanceof BigInt64Array) &&
       isContiguous(weightTensor.shape, weightTensor.strides);
-    const table: ArrayLike<number> = direct ? weightData : denseFloat64Embed(weightTensor);
+    const table: ArrayLike<number> = direct ? weightData : hostNumbers(weightTensor, "Embedding");
     const tableBase = direct ? weightTensor.offset : 0;
 
     const outData = new Float64Array(numBags * embDim);
@@ -590,7 +573,7 @@ export class EmbeddingBag extends Module {
       [
         this.weight_,
         (g: Tensor): Tensor => {
-          const go = denseFloat64Embed(g);
+          const go = hostNumbers(g, "Embedding");
           const gw = new Float64Array(numEmbeddings * embDim);
           for (let b = 0; b < numBags; b++) {
             const outStart = b * embDim;

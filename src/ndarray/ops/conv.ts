@@ -4,7 +4,7 @@
 
 import type { Shape } from "../../core";
 import { DTypeError, dtypeToTypedArrayCtor, InvalidParameterError, ShapeError } from "../../core";
-import { computeStrides, Tensor } from "../tensor/Tensor";
+import { Tensor } from "../tensor/Tensor";
 import { dispatchCol2im, dispatchIm2col } from "./device_dispatch";
 
 function validateConvPair(
@@ -26,6 +26,89 @@ function validateConvPair(
         name,
         pair
       );
+    }
+  }
+}
+
+/** Sizes of the sliding windows of one image. */
+export type WindowPlan = {
+  readonly channels: number;
+  readonly height: number;
+  readonly width: number;
+  readonly kernel: readonly [number, number];
+  readonly stride: readonly [number, number];
+  readonly padding: readonly [number, number];
+  readonly outH: number;
+  readonly outW: number;
+};
+
+/** Channel, row and column strides of an image. */
+type ImageStrides = readonly [number, number, number];
+
+/**
+ * Copy every window of one image to a row of `dst` (channels, then kernel rows and columns).
+ * Positions in the padding are skipped, so `dst` must hold zeros there. The loop only copies
+ * elements and serves int64 arrays too.
+ */
+export function gatherWindows(
+  src: Float64Array | Float32Array,
+  from: number,
+  [sC, sY, sX]: ImageStrides,
+  dst: Float64Array | Float32Array,
+  to: number,
+  { channels, height, width, kernel, stride, padding, outH, outW }: WindowPlan
+): void {
+  const [kH, kW] = kernel;
+  const size = channels * kH * kW;
+  for (let oh = 0; oh < outH; oh++) {
+    const top = oh * stride[0] - padding[0];
+    const last = Math.min(kH, height - top);
+    for (let c = 0; c < channels; c++) {
+      for (let kh = Math.max(0, -top); kh < last; kh++) {
+        const row = from + c * sC + (top + kh) * sY;
+        let at = to + oh * outW * size + (c * kH + kh) * kW;
+        for (let ow = 0; ow < outW; ow++, at += size) {
+          const left = ow * stride[1] - padding[1];
+          const end = Math.min(kW, width - left);
+          for (let kw = left < 0 ? -left : 0; kw < end; kw++) {
+            dst[at + kw] = src[row + (left + kw) * sX] as number;
+          }
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Adjoint of {@link gatherWindows}: add every window to its place in one row-major image. `sWin`
+ * and `sEl` are the strides between windows and between the elements of a window.
+ */
+export function scatterWindows(
+  src: Float64Array | Float32Array,
+  from: number,
+  sWin: number,
+  sEl: number,
+  dst: Float64Array | Float32Array,
+  to: number,
+  { channels, height, width, kernel, stride, padding, outH, outW }: WindowPlan
+): void {
+  const [kH, kW] = kernel;
+  for (let c = 0; c < channels; c++) {
+    for (let oh = 0; oh < outH; oh++) {
+      const top = oh * stride[0] - padding[0];
+      const last = Math.min(kH, height - top);
+      for (let kh = Math.max(0, -top); kh < last; kh++) {
+        const row = to + (c * height + top + kh) * width;
+        let at = from + oh * outW * sWin + (c * kH + kh) * kW * sEl;
+        for (let ow = 0; ow < outW; ow++, at += sWin) {
+          const left = ow * stride[1] - padding[1];
+          const end = Math.min(kW, width - left);
+          for (let kw = left < 0 ? -left : 0; kw < end; kw++) {
+            const o = row + left + kw;
+            dst[o] = (dst[o] as number) + (src[at + kw * sEl] as number);
+          }
+        }
+      }
     }
   }
 }
@@ -101,8 +184,6 @@ export function im2col(
   const width = input.shape[3] ?? 0;
 
   const [kH, kW] = kernelSize;
-  const [sH, sW] = stride;
-  const [pH, pW] = padding;
 
   const [outH, outW] = convOutputSize("im2col", height, width, kernelSize, stride, padding);
 
@@ -130,41 +211,11 @@ export function im2col(
   const src = inputData as Float64Array;
   const dst = outData as Float64Array;
 
-  const iStride0 = input.strides[0] ?? 0;
-  const iStride1 = input.strides[1] ?? 0;
-  const iStride2 = input.strides[2] ?? 0;
-  const iStride3 = input.strides[3] ?? 0;
-  const kArea = kH * kW;
-
+  const [s0, s1, s2, s3] = input.strides as [number, number, number, number];
+  const plan = { channels, height, width, kernel: kernelSize, stride, padding, outH, outW };
   for (let b = 0; b < batch; b++) {
-    const inputBatchOffset = input.offset + b * iStride0;
-    let rowOffset = b * outPixels * colSize;
-
-    for (let oh = 0; oh < outH; oh++) {
-      const ihBase = oh * sH - pH;
-      for (let ow = 0; ow < outW; ow++) {
-        const iwBase = ow * sW - pW;
-        // Kernel columns whose input column lies inside the image.
-        const kwLo = Math.max(0, -iwBase);
-        const kwHi = Math.min(kW, width - iwBase);
-
-        for (let c = 0; c < channels; c++) {
-          const channelOffset = inputBatchOffset + c * iStride1;
-          const colBase = rowOffset + c * kArea;
-
-          for (let kh = 0; kh < kH; kh++) {
-            const ih = ihBase + kh;
-            if (ih < 0 || ih >= height) continue;
-            const rowSrc = channelOffset + ih * iStride2 + iwBase * iStride3;
-            const rowDst = colBase + kh * kW;
-            for (let kw = kwLo; kw < kwHi; kw++) {
-              dst[rowDst + kw] = src[rowSrc + kw * iStride3] as number;
-            }
-          }
-        }
-        rowOffset += colSize;
-      }
-    }
+    const from = input.offset + b * s0;
+    gatherWindows(src, from, [s1, s2, s3], dst, b * outPixels * colSize, plan);
   }
 
   return Tensor.fromTypedArray({
@@ -229,8 +280,6 @@ export function col2im(
   const width = inputShape[3] ?? 0;
 
   const [kH, kW] = kernelSize;
-  const [sH, sW] = stride;
-  const [pH, pW] = padding;
 
   const [outH, outW] = convOutputSize("col2im", height, width, kernelSize, stride, padding);
 
@@ -264,46 +313,10 @@ export function col2im(
   const src = colsData as Float64Array;
   const dst = outData as Float64Array;
 
-  const outStrides = computeStrides(inputShape);
-  const oStride0 = outStrides[0] ?? 0;
-  const oStride1 = outStrides[1] ?? 0;
-  const oStride2 = outStrides[2] ?? 0;
-  const oStride3 = outStrides[3] ?? 0;
-
-  const cStride0 = cols.strides[0] ?? 0;
-  const cStride1 = cols.strides[1] ?? 0;
-  const cStride2 = cols.strides[2] ?? 0;
-  const kArea = kH * kW;
-
+  const [s0, s1, s2] = cols.strides as [number, number, number];
+  const plan = { channels, height, width, kernel: kernelSize, stride, padding, outH, outW };
   for (let b = 0; b < batch; b++) {
-    const colsBatchOffset = cols.offset + b * cStride0;
-    const outBatchOffset = b * oStride0;
-
-    for (let oh = 0; oh < outH; oh++) {
-      const ihBase = oh * sH - pH;
-      for (let ow = 0; ow < outW; ow++) {
-        const iwBase = ow * sW - pW;
-        const kwLo = Math.max(0, -iwBase);
-        const kwHi = Math.min(kW, width - iwBase);
-        const colsRowOffset = colsBatchOffset + (oh * outW + ow) * cStride1;
-
-        for (let c = 0; c < channels; c++) {
-          const outChannelOffset = outBatchOffset + c * oStride1;
-          const colBase = colsRowOffset + c * kArea * cStride2;
-
-          for (let kh = 0; kh < kH; kh++) {
-            const ih = ihBase + kh;
-            if (ih < 0 || ih >= height) continue;
-            const rowOut = outChannelOffset + ih * oStride2 + iwBase * oStride3;
-            const rowSrc = colBase + kh * kW * cStride2;
-            for (let kw = kwLo; kw < kwHi; kw++) {
-              const o = rowOut + kw * oStride3;
-              dst[o] = (dst[o] as number) + (src[rowSrc + kw * cStride2] as number);
-            }
-          }
-        }
-      }
-    }
+    scatterWindows(src, cols.offset + b * s0, s1, s2, dst, b * channels * height * width, plan);
   }
 
   return Tensor.fromTypedArray({

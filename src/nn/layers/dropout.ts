@@ -5,33 +5,11 @@
  * @see {@link https://deepbox.dev/docs/nn-normalization | Deepbox Normalization & Dropout}
  */
 
-import { DeviceError, type DType, DTypeError, InvalidParameterError, ShapeError } from "../../core";
+import { type DType, DTypeError, InvalidParameterError, ShapeError } from "../../core";
 import { type AnyTensor, customOp, dropoutGrad, type GradTensor, Tensor } from "../../ndarray";
-import { readAsNumber, requireNumericData } from "../../ndarray/ops/_internal";
-import { isContiguous, offsetFromFlatIndex } from "../../ndarray/tensor/strides";
-import { computeStrides } from "../../ndarray/tensor/Tensor";
 import { __fillUniform } from "../../random/random";
 import { Module } from "../module/Module";
-import { allPlain, settle, toGradInput, zeroed } from "./_shared";
-
-/** Materialize a numeric tensor into a contiguous logical-order Float64Array. */
-function denseFloat64Drop(t: Tensor): Float64Array {
-  if (t.isDeviceTensor) {
-    throw new DeviceError(
-      `This layer runs on the host and cannot read a tensor stored on device "${t.device}"; ` +
-        "move it back with `await tensor.cpu()` first"
-    );
-  }
-  const out = new Float64Array(t.size);
-  const data = requireNumericData(t.data, "Dropout");
-  const contig = isContiguous(t.shape, t.strides);
-  const logical = computeStrides(t.shape);
-  for (let i = 0; i < t.size; i++) {
-    const off = contig ? t.offset + i : offsetFromFlatIndex(i, logical, t.strides, t.offset);
-    out[i] = readAsNumber(data, off);
-  }
-  return out;
-}
+import { allPlain, hostNumbers, settle, toGradInput, zeroed } from "./_shared";
 
 function isFloatDType(dtype: DType): boolean {
   return dtype === "float16" || dtype === "bfloat16" || dtype === "float32" || dtype === "float64";
@@ -250,7 +228,7 @@ export class Dropout2d extends Module {
     const planeSize = (shape[inputTensor.ndim - 2] ?? 0) * (shape[inputTensor.ndim - 1] ?? 0);
     const dtype = isFloatDType(inputTensor.dtype) ? inputTensor.dtype : "float32";
 
-    const dense = denseFloat64Drop(inputTensor.tensor);
+    const dense = hostNumbers(inputTensor.tensor, "Dropout");
     const outData = new Float64Array(dense.length);
     // Per-element multiplier (0 for dropped channels, 1/(1-p) for kept). The
     // op is an elementwise product with this fixed mask, so the backward
@@ -278,7 +256,7 @@ export class Dropout2d extends Module {
       [
         inputTensor,
         (g: Tensor): Tensor => {
-          const gd = denseFloat64Drop(g);
+          const gd = hostNumbers(g, "Dropout");
           const gi = new Float64Array(gd.length);
           for (let i = 0; i < gi.length; i++) gi[i] = (gd[i] ?? 0) * (mult[i] ?? 0);
           return resultTensor(gi, shape, device, dtype);
@@ -395,7 +373,7 @@ export class AlphaDropout extends Module {
 
     const size = inputTensor.size;
     const dtype = isFloatDType(inputTensor.dtype) ? inputTensor.dtype : "float32";
-    const dense = denseFloat64Drop(inputTensor.tensor);
+    const dense = hostNumbers(inputTensor.tensor, "Dropout");
     const outData = new Float64Array(size);
     // Per-element gradient factor: kept elements are affine in the input
     // (d/dval = a); dropped elements are the constant alphaPrime (d/dval = 0).
@@ -418,7 +396,7 @@ export class AlphaDropout extends Module {
       [
         inputTensor,
         (g: Tensor): Tensor => {
-          const gd = denseFloat64Drop(g);
+          const gd = hostNumbers(g, "Dropout");
           const gi = new Float64Array(size);
           for (let i = 0; i < size; i++) gi[i] = (gd[i] ?? 0) * (factor[i] ?? 0);
           return resultTensor(gi, shape, device, dtype);

@@ -8,9 +8,16 @@
  * @see {@link https://deepbox.dev/docs/nn-layers | Deepbox documentation}
  */
 
-import { type Device, getConfig, InvalidParameterError } from "../../core";
+import {
+  type Device,
+  DeviceError,
+  getConfig,
+  InvalidParameterError,
+  type TypedArray,
+} from "../../core";
 import { type AnyTensor, GradTensor } from "../../ndarray";
 import { __isGradEnabled } from "../../ndarray/autograd/index";
+import { readNumbers, requireNumericData } from "../../ndarray/ops/_internal";
 import { Tensor } from "../../ndarray/tensor/Tensor";
 import { __fillUniformSigned } from "../../random/random";
 
@@ -106,4 +113,27 @@ export function zeroed(input: GradTensor): GradTensor {
     throw new InvalidParameterError("dropout does not support string dtype", "input", sourceDtype);
   }
   return source.mul(GradTensor.scalar(0, { dtype: sourceDtype }));
+}
+
+/**
+ * The elements of a host tensor in row-major order. The result can be the buffer of the tensor
+ * itself, so callers must not write to it or keep it.
+ *
+ * @throws {DeviceError} If the tensor is stored on a device
+ * @throws {DTypeError} If the tensor has string dtype
+ */
+export function hostNumbers(t: Tensor, context: string): Exclude<TypedArray, BigInt64Array> {
+  if (t.isDeviceTensor) {
+    throw new DeviceError(
+      `This layer runs on the host and cannot read a tensor stored on device "${t.device}"; ` +
+        "move it back with `await tensor.cpu()` first"
+    );
+  }
+  requireNumericData(t.data, context);
+  return readNumbers(t, context, false);
+}
+
+/** {@link hostNumbers} as a new float64 array, for layers that read it again in the backward pass. */
+export function denseFloat64(t: Tensor, context: string): Float64Array {
+  return new Float64Array(hostNumbers(t, context));
 }
