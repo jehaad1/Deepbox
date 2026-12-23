@@ -215,8 +215,8 @@ describe("tensors over a longer array", () => {
   it("elementwise operations read only the elements of the tensor", () => {
     // 1.7.0 threw a RangeError for add, sub, mul and div of such tensors.
     for (const dtype of ["float32", "float64"] as const) {
-      const Ctor = dtype === "float32" ? Float32Array : Float64Array;
-      const data = Ctor.from({ length: 1000 }, (_, i) => i + 1);
+      const counting = Array.from({ length: 1000 }, (_, i) => i + 1);
+      const data = dtype === "float32" ? Float32Array.from(counting) : Float64Array.from(counting);
       const x = Tensor.fromTypedArray({ data, shape: [500], dtype, device: "cpu" });
       const twice = Array.from({ length: 500 }, (_, i) => 2 * (i + 1));
       expect(values(add(x, x))).toEqual(twice);

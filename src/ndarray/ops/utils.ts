@@ -58,6 +58,7 @@ import {
   roundHalfResult,
   shapesEqual,
 } from "./_internal";
+import { type BroadcastBlock, broadcastBlocks, repeatsTo } from "./broadcast";
 import { dispatchTernary } from "./device_dispatch";
 import { RADIX_SORT_THRESHOLD, radixArgsortF64 } from "./radix";
 import { decodeStrings, encodeStrings } from "./string_codes";
@@ -535,21 +536,26 @@ export function where(condition: Tensor, x: Tensor, y: Tensor): Tensor {
   const xData = requireNumericData(x.data, "where");
   const yData = requireNumericData(y.data, "where");
 
-  const dense =
-    sameShape &&
+  const contiguous =
     isContiguous(condition.shape, condition.strides) &&
     isContiguous(x.shape, x.strides) &&
     isContiguous(y.shape, y.strides);
+  const dense = sameShape && contiguous;
   if (
-    dense &&
+    contiguous &&
     outSize >= 256 &&
+    (sameShape ||
+      (repeatsTo(condition.shape, outShape) &&
+        repeatsTo(x.shape, outShape) &&
+        repeatsTo(y.shape, outShape))) &&
     condData instanceof Uint8Array &&
     (xData instanceof Float32Array || xData instanceof Float64Array || xData instanceof Int32Array)
   ) {
     const selected = selectWhere(
       readNumbers(condition, "where") as Uint8Array,
       readNumbers(x, "where") as typeof xData,
-      readNumbers(y, "where") as typeof xData
+      readNumbers(y, "where") as typeof xData,
+      outSize
     );
     if (selected !== null) {
       return Tensor.fromTypedArray({ data: selected, shape: outShape, dtype, device: x.device });
@@ -625,46 +631,37 @@ export function where(condition: Tensor, x: Tensor, y: Tensor): Tensor {
       }
     }
   } else {
-    const cs = broadcastStrides(condition.shape, condition.strides, outShape);
-    const xs = broadcastStrides(x.shape, x.strides, outShape);
-    const ys = broadcastStrides(y.shape, y.strides, outShape);
-    const nd = outShape.length;
-    const coord = new Int32Array(nd);
-    let co = condition.offset;
-    let xo = x.offset;
-    let yo = y.offset;
     const numeric =
       !(condData instanceof BigInt64Array) &&
       !(xData instanceof BigInt64Array) &&
       !(yData instanceof BigInt64Array) &&
       !(outData instanceof BigInt64Array);
-    for (let i = 0; i < outSize; i++) {
-      if (numeric) {
-        outData[i] = (condData[co] as number) !== 0 ? (xData[xo] as number) : (yData[yo] as number);
-      } else if (readAsNumber(condData, co) !== 0) {
-        writeElement(outData, i, xData, xo);
-      } else {
-        writeElement(outData, i, yData, yo);
-      }
-      for (let d = nd - 1; d >= 0; d--) {
-        const dim = outShape[d] as number;
-        const c = (coord[d] as number) + 1;
-        const cStep = cs[d] as number;
-        const xStep = xs[d] as number;
-        const yStep = ys[d] as number;
-        co += cStep;
-        xo += xStep;
-        yo += yStep;
-        if (c < dim) {
-          coord[d] = c;
-          break;
+    const block: BroadcastBlock = numeric
+      ? (rows, n, to, i, iRow, iStep, j, jRow, jStep, c, cRow, cStep) => {
+          let at = to;
+          for (let r = 0; r < rows; r++) {
+            let p = i + r * iRow;
+            let q = j + r * jRow;
+            let m = c + r * cRow;
+            for (let k = 0; k < n; k++, p += iStep, q += jStep, m += cStep) {
+              outData[at++] =
+                (condData[m] as number) !== 0 ? (xData[p] as number) : (yData[q] as number);
+            }
+          }
         }
-        coord[d] = 0;
-        co -= cStep * dim;
-        xo -= xStep * dim;
-        yo -= yStep * dim;
-      }
-    }
+      : (rows, n, to, i, iRow, iStep, j, jRow, jStep, c, cRow, cStep) => {
+          let at = to;
+          for (let r = 0; r < rows; r++) {
+            let p = i + r * iRow;
+            let q = j + r * jRow;
+            let m = c + r * cRow;
+            for (let k = 0; k < n; k++, p += iStep, q += jStep, m += cStep) {
+              if (readAsNumber(condData, m) !== 0) writeElement(outData, at++, xData, p);
+              else writeElement(outData, at++, yData, q);
+            }
+          }
+        };
+    broadcastBlocks(outShape, x, y, block, condition);
   }
 
   return Tensor.fromTypedArray({

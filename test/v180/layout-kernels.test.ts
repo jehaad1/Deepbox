@@ -78,9 +78,8 @@ describe("logical operations on bool tensors", () => {
       const bytes = (k: number): Uint8Array =>
         Uint8Array.from({ length: n }, (_, i) => ((i * k) % 3 === 0 ? 0 : (i * k) % 256));
       const [a, b] = [bytes(7), bytes(11)];
-      const [x, y] = [a, b].map((data) =>
-        Tensor.fromTypedArray({ data, shape: [n], dtype: "bool", device: "cpu" })
-      ) as [Tensor, Tensor];
+      const x = Tensor.fromTypedArray({ data: a, shape: [n], dtype: "bool", device: "cpu" });
+      const y = Tensor.fromTypedArray({ data: b, shape: [n], dtype: "bool", device: "cpu" });
       const expected = (f: (p: boolean, q: boolean) => boolean): number[] =>
         Array.from(a, (v, i) => (f(v !== 0, b[i] !== 0) ? 1 : 0));
       expect(values(logicalAnd(x, y))).toEqual(expected((p, q) => p && q));

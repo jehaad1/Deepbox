@@ -19,7 +19,6 @@ import {
   DTypeError,
   dtypeToTypedArrayCtor,
   getBigIntElement,
-  getNumericElement,
   InvalidParameterError,
   type Shape,
 } from "../../core";
@@ -49,12 +48,15 @@ import {
   unaryKernel,
 } from "./_internal";
 import {
+  type BroadcastBlock,
   broadcastApply,
+  broadcastBlocks,
   ensureBroadcastableScalar,
   ensureNumericDType,
   getBroadcastShape,
   isScalar,
   promoteOperand,
+  repeatsTo,
 } from "./broadcast";
 import { dispatchBinary, dispatchUnary } from "./device_dispatch";
 
@@ -106,149 +108,115 @@ function binaryKernel(
 }
 
 /**
- * Strided same-shape fast path for float/int32/uint8 operands:
- * walks both tensors with an incremental odometer (no per-element closures
- * or div/mod), keeping transposed/sliced views within ~2-4x of contiguous
- * speed instead of the generic broadcast machinery's ~30x.
+ * Dense float operands of which one repeats as a whole, such as a scalar, a bias or a scale.
+ * `null` for other operands, and for `max` and `min` when no WASM kernel runs.
  */
-function stridedBinaryNumeric(
-  op: "add" | "sub" | "mul" | "div",
-  a: Tensor,
-  b: Tensor
-): Tensor | null {
+function repeatedBinaryFloat(op: SimdBinaryOp, a: Tensor, b: Tensor): Tensor | null {
   const dtype = a.dtype;
-  if (a.size === 0 || dtype === "bool" || dtype === "int64" || dtype === "string") return null;
-  if (a.ndim !== b.ndim || a.ndim === 0) return null;
-  for (let i = 0; i < a.ndim; i++) {
-    if (a.shape[i] !== b.shape[i]) return null;
-  }
-  const aData = a.data;
-  const bData = b.data;
-  if (Array.isArray(aData) || Array.isArray(bData)) return null;
-  if (aData instanceof BigInt64Array || bData instanceof BigInt64Array) return null;
-
-  const outDtype = op === "div" ? outDtypeForTrueDiv(dtype) : dtype;
-  if (op === "div" && outDtype !== dtype) return null;
-  // int32 products can exceed 2^53, where a double multiply loses the low
-  // bits that wrap-around semantics depend on; Math.imul keeps them exact.
-  const int32Mul = op === "mul" && dtype === "int32";
-
-  const ndim = a.ndim;
-  const shape = a.shape;
-  const aStrides = a.strides;
-  const bStrides = b.strides;
-  const inner = shape[ndim - 1] ?? 0;
-  const aS = aStrides[ndim - 1] ?? 0;
-  const bS = bStrides[ndim - 1] ?? 0;
-  const outerSize = a.size / (inner === 0 ? 1 : inner);
-
-  const Ctor = dtypeToTypedArrayCtor(outDtype);
-  const out = new Ctor(a.size) as NumberTypedArray;
-
-  const coords = new Array<number>(ndim - 1).fill(0);
-  let aBase = a.offset;
-  let bBase = b.offset;
-  let outPos = 0;
-
-  for (let block = 0; block < outerSize; block++) {
-    let aIdx = aBase;
-    let bIdx = bBase;
-    if (op === "add") {
-      for (let i = 0; i < inner; i++) {
-        out[outPos++] = (aData[aIdx] as number) + (bData[bIdx] as number);
-        aIdx += aS;
-        bIdx += bS;
-      }
-    } else if (op === "sub") {
-      for (let i = 0; i < inner; i++) {
-        out[outPos++] = (aData[aIdx] as number) - (bData[bIdx] as number);
-        aIdx += aS;
-        bIdx += bS;
-      }
-    } else if (int32Mul) {
-      for (let i = 0; i < inner; i++) {
-        out[outPos++] = Math.imul(aData[aIdx] as number, bData[bIdx] as number);
-        aIdx += aS;
-        bIdx += bS;
-      }
-    } else if (op === "mul") {
-      for (let i = 0; i < inner; i++) {
-        out[outPos++] = (aData[aIdx] as number) * (bData[bIdx] as number);
-        aIdx += aS;
-        bIdx += bS;
-      }
-    } else {
-      for (let i = 0; i < inner; i++) {
-        out[outPos++] = (aData[aIdx] as number) / (bData[bIdx] as number);
-        aIdx += aS;
-        bIdx += bS;
-      }
-    }
-    // Odometer increment over the outer dimensions.
-    for (let d = ndim - 2; d >= 0; d--) {
-      coords[d] = (coords[d] ?? 0) + 1;
-      aBase += aStrides[d] ?? 0;
-      bBase += bStrides[d] ?? 0;
-      if ((coords[d] ?? 0) < (shape[d] ?? 0)) break;
-      aBase -= (aStrides[d] ?? 0) * (shape[d] ?? 0);
-      bBase -= (bStrides[d] ?? 0) * (shape[d] ?? 0);
-      coords[d] = 0;
-    }
-  }
-
-  return Tensor.fromTypedArray({
-    data: out,
-    shape: a.shape,
-    dtype: outDtype,
-    device: a.device,
-  });
-}
-
-/** Whether repeating a dense tensor of shape `small` broadcasts it to `shape`. */
-function repeatsTo(small: Shape, shape: Shape): boolean {
-  const lead = shape.length - small.length;
-  if (lead < 0) return false;
-  // Leading dimensions of size 1 repeat the data after them.
-  let d = 0;
-  while (d < small.length && small[d] === 1) d++;
-  for (; d < small.length; d++) {
-    if (small[d] !== shape[lead + d]) return false;
-  }
-  return true;
-}
-
-/**
- * Dense float operands of which one repeats as a whole: a scalar, or `(..., C) op (C,)` as in a
- * bias, a scale or a normalization. Avoids the closure per element of `broadcastApply`.
- */
-function repeatedBinaryFloat(
-  op: "add" | "sub" | "mul" | "div",
-  a: Tensor,
-  b: Tensor
-): Tensor | null {
-  const dtype = a.dtype;
-  if ((dtype !== "float32" && dtype !== "float64") || a.size === 0 || b.size === 0) return null;
-  const aRepeats = repeatsTo(a.shape, b.shape);
-  if (!aRepeats && !repeatsTo(b.shape, a.shape)) return null;
+  if (dtype === "string" || !isFloatDType(dtype) || a.size === 0 || b.size === 0) return null;
+  const main = a.size < b.size ? b : a;
+  if (!repeatsTo((main === a ? b : a).shape, main.shape)) return null;
   if (!isContiguous(a.shape, a.strides) || !isContiguous(b.shape, b.strides)) return null;
-  const main = aRepeats ? b : a;
+  const x = denseArray(a);
+  const y = denseArray(b);
   const size = main.size;
-  const aArr = denseArray(a);
-  const bArr = denseArray(b);
-  let out = size >= 256 ? binaryKernel(op, aArr, bArr, 1) : null;
-  if (out === null) {
-    out = dtype === "float32" ? new Float32Array(size) : new Float64Array(size);
-    const aLen = aArr.length;
-    const bLen = bArr.length;
-    for (let i = 0, ai = 0, bi = 0; i < size; i++) {
-      const x = aArr[ai] as number;
-      const y = bArr[bi] as number;
-      out[i] = op === "add" ? x + y : op === "sub" ? x - y : op === "mul" ? x * y : x / y;
-      if (++ai === aLen) ai = 0;
-      if (++bi === bLen) bi = 0;
+  let data = size >= 256 ? binaryKernel(op, x, y, 1) : null;
+  if (data === null) {
+    if (op === "max" || op === "min") return null;
+    data = dtype === "float64" ? new Float64Array(size) : new Float32Array(size);
+    // Rows as long as the shorter operand; the start in that operand never moves.
+    const n = Math.min(x.length, y.length);
+    const xRow = x.length === n ? 0 : n;
+    const yRow = y.length === n ? 0 : n;
+    for (let at = 0, p = 0, q = 0; at < size; at += n, p += xRow, q += yRow) {
+      if (op === "add") {
+        for (let i = 0; i < n; i++) data[at + i] = (x[p + i] as number) + (y[q + i] as number);
+      } else if (op === "sub") {
+        for (let i = 0; i < n; i++) data[at + i] = (x[p + i] as number) - (y[q + i] as number);
+      } else if (op === "mul") {
+        for (let i = 0; i < n; i++) data[at + i] = (x[p + i] as number) * (y[q + i] as number);
+      } else {
+        for (let i = 0; i < n; i++) data[at + i] = (x[p + i] as number) / (y[q + i] as number);
+      }
     }
   }
-  return Tensor.fromTypedArray({ data: out, shape: main.shape, dtype, device: main.device });
+  return Tensor.fromTypedArray({ data, shape: main.shape, dtype, device: a.device });
+}
+
+/** `add`, `sub`, `mul` and `div` of strided operands and of operands that broadcast. */
+function broadcastArithmetic(
+  op: "add" | "sub" | "mul" | "div",
+  a: Tensor,
+  b: Tensor,
+  outDtype: NumericDType
+): Tensor {
+  const repeated = outDtype === a.dtype ? repeatedBinaryFloat(op, a, b) : null;
+  if (repeated !== null) return repeated;
+  const shape = getOutShape(a, b);
+  const out = new (dtypeToTypedArrayCtor(outDtype))(shapeSize(shape)) as NumberTypedArray;
+  const x = a.data as NumberTypedArray;
+  const y = b.data as NumberTypedArray;
+  // One loop per operation, so that each sees few kinds of arrays.
+  let block: BroadcastBlock;
+  if (op === "add") {
+    block = (rows, n, to, i, iRow, iStep, j, jRow, jStep) => {
+      let at = to;
+      for (let r = 0; r < rows; r++) {
+        let p = i + r * iRow;
+        let q = j + r * jRow;
+        for (let k = 0; k < n; k++, p += iStep, q += jStep) {
+          out[at++] = (x[p] as number) + (y[q] as number);
+        }
+      }
+    };
+  } else if (op === "sub") {
+    block = (rows, n, to, i, iRow, iStep, j, jRow, jStep) => {
+      let at = to;
+      for (let r = 0; r < rows; r++) {
+        let p = i + r * iRow;
+        let q = j + r * jRow;
+        for (let k = 0; k < n; k++, p += iStep, q += jStep) {
+          out[at++] = (x[p] as number) - (y[q] as number);
+        }
+      }
+    };
+  } else if (op === "div") {
+    block = (rows, n, to, i, iRow, iStep, j, jRow, jStep) => {
+      let at = to;
+      for (let r = 0; r < rows; r++) {
+        let p = i + r * iRow;
+        let q = j + r * jRow;
+        for (let k = 0; k < n; k++, p += iStep, q += jStep) {
+          out[at++] = (x[p] as number) / (y[q] as number);
+        }
+      }
+    };
+  } else if (outDtype === "int32") {
+    // int32 products can exceed 2^53, where a double loses the low bits that wrapping keeps.
+    block = (rows, n, to, i, iRow, iStep, j, jRow, jStep) => {
+      let at = to;
+      for (let r = 0; r < rows; r++) {
+        let p = i + r * iRow;
+        let q = j + r * jRow;
+        for (let k = 0; k < n; k++, p += iStep, q += jStep) {
+          out[at++] = Math.imul(x[p] as number, y[q] as number);
+        }
+      }
+    };
+  } else {
+    block = (rows, n, to, i, iRow, iStep, j, jRow, jStep) => {
+      let at = to;
+      for (let r = 0; r < rows; r++) {
+        let p = i + r * iRow;
+        let q = j + r * jRow;
+        for (let k = 0; k < n; k++, p += iStep, q += jStep) {
+          out[at++] = (x[p] as number) * (y[q] as number);
+        }
+      }
+    };
+  }
+  broadcastBlocks(shape, a, b, block);
+  return Tensor.fromTypedArray({ data: out, shape, dtype: outDtype, device: a.device });
 }
 
 /**
@@ -290,8 +258,15 @@ function mapBinaryNumbers(
     return result;
   }
 
-  broadcastApply(a, b, result, (offA, offB, offOut) => {
-    out[offOut] = f(aData[offA] as number, bData[offB] as number);
+  broadcastBlocks(outShape, a, b, (rows, n, to, i, iRow, iStep, j, jRow, jStep) => {
+    let at = to;
+    for (let r = 0; r < rows; r++) {
+      let p = i + r * iRow;
+      let q = j + r * jRow;
+      for (let k = 0; k < n; k++, p += iStep, q += jStep) {
+        out[at++] = f(aData[p] as number, bData[q] as number);
+      }
+    }
   });
   return result;
 }
@@ -569,48 +544,13 @@ function addCore(a0: Tensor, b0: Tensor): Tensor {
     });
   }
 
-  if (!isBool) {
-    const strided = stridedBinaryNumeric("add", a, b);
-    if (strided) return strided;
-    const bcast = repeatedBinaryFloat("add", a, b);
-    if (bcast) return bcast;
+  if (a.dtype === "int64") return mapBinaryBigInt(a, b, getOutShape(a, b), (x, y) => x + y);
+  if (isBool) {
+    return mapBinaryNumbers(a, b, getOutShape(a, b), "bool", (x, y) =>
+      x !== 0 || y !== 0 ? 1 : 0
+    );
   }
-
-  // Handle broadcasting
-  const outShape = getOutShape(a, b);
-  const outSize = shapeSize(outShape);
-
-  const Ctor = dtypeToTypedArrayCtor(a.dtype);
-  const out = new Ctor(outSize);
-  const result = Tensor.fromTypedArray({
-    data: out,
-    shape: outShape,
-    dtype: a.dtype,
-    device: a.device,
-  });
-
-  if (isBigIntArray(out) && isBigIntArray(a.data) && isBigIntArray(b.data)) {
-    const aData = a.data;
-    const bData = b.data;
-    broadcastApply(a, b, result, (offA, offB, offOut) => {
-      out[offOut] = getBigIntElement(aData, offA) + getBigIntElement(bData, offB);
-    });
-  } else if (!isBigIntArray(out) && !isBigIntArray(a.data) && !isBigIntArray(b.data)) {
-    const aData = a.data;
-    const bData = b.data;
-    if (isBool) {
-      broadcastApply(a, b, result, (offA, offB, offOut) => {
-        out[offOut] =
-          getNumericElement(aData, offA) !== 0 || getNumericElement(bData, offB) !== 0 ? 1 : 0;
-      });
-    } else {
-      broadcastApply(a, b, result, (offA, offB, offOut) => {
-        out[offOut] = getNumericElement(aData, offA) + getNumericElement(bData, offB);
-      });
-    }
-  }
-
-  return result;
+  return broadcastArithmetic("add", a, b, a.dtype);
 }
 
 /**
@@ -682,38 +622,8 @@ function subCore(a0: Tensor, b0: Tensor): Tensor {
     });
   }
 
-  const strided = stridedBinaryNumeric("sub", a, b);
-  if (strided) return strided;
-  const bcast = repeatedBinaryFloat("sub", a, b);
-  if (bcast) return bcast;
-
-  const outShape = getOutShape(a, b);
-  const outSize = shapeSize(outShape);
-
-  const Ctor = dtypeToTypedArrayCtor(a.dtype);
-  const out = new Ctor(outSize);
-  const result = Tensor.fromTypedArray({
-    data: out,
-    shape: outShape,
-    dtype: a.dtype,
-    device: a.device,
-  });
-
-  if (isBigIntArray(out) && isBigIntArray(a.data) && isBigIntArray(b.data)) {
-    const aData = a.data;
-    const bData = b.data;
-    broadcastApply(a, b, result, (offA, offB, offOut) => {
-      out[offOut] = getBigIntElement(aData, offA) - getBigIntElement(bData, offB);
-    });
-  } else if (!isBigIntArray(out) && !isBigIntArray(a.data) && !isBigIntArray(b.data)) {
-    const aData = a.data;
-    const bData = b.data;
-    broadcastApply(a, b, result, (offA, offB, offOut) => {
-      out[offOut] = getNumericElement(aData, offA) - getNumericElement(bData, offB);
-    });
-  }
-
-  return result;
+  if (a.dtype === "int64") return mapBinaryBigInt(a, b, getOutShape(a, b), (x, y) => x - y);
+  return broadcastArithmetic("sub", a, b, a.dtype);
 }
 
 /**
@@ -780,44 +690,8 @@ function mulCore(a0: Tensor, b0: Tensor): Tensor {
     });
   }
 
-  const strided = stridedBinaryNumeric("mul", a, b);
-  if (strided) return strided;
-  const bcast = repeatedBinaryFloat("mul", a, b);
-  if (bcast) return bcast;
-
-  const outShape = getOutShape(a, b);
-  const outSize = shapeSize(outShape);
-
-  const Ctor = dtypeToTypedArrayCtor(a.dtype);
-  const out = new Ctor(outSize);
-  const result = Tensor.fromTypedArray({
-    data: out,
-    shape: outShape,
-    dtype: a.dtype,
-    device: a.device,
-  });
-
-  if (isBigIntArray(out) && isBigIntArray(a.data) && isBigIntArray(b.data)) {
-    const aData = a.data;
-    const bData = b.data;
-    broadcastApply(a, b, result, (offA, offB, offOut) => {
-      out[offOut] = getBigIntElement(aData, offA) * getBigIntElement(bData, offB);
-    });
-  } else if (!isBigIntArray(out) && !isBigIntArray(a.data) && !isBigIntArray(b.data)) {
-    const aData = a.data;
-    const bData = b.data;
-    if (int32) {
-      broadcastApply(a, b, result, (offA, offB, offOut) => {
-        out[offOut] = Math.imul(getNumericElement(aData, offA), getNumericElement(bData, offB));
-      });
-    } else {
-      broadcastApply(a, b, result, (offA, offB, offOut) => {
-        out[offOut] = getNumericElement(aData, offA) * getNumericElement(bData, offB);
-      });
-    }
-  }
-
-  return result;
+  if (a.dtype === "int64") return mapBinaryBigInt(a, b, getOutShape(a, b), (x, y) => x * y);
+  return broadcastArithmetic("mul", a, b, a.dtype);
 }
 
 /**
@@ -880,22 +754,7 @@ function divCore(a0: Tensor, b0: Tensor): Tensor {
     });
   }
 
-  const strided = stridedBinaryNumeric("div", a, b);
-  if (strided) return strided;
-  const bcast = repeatedBinaryFloat("div", a, b);
-  if (bcast) return bcast;
-
-  return mapBinaryNumbers(
-    asNumberTensor(a, "div"),
-    asNumberTensor(b, "div"),
-    getOutShape(a, b),
-    outDtype,
-    divNumbers
-  );
-}
-
-function divNumbers(x: number, y: number): number {
-  return x / y;
+  return broadcastArithmetic("div", asNumberTensor(a, "div"), asNumberTensor(b, "div"), outDtype);
 }
 
 /**
@@ -1563,6 +1422,8 @@ export function maximum(a0: Tensor, b0: Tensor): Tensor {
 
   const outShape = getOutShape(a, b);
   if (a.dtype === "int64") return mapBinaryBigInt(a, b, outShape, (x, y) => (x > y ? x : y));
+  const repeated = repeatedBinaryFloat("max", a, b);
+  if (repeated !== null) return repeated;
   return mapBinaryNumbers(a, b, outShape, a.dtype, Math.max);
 }
 
@@ -1622,6 +1483,8 @@ export function minimum(a0: Tensor, b0: Tensor): Tensor {
 
   const outShape = getOutShape(a, b);
   if (a.dtype === "int64") return mapBinaryBigInt(a, b, outShape, (x, y) => (x < y ? x : y));
+  const repeated = repeatedBinaryFloat("min", a, b);
+  if (repeated !== null) return repeated;
   return mapBinaryNumbers(a, b, outShape, a.dtype, Math.min);
 }
 

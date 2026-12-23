@@ -898,7 +898,7 @@ export function simdCholeskyF64(a: Float64Array, l: Float64Array, n: number): nu
 }
 
 /** Copy `src` to `at` as often as it takes to fill `n` elements, a multiple of its length. */
-function copyRepeated<T extends Float32Array | Float64Array>(
+function copyRepeated<T extends Float32Array | Float64Array | Int32Array | Uint8Array>(
   view: T,
   at: number,
   src: T,
@@ -1152,19 +1152,19 @@ export function atan2F32(y: Float32Array, x: Float32Array, n: number): Float32Ar
 export function selectWhere<T extends Float32Array | Float64Array | Int32Array>(
   cond: Uint8Array,
   x: T,
-  y: T
+  y: T,
+  n: number
 ): T | null {
   const s = getState();
   if (s === null) return null;
-  const n = x.length;
   // The kernel works on 32 bytes at a time.
   const bytes = align16(n * x.BYTES_PER_ELEMENT) + 16;
   const condPtr = 2 * bytes;
   if (!ensureBytes(s, condPtr + n + 16)) return null;
   const view = x instanceof Float64Array ? s.f64 : x instanceof Float32Array ? s.f32 : s.i32;
-  view.set(x, 0);
-  view.set(y, bytes / x.BYTES_PER_ELEMENT);
-  s.u8.set(cond, condPtr);
+  copyRepeated(view, 0, x, n);
+  copyRepeated(view, bytes / x.BYTES_PER_ELEMENT, y, n);
+  copyRepeated(s.u8, condPtr, cond, n);
   if (view === s.f64) s.exports.where_64(condPtr, 0, bytes, 0, n);
   else s.exports.where_32(condPtr, 0, bytes, 0, n);
   const out = view.subarray(0, n);
@@ -1202,7 +1202,10 @@ export function rowDifferences(
     : new Float64Array(s.f64.subarray(0, outer * n));
 }
 
-/** Logical operation on the truth of bytes, as 0 or 1. Both inputs have the same length. */
+/**
+ * Logical operation on the truth of bytes, as 0 or 1. The shorter operand repeats as in
+ * {@link binaryF32}.
+ */
 export function logicalU8(
   op: "and" | "or" | "xor",
   a: Uint8Array,
@@ -1210,11 +1213,11 @@ export function logicalU8(
 ): Uint8Array | null {
   const s = getState();
   if (s === null) return null;
-  const n = a.length;
+  const n = Math.max(a.length, b.length);
   const bPtr = align16(n);
   if (!ensureBytes(s, 2 * bPtr)) return null;
-  s.u8.set(a, 0);
-  s.u8.set(b, bPtr);
+  copyRepeated(s.u8, 0, a, n);
+  copyRepeated(s.u8, bPtr, b, n);
   s.exports.logical_u8(
     0,
     bPtr,
@@ -1385,15 +1388,15 @@ export function compareF32(
 ): Uint8Array | null {
   const s = getState();
   if (s === null) return null;
-  const n = a.length;
+  const n = Math.max(a.length, b.length);
   const aBytes = n * 4;
   const aPtr = 0;
   const bPtr = align16(aBytes);
   const outPtr = align16(bPtr + aBytes);
   const total = outPtr + n + 4;
   if (!ensureBytes(s, total)) return null;
-  s.f32.set(a, 0);
-  s.f32.set(b, bPtr >> 2);
+  copyRepeated(s.f32, 0, a, n);
+  copyRepeated(s.f32, bPtr >> 2, b, n);
   const mode =
     op === "eq" ? 0 : op === "neq" ? 1 : op === "gt" ? 2 : op === "ge" ? 3 : op === "lt" ? 4 : 5;
   s.exports.cmp_f32(aPtr, bPtr, outPtr, n, mode);

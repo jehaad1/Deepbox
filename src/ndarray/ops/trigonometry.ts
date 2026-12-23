@@ -22,7 +22,7 @@ import {
   shapesEqual,
 } from "./_internal";
 import {
-  broadcastApply,
+  broadcastBlocks,
   ensureBroadcastableScalar,
   getBroadcastShape,
   isScalar,
@@ -310,8 +310,15 @@ export function atan2(y: Tensor, x: Tensor): Tensor {
   }
   const out = allocFloat(dtype, outSize);
   const result = Tensor.fromTypedArray({ data: out, shape: outShape, dtype, device: y.device });
-  broadcastApply(y, x, result, (offY, offX, offOut) => {
-    out[offOut] = Math.atan2(readAsNumberSafe(yData, offY), readAsNumberSafe(xData, offX));
+  broadcastBlocks(outShape, y, x, (rows, n, to, i, iRow, iStep, j, jRow, jStep) => {
+    let at = to;
+    for (let r = 0; r < rows; r++) {
+      let p = i + r * iRow;
+      let q = j + r * jRow;
+      for (let k = 0; k < n; k++, p += iStep, q += jStep) {
+        out[at++] = Math.atan2(readAsNumberSafe(yData, p), readAsNumberSafe(xData, q));
+      }
+    }
   });
 
   return roundHalfResult(result);

@@ -19,10 +19,13 @@ import { isContiguous } from "../tensor/strides";
 import { computeStrides, isBigIntArray, Tensor } from "../tensor/Tensor";
 import { flatOffset, readNumbers, readNumericContiguous, shapesEqual } from "./_internal";
 import {
+  type BroadcastBlock,
   broadcastApply,
+  broadcastBlocks,
   ensureBroadcastableScalar,
   getBroadcastShape,
   isScalar,
+  repeatsTo,
 } from "./broadcast";
 
 function requireTypedArray(t: Tensor): TypedArray {
@@ -47,59 +50,47 @@ function applyLogical(op: LogicalOp, x: boolean, y: boolean): number {
   return x !== y ? 1 : 0;
 }
 
-/**
- * Tight-loop paths for the common cases: both operands contiguous with the same
- * shape, or one of them a 0-D scalar. The generic closure path costs ~15x on small
- * tensors. Returns false when the inputs are not eligible (int64 data, strided views,
- * general broadcasting).
- */
-function fastLogicalBinary(a: Tensor, b: Tensor, out: Uint8Array, op: LogicalOp): boolean {
-  const aData = a.data;
-  const bData = b.data;
-  if (Array.isArray(aData) || Array.isArray(bData)) return false;
-  if (aData instanceof BigInt64Array || bData instanceof BigInt64Array) return false;
-
-  const aScalar = isScalar(a);
-  const bScalar = isScalar(b);
-  if (!aScalar && !bScalar) {
-    if (a.ndim !== b.ndim) return false;
-    for (let d = 0; d < a.ndim; d++) {
-      if (a.shape[d] !== b.shape[d]) return false;
-    }
-  }
-  if (!aScalar && !isContiguous(a.shape, a.strides)) return false;
-  if (!bScalar && !isContiguous(b.shape, b.strides)) return false;
-
-  const n = out.length;
-  const aArr = aScalar ? aData : aData.subarray(a.offset, a.offset + a.size);
-  const bArr = bScalar ? bData : bData.subarray(b.offset, b.offset + b.size);
-  const aBase = aScalar ? a.offset : 0;
-  const bBase = bScalar ? b.offset : 0;
-  const aStep = aScalar ? 0 : 1;
-  const bStep = bScalar ? 0 : 1;
+/** The loop of a logical operation on numbers, one per operation. */
+function logicalBlock(
+  op: LogicalOp,
+  x: Exclude<TypedArray, BigInt64Array>,
+  y: Exclude<TypedArray, BigInt64Array>,
+  out: Uint8Array
+): BroadcastBlock {
   if (op === "and") {
-    for (let i = 0; i < n; i++) {
-      out[i] =
-        (aArr[aBase + i * aStep] as number) !== 0 && (bArr[bBase + i * bStep] as number) !== 0
-          ? 1
-          : 0;
-    }
-  } else if (op === "or") {
-    for (let i = 0; i < n; i++) {
-      out[i] =
-        (aArr[aBase + i * aStep] as number) !== 0 || (bArr[bBase + i * bStep] as number) !== 0
-          ? 1
-          : 0;
-    }
-  } else {
-    for (let i = 0; i < n; i++) {
-      out[i] =
-        ((aArr[aBase + i * aStep] as number) !== 0) !== ((bArr[bBase + i * bStep] as number) !== 0)
-          ? 1
-          : 0;
-    }
+    return (rows, n, to, i, iRow, iStep, j, jRow, jStep) => {
+      let at = to;
+      for (let r = 0; r < rows; r++) {
+        let p = i + r * iRow;
+        let q = j + r * jRow;
+        for (let k = 0; k < n; k++, p += iStep, q += jStep) {
+          out[at++] = (x[p] as number) !== 0 && (y[q] as number) !== 0 ? 1 : 0;
+        }
+      }
+    };
   }
-  return true;
+  if (op === "or") {
+    return (rows, n, to, i, iRow, iStep, j, jRow, jStep) => {
+      let at = to;
+      for (let r = 0; r < rows; r++) {
+        let p = i + r * iRow;
+        let q = j + r * jRow;
+        for (let k = 0; k < n; k++, p += iStep, q += jStep) {
+          out[at++] = (x[p] as number) !== 0 || (y[q] as number) !== 0 ? 1 : 0;
+        }
+      }
+    };
+  }
+  return (rows, n, to, i, iRow, iStep, j, jRow, jStep) => {
+    let at = to;
+    for (let r = 0; r < rows; r++) {
+      let p = i + r * iRow;
+      let q = j + r * jRow;
+      for (let k = 0; k < n; k++, p += iStep, q += jStep) {
+        out[at++] = ((x[p] as number) !== 0) !== ((y[q] as number) !== 0) ? 1 : 0;
+      }
+    }
+  };
 }
 
 function logicalBinary(a: Tensor, b: Tensor, op: LogicalOp): Tensor {
@@ -114,7 +105,14 @@ function logicalBinary(a: Tensor, b: Tensor, op: LogicalOp): Tensor {
       : isScalar(a)
         ? b.shape
         : getBroadcastShape(a.shape, b.shape);
-  if (a.dtype === "bool" && b.dtype === "bool" && a.size >= 256 && shapesEqual(a.shape, b.shape)) {
+  const outSize = shapeToSize(outShape);
+  if (
+    outSize >= 256 &&
+    a.dtype === "bool" &&
+    b.dtype === "bool" &&
+    repeatsTo(a.shape, outShape) &&
+    repeatsTo(b.shape, outShape)
+  ) {
     const fast = logicalU8(op, readNumbers(a, op) as Uint8Array, readNumbers(b, op) as Uint8Array);
     if (fast !== null) {
       return Tensor.fromTypedArray({
@@ -125,7 +123,7 @@ function logicalBinary(a: Tensor, b: Tensor, op: LogicalOp): Tensor {
       });
     }
   }
-  const out = new Uint8Array(shapeToSize(outShape));
+  const out = new Uint8Array(outSize);
   const result = Tensor.fromTypedArray({
     data: out,
     shape: outShape,
@@ -136,7 +134,10 @@ function logicalBinary(a: Tensor, b: Tensor, op: LogicalOp): Tensor {
   const aData = requireTypedArray(a);
   const bData = requireTypedArray(b);
 
-  if (fastLogicalBinary(a, b, out, op)) return result;
+  if (!isBigIntArray(aData) && !isBigIntArray(bData)) {
+    broadcastBlocks(outShape, a, b, logicalBlock(op, aData, bData, out));
+    return result;
+  }
 
   broadcastApply(a, b, result, (offA, offB, offOut) => {
     out[offOut] = applyLogical(op, isTruthy(aData, offA), isTruthy(bData, offB));

@@ -32,10 +32,13 @@ import {
   shapesEqual,
 } from "./_internal";
 import {
+  type BroadcastBlock,
   broadcastApply,
+  broadcastBlocks,
   ensureBroadcastableScalar,
   getBroadcastShape,
   isScalar,
+  repeatsTo,
 } from "./broadcast";
 import { encodeStrings } from "./string_codes";
 
@@ -160,6 +163,12 @@ function broadcastOutShape(a: Tensor, b: Tensor): Shape {
   return getBroadcastShape(a.shape, b.shape);
 }
 
+/** Whether one operand repeats as a whole and the kernel pays off. */
+function repeatedForKernel(a: Tensor, b: Tensor): boolean {
+  const [small, main] = a.size < b.size ? [a, b] : [b, a];
+  return main.size >= 256 && small.size > 0 && repeatsTo(small.shape, main.shape);
+}
+
 function runComparison(a: Tensor, b: Tensor, op: CompareOp): Tensor {
   if (a.dtype === "string" && b.dtype === "string" && (op === "eq" || op === "neq")) {
     // Equal strings share one rank, so comparing ranks compares the strings.
@@ -178,7 +187,11 @@ function runComparison(a: Tensor, b: Tensor, op: CompareOp): Tensor {
   const same = shapesEqual(a.shape, b.shape);
   const outShape = same ? a.shape : broadcastOutShape(a, b);
   // The kernel returns a new array, so ask it before allocating the output.
-  if (same && a.size >= 256 && aData instanceof Float32Array && bData instanceof Float32Array) {
+  if (
+    aData instanceof Float32Array &&
+    bData instanceof Float32Array &&
+    (same ? a.size >= 256 : repeatedForKernel(a, b))
+  ) {
     const aArr = readNumericContiguous(a) as Float32Array;
     const bits = compareF32(op, aArr, readNumericContiguous(b) as Float32Array);
     if (bits !== null) {
@@ -270,41 +283,84 @@ function runComparison(a: Tensor, b: Tensor, op: CompareOp): Tensor {
     return result;
   }
 
-  // Broadcasting: the op switch sits outside the closure so each callback is
-  // a single comparison on raw buffer offsets.
+  // Broadcasting: one loop per operation.
+  let block: BroadcastBlock;
   switch (op) {
     case "eq":
-      broadcastApply(a, b, result, (oa, ob, oo) => {
-        out[oo] = (aData[oa] as number) === (bData[ob] as number) ? 1 : 0;
-      });
+      block = (rows, n, to, i, iRow, iStep, j, jRow, jStep) => {
+        let at = to;
+        for (let r = 0; r < rows; r++) {
+          let p = i + r * iRow;
+          let q = j + r * jRow;
+          for (let k = 0; k < n; k++, p += iStep, q += jStep) {
+            out[at++] = (aData[p] as number) === (bData[q] as number) ? 1 : 0;
+          }
+        }
+      };
       break;
     case "neq":
-      broadcastApply(a, b, result, (oa, ob, oo) => {
-        out[oo] = (aData[oa] as number) !== (bData[ob] as number) ? 1 : 0;
-      });
+      block = (rows, n, to, i, iRow, iStep, j, jRow, jStep) => {
+        let at = to;
+        for (let r = 0; r < rows; r++) {
+          let p = i + r * iRow;
+          let q = j + r * jRow;
+          for (let k = 0; k < n; k++, p += iStep, q += jStep) {
+            out[at++] = (aData[p] as number) !== (bData[q] as number) ? 1 : 0;
+          }
+        }
+      };
       break;
     case "gt":
-      broadcastApply(a, b, result, (oa, ob, oo) => {
-        out[oo] = (aData[oa] as number) > (bData[ob] as number) ? 1 : 0;
-      });
+      block = (rows, n, to, i, iRow, iStep, j, jRow, jStep) => {
+        let at = to;
+        for (let r = 0; r < rows; r++) {
+          let p = i + r * iRow;
+          let q = j + r * jRow;
+          for (let k = 0; k < n; k++, p += iStep, q += jStep) {
+            out[at++] = (aData[p] as number) > (bData[q] as number) ? 1 : 0;
+          }
+        }
+      };
       break;
     case "ge":
-      broadcastApply(a, b, result, (oa, ob, oo) => {
-        out[oo] = (aData[oa] as number) >= (bData[ob] as number) ? 1 : 0;
-      });
+      block = (rows, n, to, i, iRow, iStep, j, jRow, jStep) => {
+        let at = to;
+        for (let r = 0; r < rows; r++) {
+          let p = i + r * iRow;
+          let q = j + r * jRow;
+          for (let k = 0; k < n; k++, p += iStep, q += jStep) {
+            out[at++] = (aData[p] as number) >= (bData[q] as number) ? 1 : 0;
+          }
+        }
+      };
       break;
     case "lt":
-      broadcastApply(a, b, result, (oa, ob, oo) => {
-        out[oo] = (aData[oa] as number) < (bData[ob] as number) ? 1 : 0;
-      });
+      block = (rows, n, to, i, iRow, iStep, j, jRow, jStep) => {
+        let at = to;
+        for (let r = 0; r < rows; r++) {
+          let p = i + r * iRow;
+          let q = j + r * jRow;
+          for (let k = 0; k < n; k++, p += iStep, q += jStep) {
+            out[at++] = (aData[p] as number) < (bData[q] as number) ? 1 : 0;
+          }
+        }
+      };
       break;
     case "le":
-      broadcastApply(a, b, result, (oa, ob, oo) => {
-        out[oo] = (aData[oa] as number) <= (bData[ob] as number) ? 1 : 0;
-      });
+      block = (rows, n, to, i, iRow, iStep, j, jRow, jStep) => {
+        let at = to;
+        for (let r = 0; r < rows; r++) {
+          let p = i + r * iRow;
+          let q = j + r * jRow;
+          for (let k = 0; k < n; k++, p += iStep, q += jStep) {
+            out[at++] = (aData[p] as number) <= (bData[q] as number) ? 1 : 0;
+          }
+        }
+      };
       break;
   }
 
+  broadcastBlocks(outShape, a, b, block);
   return result;
 }
 
@@ -511,10 +567,16 @@ export function isclose(
     return result;
   }
 
-  broadcastApply(a, b, result, (offA, offB, offOut) => {
-    out[offOut] = scalarIsClose(aData[offA] as number, bData[offB] as number, rtol, atol, equalNan)
-      ? 1
-      : 0;
+  broadcastBlocks(outShape, a, b, (rows, n, to, i, iRow, iStep, j, jRow, jStep) => {
+    let at = to;
+    for (let r = 0; r < rows; r++) {
+      let p = i + r * iRow;
+      let q = j + r * jRow;
+      for (let k = 0; k < n; k++, p += iStep, q += jStep) {
+        const close = scalarIsClose(aData[p] as number, bData[q] as number, rtol, atol, equalNan);
+        out[at++] = close ? 1 : 0;
+      }
+    }
   });
 
   return result;
