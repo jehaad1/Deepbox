@@ -185,7 +185,7 @@ function runComparison(a: Tensor, b: Tensor, op: CompareOp): Tensor {
   const bData = requireNumericData(b.data, op);
 
   const same = shapesEqual(a.shape, b.shape);
-  const outShape = same ? a.shape : broadcastOutShape(a, b);
+  const outShape = same ? a.shape.slice() : broadcastOutShape(a, b);
   // The kernel returns a new array, so ask it before allocating the output.
   if (
     aData instanceof Float32Array &&
@@ -713,7 +713,7 @@ export function allclose(
  */
 export function arrayEqual(a: Tensor, b: Tensor, equalNan: boolean = false): boolean {
   // Check shape match
-  if (!shapesEqual(a.shape, b.shape)) {
+  if (a.ndim !== b.ndim || !shapesEqual(a.shape, b.shape)) {
     return false;
   }
 

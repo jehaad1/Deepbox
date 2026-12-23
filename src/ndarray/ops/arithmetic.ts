@@ -439,7 +439,7 @@ function denseDivMod(
     for (let i = 0; i < size; i++) out[i] = floorDivFloat32(x[i] as number, y[i] as number);
   }
   const dtype = a.dtype as NumericDType;
-  return Tensor.fromTypedArray({ data: out, shape: a.shape, dtype, device: a.device });
+  return Tensor.fromTypedArray({ data: out, shape: a.shape.slice(), dtype, device: a.device });
 }
 
 /** Integer floor division; division by zero yields 0 like NumPy. */
@@ -757,6 +757,10 @@ function divCore(a0: Tensor, b0: Tensor): Tensor {
   return broadcastArithmetic("div", asNumberTensor(a, "div"), asNumberTensor(b, "div"), outDtype);
 }
 
+/** The scalar operand of a kernel, which copies it at once. */
+const SCALAR_F32 = new Float32Array(1);
+const SCALAR_F64 = new Float64Array(1);
+
 /**
  * Shared implementation of {@link addScalar} and {@link mulScalar}.
  *
@@ -795,7 +799,12 @@ function scalarArithmetic(t: Tensor, s: number, op: "add" | "mul", name: string)
     const sv = dtype === "float64" ? s : Math.fround(s);
     const src = readNumbers(t, name);
     const Ctor = dtypeToTypedArrayCtor(dtype) as typeof Float32Array | typeof Float64Array;
-    const fast = size >= 768 ? binaryKernel(op, src, Ctor.of(sv), 1) : null;
+    let fast: Float32Array | Float64Array | null = null;
+    if (size >= 768) {
+      const operand = dtype === "float64" ? SCALAR_F64 : SCALAR_F32;
+      operand[0] = sv;
+      fast = binaryKernel(op, src, operand, 1);
+    }
     const out = fast ?? new Ctor(size);
     if (fast !== null) {
       // Handled by WASM SIMD
@@ -1175,6 +1184,7 @@ export function neg(t: Tensor): Tensor {
     );
   }
 
+  const Ctor = dtypeToTypedArrayCtor(t.dtype);
   if (isBigIntArray(t.data)) {
     const out = new BigInt64Array(t.size);
     const logicalStrides = computeStrides(t.shape);
@@ -1189,7 +1199,7 @@ export function neg(t: Tensor): Tensor {
   const src = readNumbers(t, "neg");
   const size = t.size;
   const fast = size >= 256 ? unaryKernel("neg", src, toFloatDType(t.dtype)) : null;
-  const out = fast ?? new (dtypeToTypedArrayCtor(t.dtype))(size);
+  const out = fast ?? new Ctor(size);
   if (fast === null) for (let i = 0; i < size; i++) out[i] = -(src[i] as number);
 
   return Tensor.fromTypedArray({
@@ -1228,6 +1238,7 @@ export function abs(t: Tensor): Tensor {
     if (onDevice) return onDevice;
   }
 
+  const Ctor = dtypeToTypedArrayCtor(t.dtype);
   if (isBigIntArray(t.data)) {
     const out = new BigInt64Array(t.size);
     const logicalStrides = computeStrides(t.shape);
@@ -1243,7 +1254,7 @@ export function abs(t: Tensor): Tensor {
   const src = readNumbers(t, "abs");
   const size = t.size;
   const fast = size >= 256 ? unaryKernel("abs", src, toFloatDType(t.dtype)) : null;
-  const out = fast ?? new (dtypeToTypedArrayCtor(t.dtype))(size);
+  const out = fast ?? new Ctor(size);
   if (fast === null) for (let i = 0; i < size; i++) out[i] = Math.abs(src[i] as number);
 
   return Tensor.fromTypedArray({

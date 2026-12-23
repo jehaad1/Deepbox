@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   add,
+  arrayEqual,
   atan2,
   div,
   equal,
+  flip,
   floorDiv,
   gcd,
   greater,
@@ -380,5 +382,24 @@ describe("where over every kind of broadcasting", () => {
         }
       }
     }
+  });
+
+  it("gives results of equal shapes a shape array of their own", () => {
+    const a = tensor([
+      [1, 2],
+      [3, 4],
+    ]);
+    const mask = greater(a, a);
+    for (const f of [equal, greater, less, logicalAnd, logicalOr, floorDiv, mod]) {
+      expect(f(a, a).shape).not.toBe(a.shape);
+    }
+    expect(logicalXor(mask, mask).shape).not.toBe(mask.shape);
+    expect(where(mask, a, a).shape).not.toBe(a.shape);
+    expect(flip(a).shape).not.toBe(a.shape);
+  });
+
+  it("calls a value that is not a tensor unequal", () => {
+    const other: unknown = [1, 2];
+    expect(arrayEqual(tensor([1, 2]), other as Tensor)).toBe(false);
   });
 });

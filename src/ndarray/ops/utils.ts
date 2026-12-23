@@ -1165,7 +1165,12 @@ export function flip(t: Tensor, axes?: Axis | readonly Axis[]): Tensor {
     // Flipping every axis reverses the elements.
     outData.set(data.subarray(t.offset, t.offset + t.size));
     outData.reverse();
-    return Tensor.fromTypedArray({ data: outData, shape: t.shape, dtype, device: t.device });
+    return Tensor.fromTypedArray({
+      data: outData,
+      shape: t.shape.slice(),
+      dtype,
+      device: t.device,
+    });
   }
 
   // Fast paths for contiguous single-axis flips (flip 1-D, flipud / axis 0, fliplr / last axis)

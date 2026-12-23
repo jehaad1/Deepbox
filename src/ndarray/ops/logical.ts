@@ -99,11 +99,12 @@ function logicalBinary(a: Tensor, b: Tensor, op: LogicalOp): Tensor {
   }
   ensureBroadcastableScalar(a, b);
 
-  const outShape: Shape =
-    isScalar(b) || shapesEqual(a.shape, b.shape)
+  const outShape: Shape = isScalar(a)
+    ? b.shape
+    : isScalar(b)
       ? a.shape
-      : isScalar(a)
-        ? b.shape
+      : shapesEqual(a.shape, b.shape)
+        ? a.shape.slice()
         : getBroadcastShape(a.shape, b.shape);
   const outSize = shapeToSize(outShape);
   if (

@@ -49,8 +49,7 @@ const SMALL_RANGE = 24;
  * explicit hint instead of the generic synchronous-access error.
  */
 function assertHostTensors(op: string, tensors: readonly Tensor[]): void {
-  for (let i = 0; i < tensors.length; i++) {
-    const t = tensors[i] as Tensor;
+  for (const t of tensors) {
     if (t.isDeviceTensor) {
       throw new DeviceError(
         `${op} is not available on device "${t.device}". ` +
