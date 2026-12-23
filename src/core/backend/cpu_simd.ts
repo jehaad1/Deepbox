@@ -170,6 +170,8 @@ interface SimdExports {
   trapezoids_f64: TrapezoidsFn;
   arange_f32: (out: number, start: number, step: number, n: number) => void;
   cmp_f32: (a: number, b: number, out: number, n: number, mode: number) => void;
+  /** 1 where the matrix product kernels save vector registers, which is on x86. */
+  few_registers: WebAssembly.Global;
 }
 
 interface SimdState {
@@ -319,6 +321,7 @@ function buildState(instance: WebAssembly.Instance): SimdState {
     trapezoids_f64: raw["trapezoids_f64"] as TrapezoidsFn,
     arange_f32: raw["arange_f32"] as SimdExports["arange_f32"],
     cmp_f32: raw["cmp_f32"] as SimdExports["cmp_f32"],
+    few_registers: raw["few_registers"] as WebAssembly.Global,
   };
   return {
     exports,
@@ -419,6 +422,22 @@ export function withCpuSimdDisabled<T>(fn: () => T): T {
   } finally {
     state = savedState;
     initAttempted = savedAttempted;
+  }
+}
+
+/**
+ * Run `fn` with the matrix product kernels for x86 (`few`) or for ARM, whatever this machine is.
+ * For tests only, like {@link withCpuSimdDisabled}. `fn` must be synchronous.
+ */
+export function withKernelRegisters<T>(few: boolean, fn: () => T): T {
+  const flag = getState()?.exports.few_registers;
+  if (flag === undefined) return fn();
+  const saved: unknown = flag.value;
+  flag.value = few ? 1 : 0;
+  try {
+    return fn();
+  } finally {
+    flag.value = saved;
   }
 }
 

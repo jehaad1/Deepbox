@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { simdGemm, simdGemmF64NT, withCpuSimdDisabled } from "../../src/core/backend/cpu_simd";
+import {
+  simdGemm,
+  simdGemmF64NT,
+  withCpuSimdDisabled,
+  withKernelRegisters,
+} from "../../src/core/backend/cpu_simd";
 import { dot, Tensor } from "../../src/ndarray";
 
 // Matrix products are computed in blocks, with other code for the rows, columns and terms that
@@ -158,6 +163,31 @@ describe("matrix product kernels", () => {
           // |error| <= k * eps * sum(|a| * |b|), with |a| and |b| at most 10
           const error = Math.abs((out[i] ?? Number.NaN) - (expected[i] ?? 0));
           expect(error).toBeLessThanOrEqual(k * 2 ** -23 * k * 100);
+        }
+      }
+    }
+  });
+
+  it("the kernels for x86 and for ARM give the same bits", () => {
+    const larger: [number, number, number][] = [
+      [33, 40, 37],
+      [64, 64, 64],
+      [18, 260, 257],
+      [7, 300, 5],
+    ];
+    for (const [m, k, n] of [...sizes, ...larger]) {
+      for (const dtype of ["float32", "float64"] as const) {
+        for (const layout of ["NN", "TN", "NT"] as const) {
+          const a = matrix(m, k, dtype, layout === "TN" ? "columns" : "rows", 5).data as FloatArray;
+          const b = matrix(k, n, dtype, layout === "NT" ? "columns" : "rows", 6).data as FloatArray;
+          const [few, many] = [true, false].map((registers) => {
+            const out = make(dtype, m * n);
+            withKernelRegisters(registers, () => {
+              expect(simdGemm(layout, a, [0], b, [0], out, 0, m, k, n)).toBe(true);
+            });
+            return out;
+          });
+          expectSameBits(few, many as FloatArray, `${m}x${k}x${n} ${dtype} ${layout}`);
         }
       }
     }

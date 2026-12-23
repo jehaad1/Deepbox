@@ -1313,7 +1313,8 @@ function extreme(name, type) {
  * summed one term at a time in ascending p.
  *
  * Blocks of four rows by two vectors do the work. Where A is contiguous along p or along i, whole
- * vectors of A are loaded and multiplied lane by lane, which saves a splat for every element. A
+ * vectors of A are loaded and multiplied lane by lane, which saves a splat for every element. That
+ * takes 15 registers and more, so x86 engines splat every element instead: same terms, same order. A
  * last block that would stick out is moved back inside, so it computes some results again. Rows
  * shorter than a vector are computed with whole vectors all the same: what is stored past the end
  * of a row is overwritten by the next rows, so C and B need 32 bytes of slack after them.
@@ -1361,9 +1362,10 @@ function gemmRows(type) {
       ${step("offset", "aCol")} ${step("p", -1)}`
     );
   /** All terms of a block, whatever the layout of A. */
-  const products = (columns) => `(if (i32.eq ${get("aRow")} ${int(t.bytes)})
-      (then ${alongRows(columns)})
-      (else (if (i32.eq ${get("aCol")} ${int(t.bytes)}) (then ${alongP(columns)}))))
+  const products = (columns) => `(if (i32.eqz (global.get $fewRegisters))
+      (then (if (i32.eq ${get("aRow")} ${int(t.bytes)})
+        (then ${alongRows(columns)})
+        (else (if (i32.eq ${get("aCol")} ${int(t.bytes)}) (then ${alongP(columns)}))))))
     ${eachP(columns)}`;
   /** One block with `cols` vectors per row, from the start to the stored results. */
   const wholeBlock = (
@@ -1497,9 +1499,10 @@ function gemmRows(type) {
 /**
  * gemm_<type>_nt(a, b, c, m, k, n): C[m, n] = A[m, k] @ B[n, k]^T, with both matrices contiguous
  * along k. The products of each lane are summed on their own, then the lanes, then the last
- * k % lanes products one by one. Blocks are four rows of A by `width` rows of B.
+ * k % lanes products one by one. Blocks are four rows of A by `width` rows of B, which does not
+ * change the order of the additions.
  */
-function gemmByTranspose(type, width) {
+function gemmByTranspose(type, width, name = `(export "gemm_${type}_nt")`) {
   const t = elementType(type);
   /** The products of some rows of A and some rows of B, in vectors of t.lanes results. */
   const block = (rows, cols) => {
@@ -1522,13 +1525,20 @@ function gemmByTranspose(type, width) {
           );
     const target = (cell) => `offset=${cell.c * t.bytes}`;
     const address = (cell) => addI(get(`c${cell.r}`), get("j"));
+    // A vector holds results of one row, of two rows (two float32 each), or of a row per lane.
     const store = (vector, name) =>
-      !alone && vector[0].r === vector[1].r
+      !alone && vector[0].r === vector.at(-1).r
         ? `(v128.store ${target(vector[0])} ${address(vector[0])} ${get(name)})`
-        : lines(
-            alone ? [vector[0]] : vector,
-            (cell, l) => `(${t.storeLane} ${target(cell)} ${l} ${address(cell)} ${get(name)})`
-          );
+        : !alone && vector[0].r === vector[1].r
+          ? lines(
+              [vector[0], vector[2]],
+              (cell, half) =>
+                `(v128.store64_lane ${target(cell)} ${half} ${address(cell)} ${get(name)})`
+            )
+          : lines(
+              alone ? [vector[0]] : vector,
+              (cell, l) => `(${t.storeLane} ${target(cell)} ${l} ${address(cell)} ${get(name)})`
+            );
     return `${lines(cells, (cell) => set(cell.sum, "(v128.const i64x2 0 0)"))}
       ${set("p", int(0))}
       (block $done (loop $lanes
@@ -1567,7 +1577,7 @@ function gemmByTranspose(type, width) {
       : `(if (i32.ge_s ${addI(get("i"), int(2))} ${get("m")})
         (then ${colsLoop([0, 1], wide)} ${colsLoop([0, 1], [0])})
         (else ${whole}))`;
-  return `(func (export "gemm_${type}_nt") (param $a i32) (param $b i32) (param $c i32) (param $m i32) (param $k i32) (param $n i32)
+  return `(func ${name} (param $a i32) (param $b i32) (param $c i32) (param $m i32) (param $k i32) (param $n i32)
     ${locals("i32", ["i", "j", "p", "row", "whole", "cRow", "last", ...wide.map((c) => `b${c}`), ...rows.flatMap((r) => [`a${r}`, `c${r}`])])}
     ${locals("v128", ["x", "t0", "t1", "t2", "t3", ...wide.map((c) => `y${c}`), ...rows.flatMap((r) => wide.map((c) => `s${r}${c}`))])}
     ${set("row", `(i32.shl ${get("k")} ${int(t.shift)})`)}
@@ -1603,13 +1613,27 @@ const LIMIT_87 = { limit: f4("87.0") };
 
 const WAT = `(module
   (memory (export "memory") 16 16384)
+  ;; 1 on x86, which has 16 vector registers, and 0 on ARM, which has 32. The two differ in the sign
+  ;; of the NaN that 0 / 0 gives. Both kinds of kernel give the same bits, so only speed depends on it.
+  (global $fewRegisters (export "few_registers") (mut i32) (i32.const 0))
+  (func $detect (local $zero f32)
+    (local.set $zero (f32.convert_i32_u (memory.size)))
+    (local.set $zero (f32.sub (local.get $zero) (local.get $zero)))
+    (global.set $fewRegisters (i32.lt_s (i32.reinterpret_f32 (f32.div (local.get $zero) (local.get $zero))) (i32.const 0))))
+  (start $detect)
 
   ;; ════════════════════════════════════════════════════════════════════════
   ;; 1. GEMM KERNELS (f32 and f64, NN / NT / TN, exact tails)
   ;; ════════════════════════════════════════════════════════════════════════
 
   ${gemmRows("f32")}
-  ${gemmByTranspose("f32", 4)}
+  ${gemmByTranspose("f32", 4, "$gemmF32NtWide")}
+  ${gemmByTranspose("f32", 2, "$gemmF32NtNarrow")}
+  (func (export "gemm_f32_nt") (param i32 i32 i32 i32 i32 i32)
+    ${lines(range(6), (i) => `(local.get ${i})`)}
+    (if (param i32 i32 i32 i32 i32 i32) (global.get $fewRegisters)
+      (then (call $gemmF32NtNarrow))
+      (else (call $gemmF32NtWide))))
   ${gemmRows("f64")}
   ${gemmByTranspose("f64", 2)}
 
