@@ -26,10 +26,9 @@ import {
   InvalidParameterError,
   normalizeAxes,
   normalizeAxis,
-  shapeToSize,
 } from "../../core";
 import {
-  simdDiff,
+  rowDifferences,
   simdMaxF32,
   simdMinF32,
   simdSumF32,
@@ -40,7 +39,7 @@ import type { NumericTypedArray } from "../../core/utils/typed_array_access";
 import { roundToBFloat16, roundToFloat16 } from "../tensor/float16";
 import { isContiguous } from "../tensor/strides";
 import { computeStrides, Tensor } from "../tensor/Tensor";
-import { flatOffset, readNumbers, roundHalfResult } from "./_internal";
+import { flatOffset, readNumbers, readNumericContiguous, roundHalfResult } from "./_internal";
 import { dispatchReduce } from "./device_dispatch";
 
 const INT64_MIN = -(1n << 63n);
@@ -137,34 +136,35 @@ interface ReducePlan {
   readonly redCount: number;
 }
 
-/** Offsets of every index combination of `dims`, in row-major order. */
+/**
+ * Offsets of every index combination of some dimensions, in row-major order: of those in `axes`
+ * when `reduced`, else of the others.
+ */
 function enumerateOffsets(
-  dims: readonly number[],
+  shape: readonly number[],
   strides: readonly number[],
   start: number,
-  count: number
+  axes: readonly number[],
+  reduced: boolean
 ): Float64Array {
+  let count = 1;
+  for (let d = 0; d < shape.length; d++) {
+    if (axes.includes(d) === reduced) count *= shape[d] as number;
+  }
   const out = new Float64Array(count);
   if (count === 0) return out;
-  const nd = dims.length;
-  if (nd === 0) {
-    out[0] = start;
-    return out;
-  }
-  const coords = new Array<number>(nd).fill(0);
-  let off = start;
-  for (let i = 0; i < count; i++) {
-    out[i] = off;
-    for (let d = nd - 1; d >= 0; d--) {
-      const c = (coords[d] as number) + 1;
-      off += strides[d] as number;
-      if (c < (dims[d] as number)) {
-        coords[d] = c;
-        break;
-      }
-      off -= (strides[d] as number) * (dims[d] as number);
-      coords[d] = 0;
+  out[0] = start;
+  let filled = 1;
+  // Each dimension repeats the offsets so far, from the last one down so that none is lost.
+  for (let d = 0; d < shape.length; d++) {
+    if (axes.includes(d) !== reduced) continue;
+    const dim = shape[d] as number;
+    const stride = strides[d] as number;
+    for (let i = filled - 1; i >= 0; i--) {
+      const base = out[i] as number;
+      for (let j = dim - 1; j >= 0; j--) out[i * dim + j] = base + j * stride;
     }
+    filled *= dim;
   }
   return out;
 }
@@ -176,35 +176,16 @@ function planReduction(
   axes: readonly number[],
   keepdims: boolean
 ): ReducePlan {
-  const reduced = new Array<boolean>(shape.length).fill(false);
-  for (const a of axes) reduced[a] = true;
-  const keptDims: number[] = [];
-  const keptStrides: number[] = [];
-  const redDims: number[] = [];
-  const redStrides: number[] = [];
-  const outShape: number[] = [];
-  for (let i = 0; i < shape.length; i++) {
-    const dim = shape[i] as number;
-    const stride = strides[i] as number;
-    if (reduced[i]) {
-      redDims.push(dim);
-      redStrides.push(stride);
-      if (keepdims) outShape.push(1);
-    } else {
-      keptDims.push(dim);
-      keptStrides.push(stride);
-      outShape.push(dim);
-    }
+  const outShape = new Array<number>(keepdims ? shape.length : shape.length - axes.length);
+  let kept = 0;
+  for (let d = 0; d < shape.length; d++) {
+    const reduced = axes.includes(d);
+    if (keepdims) outShape[d] = reduced ? 1 : (shape[d] as number);
+    else if (!reduced) outShape[kept++] = shape[d] as number;
   }
-  const outSize = keptDims.reduce((p, d) => p * d, 1);
-  const redCount = redDims.reduce((p, d) => p * d, 1);
-  return {
-    outShape,
-    outSize,
-    bases: enumerateOffsets(keptDims, keptStrides, offset, outSize),
-    redOffsets: enumerateOffsets(redDims, redStrides, 0, redCount),
-    redCount,
-  };
+  const bases = enumerateOffsets(shape, strides, offset, axes, false);
+  const redOffsets = enumerateOffsets(shape, strides, 0, axes, true);
+  return { outShape, outSize: bases.length, bases, redOffsets, redCount: redOffsets.length };
 }
 
 /**
@@ -750,7 +731,6 @@ function varianceKernel(
   const name = takeSqrt ? "std" : "variance";
   ensureNumericTensor(t, name);
   const outDtype = toFloatDType(t.dtype);
-  const finish = takeSqrt ? Math.sqrt : (v: number): number => v;
 
   if (!Number.isFinite(ddof) || ddof < 0) {
     throw new InvalidParameterError("ddof must be non-negative and finite", "ddof", ddof);
@@ -779,13 +759,15 @@ function varianceKernel(
         const meanValue = s / n;
         const ss = simdSumSqCenteredF32(src, meanValue);
         if (ss !== null) {
-          return scalarTensor(finish(ss / (n - ddof)), outDtype, t.ndim, keepdims, t.device);
+          const v = ss / (n - ddof);
+          return scalarTensor(takeSqrt ? Math.sqrt(v) : v, outDtype, t.ndim, keepdims, t.device);
         }
       }
     }
     const meanValue = pairwiseSum(src, 0, n) / n;
     const sumSquaredDev = pairwiseSumSq(src, 0, n, meanValue);
-    return scalarTensor(finish(sumSquaredDev / (n - ddof)), outDtype, t.ndim, keepdims, t.device);
+    const v = sumSquaredDev / (n - ddof);
+    return scalarTensor(takeSqrt ? Math.sqrt(v) : v, outDtype, t.ndim, keepdims, t.device);
   }
 
   const { plan, data } = planWithView(t, axes, keepdims, name);
@@ -809,7 +791,8 @@ function varianceKernel(
       const d = (data[base + (redOffsets[r] as number)] as number) - meanValue;
       sumSquaredDev += d * d;
     }
-    out[o] = finish(sumSquaredDev / (redCount - ddof));
+    const v = sumSquaredDev / (redCount - ddof);
+    out[o] = takeSqrt ? Math.sqrt(v) : v;
   }
   return Tensor.fromTypedArray({
     data: out,
@@ -1353,13 +1336,20 @@ function diffOnce(input: Tensor, ax: number): Tensor {
   return roundHalfResult(diffOnceImpl(input, ax));
 }
 
+/** Number of elements of the dimensions after `axis`. */
+function sizeAfter(shape: Shape, axis: number): number {
+  let size = 1;
+  for (let d = axis + 1; d < shape.length; d++) size *= shape[d] as number;
+  return size;
+}
+
 function diffOnceImpl(input: Tensor, ax: number): Tensor {
   const outDtype = input.dtype === "bool" ? "bool" : outDtypeForCumulative(input.dtype);
   const len = input.shape[ax] as number;
   const outShape = [...input.shape];
   outShape[ax] = Math.max(len - 1, 0);
   const outLen = outShape[ax] as number;
-  const outSize = outShape.reduce((p, d) => p * d, 1);
+  const outSize = len === 0 ? 0 : (input.size / len) * outLen;
   const isBig = input.data instanceof BigInt64Array;
 
   if (outSize === 0) {
@@ -1384,14 +1374,11 @@ function diffOnceImpl(input: Tensor, ax: number): Tensor {
     (values instanceof Float32Array || values instanceof Float64Array) &&
     isContiguous(input.shape, input.strides)
   ) {
-    const inner = shapeToSize(input.shape.slice(ax + 1));
-    const from = values.subarray(input.offset, input.offset + input.size);
-    const out = newTyped(outDtype, outSize);
-    if (
-      outLen * inner >= 32 &&
-      (out instanceof Float32Array || out instanceof Float64Array) &&
-      simdDiff(from, out, outSize / (outLen * inner), len, inner)
-    ) {
+    const inner = sizeAfter(input.shape, ax);
+    const rows = readNumericContiguous(input) as Float32Array | Float64Array;
+    const out =
+      outLen * inner >= 32 ? rowDifferences(rows, outSize / (outLen * inner), len, inner) : null;
+    if (out !== null) {
       return Tensor.fromTypedArray({
         data: out,
         shape: outShape,
@@ -1450,7 +1437,7 @@ function diffOnceImpl(input: Tensor, ax: number): Tensor {
 
   const plan = planReduction(input.shape, input.strides, input.offset, [ax], false);
   const bases = plan.bases;
-  const inner = shapeToSize(input.shape.slice(ax + 1));
+  const inner = sizeAfter(input.shape, ax);
   const axisStride = input.strides[ax] as number;
 
   if (input.data instanceof BigInt64Array) {

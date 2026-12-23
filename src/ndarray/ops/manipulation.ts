@@ -49,7 +49,8 @@ const SMALL_RANGE = 24;
  * explicit hint instead of the generic synchronous-access error.
  */
 function assertHostTensors(op: string, tensors: readonly Tensor[]): void {
-  for (const t of tensors) {
+  for (let i = 0; i < tensors.length; i++) {
+    const t = tensors[i] as Tensor;
     if (t.isDeviceTensor) {
       throw new DeviceError(
         `${op} is not available on device "${t.device}". ` +
@@ -348,8 +349,10 @@ export function stack(tensors: Tensor[], axis: Axis = 0): Tensor {
     }
   }
 
-  const outShape = [...first.shape];
-  outShape.splice(ax, 0, tensors.length);
+  const outShape = new Array<number>(ndim + 1);
+  for (let d = 0; d <= ndim; d++) {
+    outShape[d] = d === ax ? tensors.length : (first.shape[d < ax ? d : d - 1] as number);
+  }
 
   // View the output as [outer, count, inner]: tensor k contributes one block of
   // `inner` elements to every outer index.

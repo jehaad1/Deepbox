@@ -17,8 +17,9 @@ import {
   getBigIntElement,
   InvalidParameterError,
   type Shape,
+  shapeToSize,
 } from "../../core";
-import { simdClassifyF32, simdCompareF32 } from "../../core/backend/cpu_simd";
+import { classifyF32, compareF32 } from "../../core/backend/cpu_simd";
 import type { NumericTypedArray } from "../../core/utils/typed_array_access";
 import { isContiguous } from "../tensor/strides";
 import { computeStrides, isBigIntArray, Tensor } from "../tensor/Tensor";
@@ -28,6 +29,7 @@ import {
   readElement,
   readNumericContiguous,
   requireNumericData,
+  shapesEqual,
 } from "./_internal";
 import {
   broadcastApply,
@@ -158,14 +160,6 @@ function broadcastOutShape(a: Tensor, b: Tensor): Shape {
   return getBroadcastShape(a.shape, b.shape);
 }
 
-function sameShape(a: Tensor, b: Tensor): boolean {
-  if (a.ndim !== b.ndim) return false;
-  for (let d = 0; d < a.ndim; d++) {
-    if (a.shape[d] !== b.shape[d]) return false;
-  }
-  return true;
-}
-
 function runComparison(a: Tensor, b: Tensor, op: CompareOp): Tensor {
   if (a.dtype === "string" && b.dtype === "string" && (op === "eq" || op === "neq")) {
     // Equal strings share one rank, so comparing ranks compares the strings.
@@ -181,9 +175,23 @@ function runComparison(a: Tensor, b: Tensor, op: CompareOp): Tensor {
   const aData = requireNumericData(a.data, op);
   const bData = requireNumericData(b.data, op);
 
-  const outShape = broadcastOutShape(a, b);
-  const outSize = outShape.reduce((acc, dim) => acc * dim, 1);
+  const same = shapesEqual(a.shape, b.shape);
+  const outShape = same ? a.shape : broadcastOutShape(a, b);
+  // The kernel returns a new array, so ask it before allocating the output.
+  if (same && a.size >= 256 && aData instanceof Float32Array && bData instanceof Float32Array) {
+    const aArr = readNumericContiguous(a) as Float32Array;
+    const bits = compareF32(op, aArr, readNumericContiguous(b) as Float32Array);
+    if (bits !== null) {
+      return Tensor.fromTypedArray({
+        data: bits,
+        shape: outShape,
+        dtype: "bool",
+        device: a.device,
+      });
+    }
+  }
 
+  const outSize = shapeToSize(outShape);
   const out = new Uint8Array(outSize);
   const result = Tensor.fromTypedArray({
     data: out,
@@ -203,14 +211,11 @@ function runComparison(a: Tensor, b: Tensor, op: CompareOp): Tensor {
 
   // Same-shape operands (contiguous or strided) compare in tight per-op loops;
   // the generic closure path costs ~15x on small tensors.
-  if (sameShape(a, b)) {
+  if (same) {
     const aArr = readNumericContiguous(a) as NumericTypedArray;
     const bArr = readNumericContiguous(b) as NumericTypedArray;
     const n = outSize;
     if (aArr instanceof Float32Array && bArr instanceof Float32Array) {
-      if (n >= 256 && simdCompareF32(op, aArr, bArr, out)) {
-        return result;
-      }
       if (op === "eq") {
         for (let i = 0; i < n; i++) out[i] = (aArr[i] as number) === (bArr[i] as number) ? 1 : 0;
       } else if (op === "neq") {
@@ -646,7 +651,7 @@ export function allclose(
  */
 export function arrayEqual(a: Tensor, b: Tensor, equalNan: boolean = false): boolean {
   // Check shape match
-  if (!sameShape(a, b)) {
+  if (!shapesEqual(a.shape, b.shape)) {
     return false;
   }
 
@@ -720,15 +725,17 @@ function classifyFloats(t: Tensor, name: string, mode: 0 | 1 | 2, nonFloatResult
 
   requireNumericData(t.data, name);
   const n = t.size;
-  const out = new Uint8Array(n);
+  const values = isFloatingDType(t.dtype) ? readNumericContiguous(t) : null;
+  const fast = n >= 256 && values instanceof Float32Array ? classifyF32(values, mode) : null;
+  const out = fast ?? new Uint8Array(n);
 
-  if (!isFloatingDType(t.dtype)) {
+  if (fast !== null) {
+    // The kernel has the results.
+  } else if (!isFloatingDType(t.dtype)) {
     if (nonFloatResult !== 0) out.fill(nonFloatResult);
   } else {
-    const src = readNumericContiguous(t) as NumericTypedArray;
-    if (n >= 256 && src instanceof Float32Array && simdClassifyF32(src, out, mode)) {
-      // Handled by WASM SIMD classify kernel
-    } else if (src instanceof Float32Array) {
+    const src = values as NumericTypedArray;
+    if (src instanceof Float32Array) {
       if (mode === 0) {
         for (let i = 0; i < n; i++) {
           out[i] = Number.isNaN(src[i] as number) ? 1 : 0;

@@ -128,9 +128,9 @@ export function planMatmul(a: StridedShape, b: StridedShape, op: MatmulOp): Matm
     bBatchStrides.push(bi >= 0 && db !== 1 ? (b.strides[bi] ?? 0) : 0);
   }
 
-  const outShape = batchRank === 0 ? [] : batchShape.slice();
-  if (aNdim >= 2) outShape.push(m);
-  if (bNdim >= 2) outShape.push(n);
+  // Arrays of the exact length: `push` reserves room for 16 more elements.
+  const matrix = aNdim === 1 ? (bNdim === 1 ? [] : [n]) : bNdim === 1 ? [m] : [m, n];
+  const outShape = batchRank === 0 ? matrix : [...batchShape, ...matrix];
 
   return {
     batchShape,

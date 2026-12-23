@@ -45,9 +45,8 @@ import {
   ShapeError,
   shapeToSize,
 } from "../../core";
-import { simdNanExtreme, simdWhere } from "../../core/backend/cpu_simd";
+import { selectWhere, simdNanExtreme } from "../../core/backend/cpu_simd";
 import { promoteTypes } from "../../core/utils/dtype_utils";
-import { transpose } from "../tensor/shape";
 import { isContiguous } from "../tensor/strides";
 import { computeStrides, Tensor } from "../tensor/Tensor";
 import {
@@ -57,6 +56,7 @@ import {
   readNumbers,
   requireNumericData,
   roundHalfResult,
+  shapesEqual,
 } from "./_internal";
 import { dispatchTernary } from "./device_dispatch";
 import { RADIX_SORT_THRESHOLD, radixArgsortF64 } from "./radix";
@@ -360,17 +360,19 @@ function resolveAxes(
   ndim: number,
   opName: string
 ): number[] {
-  if (axis === undefined) return Array.from({ length: ndim }, (_, i) => i);
+  if (axis === undefined) {
+    const all = new Array<number>(ndim);
+    for (let d = 0; d < ndim; d++) all[d] = d;
+    return all;
+  }
   const list: readonly Axis[] =
     typeof axis === "number" || typeof axis === "string" ? [axis] : axis;
-  const seen = new Set<number>();
   const out: number[] = [];
   for (const a of list) {
     const n = normalizeAxis(a, ndim);
-    if (seen.has(n)) {
+    if (out.includes(n)) {
       throw new InvalidParameterError(`${opName} received the repeated axis ${a}`, "axis", axis);
     }
-    seen.add(n);
     out.push(n);
   }
   return out;
@@ -453,10 +455,6 @@ function broadcastShapeTwo(a: Shape, b: Shape): number[] {
   return result;
 }
 
-function broadcastShapeThree(a: Shape, b: Shape, c: Shape): number[] {
-  return broadcastShapeTwo(broadcastShapeTwo(a, b), c);
-}
-
 /** Strides of `shape` as seen from `outShape`: broadcast axes get stride 0. */
 function broadcastStrides(
   shape: Shape,
@@ -524,53 +522,46 @@ export function where(condition: Tensor, x: Tensor, y: Tensor): Tensor {
     if (onDevice) return onDevice;
   }
 
-  const outShape = broadcastShapeThree(condition.shape, x.shape, y.shape);
+  const sameShape = shapesEqual(condition.shape, x.shape) && shapesEqual(x.shape, y.shape);
+  const outShape = sameShape
+    ? x.shape.slice()
+    : broadcastShapeTwo(broadcastShapeTwo(condition.shape, x.shape), y.shape);
   const outSize = shapeToSize(outShape);
   const dtype = ensureNonStringDType(x.dtype);
-  const Ctor = dtypeToTypedArrayCtor(dtype);
-  const outData = new Ctor(outSize);
 
   const condData = requireNumericData(condition.data, "where");
   const xData = requireNumericData(x.data, "where");
   const yData = requireNumericData(y.data, "where");
 
-  const nd = outShape.length;
-  const sameShape = (s: Shape): boolean => {
-    if (s.length !== nd) return false;
-    for (let d = 0; d < nd; d++) if (s[d] !== outShape[d]) return false;
-    return true;
-  };
-
-  if (
-    sameShape(condition.shape) &&
-    sameShape(x.shape) &&
-    sameShape(y.shape) &&
+  const dense =
+    sameShape &&
     isContiguous(condition.shape, condition.strides) &&
     isContiguous(x.shape, x.strides) &&
-    isContiguous(y.shape, y.strides)
+    isContiguous(y.shape, y.strides);
+  if (
+    dense &&
+    outSize >= 256 &&
+    condData instanceof Uint8Array &&
+    (xData instanceof Float32Array || xData instanceof Float64Array || xData instanceof Int32Array)
   ) {
+    const selected = selectWhere(
+      readNumbers(condition, "where") as Uint8Array,
+      readNumbers(x, "where") as typeof xData,
+      readNumbers(y, "where") as typeof xData
+    );
+    if (selected !== null) {
+      return Tensor.fromTypedArray({ data: selected, shape: outShape, dtype, device: x.device });
+    }
+  }
+
+  const outData = new (dtypeToTypedArrayCtor(dtype))(outSize);
+  if (dense) {
     // No broadcasting and all three inputs are dense: index the buffers
     // directly instead of tracking three broadcast offsets per element.
     const co = condition.offset;
     const xo = x.offset;
     const yo = y.offset;
     if (
-      outSize >= 256 &&
-      condData instanceof Uint8Array &&
-      !(xData instanceof BigInt64Array) &&
-      !(yData instanceof BigInt64Array) &&
-      (outData instanceof Float32Array ||
-        outData instanceof Float64Array ||
-        outData instanceof Int32Array) &&
-      simdWhere(
-        condData.subarray(co, co + outSize),
-        xData.subarray(xo, xo + outSize),
-        yData.subarray(yo, yo + outSize),
-        outData
-      )
-    ) {
-      // Selected by the kernel.
-    } else if (
       condData instanceof Uint8Array &&
       xData instanceof Float32Array &&
       yData instanceof Float32Array &&
@@ -635,6 +626,7 @@ export function where(condition: Tensor, x: Tensor, y: Tensor): Tensor {
     const cs = broadcastStrides(condition.shape, condition.strides, outShape);
     const xs = broadcastStrides(x.shape, x.strides, outShape);
     const ys = broadcastStrides(y.shape, y.strides, outShape);
+    const nd = outShape.length;
     const coord = new Int32Array(nd);
     let co = condition.offset;
     let xo = x.offset;
@@ -1055,9 +1047,12 @@ function triangle(t: Tensor, k: number, upper: boolean, fnName: string): Tensor 
         // triu keeps c >= r + k, tril keeps c <= r + k.
         const cStart = upper ? Math.max(0, r + k) : 0;
         const cEnd = upper ? cols : Math.min(cols, r + k + 1);
-        if (cStart < cEnd) {
-          const srcRow = srcBase + r * rowStride;
-          outData.set(data.subarray(srcRow + cStart, srcRow + cEnd), dstBase + r * cols + cStart);
+        const srcRow = srcBase + r * rowStride;
+        const dstRow = dstBase + r * cols;
+        if (cEnd - cStart < 64) {
+          for (let c = cStart; c < cEnd; c++) outData[dstRow + c] = data[srcRow + c] as number;
+        } else {
+          outData.set(data.subarray(srcRow + cStart, srcRow + cEnd), dstRow + cStart);
         }
       }
     } else {
@@ -1671,32 +1666,20 @@ export function moveaxis(
   const ndim = t.ndim;
   const normSrc = src.map((s) => normalizeAxis(s, ndim));
   const normDst = dst.map((d) => normalizeAxis(d, ndim));
-  if (new Set(normSrc).size !== normSrc.length) {
+  if (normSrc.some((ax, i) => normSrc.indexOf(ax) !== i)) {
     throw new InvalidParameterError("repeated axis in source", "source", source);
   }
-  if (new Set(normDst).size !== normDst.length) {
+  if (normDst.some((ax, i) => normDst.indexOf(ax) !== i)) {
     throw new InvalidParameterError("repeated axis in destination", "destination", destination);
   }
 
-  const order = new Array<number>(ndim).fill(-1);
-  for (let i = 0; i < normSrc.length; i++) {
-    order[normDst[i] ?? 0] = normSrc[i] ?? 0;
-  }
-
-  const usedSrc = new Set(normSrc);
-  const remaining: number[] = [];
+  // The axes that do not move keep their order in the remaining positions.
+  const order = new Array<number>(ndim);
+  let next = 0;
   for (let i = 0; i < ndim; i++) {
-    if (!usedSrc.has(i)) {
-      remaining.push(i);
-    }
-  }
-
-  let remIdx = 0;
-  for (let i = 0; i < ndim; i++) {
-    if (order[i] === -1) {
-      order[i] = remaining[remIdx] ?? 0;
-      remIdx++;
-    }
+    const moved = normDst.indexOf(i);
+    if (moved < 0) while (normSrc.includes(next)) next++;
+    order[i] = moved < 0 ? next++ : (normSrc[moved] as number);
   }
 
   return permuteAxes(t, order);
@@ -1716,10 +1699,13 @@ export function swapaxes(t: Tensor, axis1: number, axis2: number): Tensor {
   const ndim = t.ndim;
   const ax1 = normalizeAxis(axis1, ndim);
   const ax2 = normalizeAxis(axis2, ndim);
-  const order = Array.from({ length: ndim }, (_, i) => i);
-  order[ax1] = ax2;
-  order[ax2] = ax1;
-  return permuteAxes(t, order);
+  const shape = t.shape.slice();
+  const strides = t.strides.slice();
+  shape[ax1] = t.shape[ax2] as number;
+  shape[ax2] = t.shape[ax1] as number;
+  strides[ax1] = t.strides[ax2] as number;
+  strides[ax2] = t.strides[ax1] as number;
+  return t.view(shape, strides, t.offset);
 }
 
 function permuteAxes(t: Tensor, order: number[]): Tensor {
@@ -1727,21 +1713,7 @@ function permuteAxes(t: Tensor, order: number[]): Tensor {
   // view (like `transpose`) that shares the buffer instead of gathering elements.
   const outShape = order.map((ax) => t.shape[ax] ?? 0);
   const outStrides = order.map((ax) => t.strides[ax] ?? 0);
-
-  if (t.isDeviceTensor || t.dtype === "string") {
-    return t.view(outShape, outStrides, t.offset);
-  }
-
-  const dtype = ensureNonStringDType(t.dtype);
-  const data = requireNumericData(t.data, "permuteAxes");
-  return Tensor.fromTypedArray({
-    data,
-    shape: outShape,
-    dtype,
-    device: t.device,
-    offset: t.offset,
-    strides: outStrides,
-  });
+  return t.view(outShape, outStrides, t.offset);
 }
 
 // ─── broadcast_to ───────────────────────────────────────────────────────────
@@ -3624,16 +3596,13 @@ export function rot90(t: Tensor, k = 1, axes: readonly [number, number] = [0, 1]
       axes
     );
   }
-  const swapped = Array.from({ length: t.ndim }, (_, i) =>
-    i === first ? second : i === second ? first : i
-  );
   switch (((k % 4) + 4) % 4) {
     case 1:
-      return transpose(flip(t, [second]), swapped);
+      return swapaxes(flip(t, [second]), first, second);
     case 2:
       return flip(t, [first, second]);
     case 3:
-      return flip(transpose(t, swapped), [second]);
+      return flip(swapaxes(t, first, second), [second]);
     default:
       return clone(t);
   }

@@ -882,19 +882,14 @@ export function simdCholeskyF64(a: Float64Array, l: Float64Array, n: number): nu
 }
 
 /** Element-wise binary float32 kernel (`add`, `sub`, `mul`, `div`, `max`, `min`). */
-export function simdBinaryF32(
-  op: SimdBinaryOp,
-  a: Float32Array,
-  b: Float32Array,
-  out: Float32Array
-): boolean {
+export function binaryF32(op: SimdBinaryOp, a: Float32Array, b: Float32Array): Float32Array | null {
   const s = getState();
-  if (s === null) return false;
+  if (s === null) return null;
   const n = a.length;
   const aPtr = 0;
   const bPtr = align16(n * 4);
   const total = bPtr + n * 4;
-  if (!ensureBytes(s, total)) return false;
+  if (!ensureBytes(s, total)) return null;
   s.f32.set(a, 0);
   s.f32.set(b, bPtr >> 2);
   const ex = s.exports;
@@ -904,24 +899,18 @@ export function simdBinaryF32(
   else if (op === "div") ex.div_f32(aPtr, bPtr, aPtr, n);
   else if (op === "max") ex.max_f32_bin(aPtr, bPtr, aPtr, n);
   else ex.min_f32_bin(aPtr, bPtr, aPtr, n);
-  out.set(s.f32.subarray(0, n));
-  return true;
+  return new Float32Array(s.f32.subarray(0, n));
 }
 
 /** Element-wise binary float64 kernel (`add`, `sub`, `mul`, `div`, `max`, `min`). */
-export function simdBinaryF64(
-  op: SimdBinaryOp,
-  a: Float64Array,
-  b: Float64Array,
-  out: Float64Array
-): boolean {
+export function binaryF64(op: SimdBinaryOp, a: Float64Array, b: Float64Array): Float64Array | null {
   const s = getState();
-  if (s === null) return false;
+  if (s === null) return null;
   const n = a.length;
   const aPtr = 0;
   const bPtr = align16(n * 8);
   const total = bPtr + n * 8;
-  if (!ensureBytes(s, total)) return false;
+  if (!ensureBytes(s, total)) return null;
   s.f64.set(a, 0);
   s.f64.set(b, bPtr >> 3);
   const ex = s.exports;
@@ -931,14 +920,11 @@ export function simdBinaryF64(
   else if (op === "div") ex.div_f64(aPtr, bPtr, aPtr, n);
   else if (op === "max") ex.max_f64(aPtr, bPtr, aPtr, n);
   else ex.min_f64(aPtr, bPtr, aPtr, n);
-  out.set(s.f64.subarray(0, n));
-  return true;
+  return new Float64Array(s.f64.subarray(0, n));
 }
 
-/** Element-wise unary float32 kernel (runs in-place in scratch memory for cache locality). */
-export function simdUnaryF32(op: SimdUnaryF32Op, a: Float32Array, out: Float32Array): boolean {
-  const s = getState();
-  if (s === null) return false;
+/** Replace the start of the scratch memory by the results of a float32 kernel for `a`. */
+function runUnaryF32(s: SimdState, op: SimdUnaryF32Op, a: Float32Array): boolean {
   const n = a.length;
   // Some kernels write whole vectors only, so round the size up.
   if (!ensureBytes(s, align16(n * 4))) return false;
@@ -1012,14 +998,26 @@ export function simdUnaryF32(op: SimdUnaryF32Op, a: Float32Array, out: Float32Ar
       ex.cosh_f32(0, 0, n);
       break;
   }
-  out.set(s.f32.subarray(0, n));
   return true;
 }
 
-/** Element-wise unary float64 kernel. */
-export function simdUnaryF64(op: SimdUnaryF64Op, a: Float64Array, out: Float64Array): boolean {
+/** Element-wise unary float32 kernel. */
+export function unaryF32(op: SimdUnaryF32Op, a: Float32Array): Float32Array | null {
   const s = getState();
-  if (s === null) return false;
+  if (s === null || !runUnaryF32(s, op, a)) return null;
+  return new Float32Array(s.f32.subarray(0, a.length));
+}
+
+/** The same as {@link unaryF32}, for results that go to an existing array, which may be `a`. */
+export function simdUnaryF32(op: SimdUnaryF32Op, a: Float32Array, out: Float32Array): boolean {
+  const s = getState();
+  if (s === null || !runUnaryF32(s, op, a)) return false;
+  out.set(s.f32.subarray(0, a.length));
+  return true;
+}
+
+/** Replace the start of the scratch memory by the results of a float64 kernel for `a`. */
+function runUnaryF64(s: SimdState, op: SimdUnaryF64Op, a: Float64Array): boolean {
   const n = a.length;
   if (!ensureBytes(s, n * 8)) return false;
   s.f64.set(a, 0);
@@ -1047,100 +1045,109 @@ export function simdUnaryF64(op: SimdUnaryF64Op, a: Float64Array, out: Float64Ar
       ex.neg_f64(0, 0, n);
       break;
   }
-  out.set(s.f64.subarray(0, n));
+  return true;
+}
+
+/** Element-wise unary float64 kernel. */
+export function unaryF64(op: SimdUnaryF64Op, a: Float64Array): Float64Array | null {
+  const s = getState();
+  if (s === null || !runUnaryF64(s, op, a)) return null;
+  return new Float64Array(s.f64.subarray(0, a.length));
+}
+
+/** The same as {@link unaryF64}, for results that go to an existing array, which may be `a`. */
+export function simdUnaryF64(op: SimdUnaryF64Op, a: Float64Array, out: Float64Array): boolean {
+  const s = getState();
+  if (s === null || !runUnaryF64(s, op, a)) return false;
+  out.set(s.f64.subarray(0, a.length));
   return true;
 }
 
 /** Element-wise float32 clip: `min(max(a[i], lo), hi)` with NaN propagation. */
-export function simdClipF32(a: Float32Array, out: Float32Array, lo: number, hi: number): boolean {
+export function clipF32(a: Float32Array, lo: number, hi: number): Float32Array | null {
   const s = getState();
-  if (s === null) return false;
+  if (s === null) return null;
   const n = a.length;
-  if (!ensureBytes(s, n * 4)) return false;
+  if (!ensureBytes(s, n * 4)) return null;
   s.f32.set(a, 0);
   s.exports.clip_f32(0, 0, n, lo, hi);
-  out.set(s.f32.subarray(0, n));
-  return true;
+  return new Float32Array(s.f32.subarray(0, n));
 }
 
-/** Element-wise float32 sin/cos via 3-part Cody-Waite reduction (returns false if any |x| > 8192 or non-finite). */
-export function simdSinCosF32(a: Float32Array, out: Float32Array, isCos: boolean): boolean {
+/** Element-wise float32 sin/cos via 3-part Cody-Waite reduction (returns null if any |x| > 8192 or non-finite). */
+export function sinCosF32(a: Float32Array, isCos: boolean): Float32Array | null {
   const s = getState();
-  if (s === null) return false;
+  if (s === null) return null;
   const n = a.length;
-  if (!ensureBytes(s, n * 4)) return false;
+  if (!ensureBytes(s, n * 4)) return null;
   s.f32.set(a, 0);
   const ok = s.exports.sincos_f32(0, 0, n, isCos ? 1 : 0);
-  if (ok === 0) return false;
-  out.set(s.f32.subarray(0, n));
-  return true;
+  if (ok === 0) return null;
+  return new Float32Array(s.f32.subarray(0, n));
 }
 
 /**
- * Element-wise float32 `atan2(y, x)` for `out.length` >= 1 elements. An operand of length 1 is
+ * Element-wise float32 `atan2(y, x)` for `n` >= 1 elements. An operand of length 1 is
  * used for every element.
  */
-export function simdAtan2F32(y: Float32Array, x: Float32Array, out: Float32Array): boolean {
+export function atan2F32(y: Float32Array, x: Float32Array, n: number): Float32Array | null {
   const s = getState();
-  if (s === null) return false;
-  const n = out.length;
+  if (s === null) return null;
   const yStep = y.length === 1 ? 0 : 16;
   const xStep = x.length === 1 ? 0 : 16;
   const outPtr = 32;
   const xPtr = xStep === 0 ? 16 : outPtr + align16(n * 4);
   const yPtr = yStep === 0 ? 0 : outPtr;
-  if (!ensureBytes(s, outPtr + 2 * align16(n * 4))) return false;
+  if (!ensureBytes(s, outPtr + 2 * align16(n * 4))) return null;
   if (yStep === 0) s.f32.fill(y[0] as number, 0, 4);
   else s.f32.set(y, yPtr >> 2);
   if (xStep === 0) s.f32.fill(x[0] as number, 4, 8);
   else s.f32.set(x, xPtr >> 2);
   s.exports.atan2_f32(yPtr, xPtr, outPtr, n, yStep, xStep);
-  out.set(s.f32.subarray(outPtr >> 2, (outPtr >> 2) + n));
-  return true;
+  return new Float32Array(s.f32.subarray(outPtr >> 2, (outPtr >> 2) + n));
 }
 
 /**
- * Elements of `x` where the byte of `cond` is not zero, else of `y`. All four have the length of
- * `out`, which is at least 1.
+ * Elements of `x` where the byte of `cond` is not zero, else of `y`. All three have the same
+ * length, which is at least 1.
  */
-export function simdWhere(
+export function selectWhere<T extends Float32Array | Float64Array | Int32Array>(
   cond: Uint8Array,
-  x: ArrayLike<number>,
-  y: ArrayLike<number>,
-  out: Float32Array | Float64Array | Int32Array
-): boolean {
+  x: T,
+  y: T
+): T | null {
   const s = getState();
-  if (s === null) return false;
-  const n = out.length;
+  if (s === null) return null;
+  const n = x.length;
   // The kernel works on 32 bytes at a time.
-  const bytes = align16(n * out.BYTES_PER_ELEMENT) + 16;
+  const bytes = align16(n * x.BYTES_PER_ELEMENT) + 16;
   const condPtr = 2 * bytes;
-  if (!ensureBytes(s, condPtr + n + 16)) return false;
-  const view = out instanceof Float64Array ? s.f64 : out instanceof Float32Array ? s.f32 : s.i32;
+  if (!ensureBytes(s, condPtr + n + 16)) return null;
+  const view = x instanceof Float64Array ? s.f64 : x instanceof Float32Array ? s.f32 : s.i32;
   view.set(x, 0);
-  view.set(y, bytes / out.BYTES_PER_ELEMENT);
+  view.set(y, bytes / x.BYTES_PER_ELEMENT);
   s.u8.set(cond, condPtr);
   if (view === s.f64) s.exports.where_64(condPtr, 0, bytes, 0, n);
   else s.exports.where_32(condPtr, 0, bytes, 0, n);
-  out.set(view.subarray(0, n));
-  return true;
+  const out = view.subarray(0, n);
+  if (out instanceof Float64Array) return new Float64Array(out) as T;
+  return (out instanceof Float32Array ? new Float32Array(out) : new Int32Array(out)) as T;
 }
 
 /**
  * First differences of `a`, which holds `outer` blocks of `rows` rows of `inner` elements:
- * every row but the last of a block becomes the next row minus this row. `out` is dense too.
+ * every row but the last of a block becomes the next row minus this row. The result is dense too.
  */
-export function simdDiff(
+export function rowDifferences(
   a: Float32Array | Float64Array,
-  out: Float32Array | Float64Array,
   outer: number,
   rows: number,
   inner: number
-): boolean {
+): Float32Array | Float64Array | null {
   const s = getState();
-  if (s === null) return false;
+  if (s === null) return null;
   const bytes = a.BYTES_PER_ELEMENT;
-  if (!ensureBytes(s, a.length * bytes)) return false;
+  if (!ensureBytes(s, a.length * bytes)) return null;
   const isF32 = a instanceof Float32Array;
   const view = isF32 ? s.f32 : s.f64;
   view.set(a, 0);
@@ -1152,23 +1159,23 @@ export function simdDiff(
     if (isF32) s.exports.sub_f32(from + inner * bytes, from, to, n);
     else s.exports.sub_f64(from + inner * bytes, from, to, n);
   }
-  out.set(view.subarray(0, out.length));
-  return true;
+  return isF32
+    ? new Float32Array(s.f32.subarray(0, outer * n))
+    : new Float64Array(s.f64.subarray(0, outer * n));
 }
 
-/** Float32 classification: mode 0 = isnan, 1 = isinf, 2 = isfinite -> writes 0/1 bytes into `out`. */
-export function simdClassifyF32(a: Float32Array, out: Uint8Array, mode: 0 | 1 | 2): boolean {
+/** Float32 classification: mode 0 = isnan, 1 = isinf, 2 = isfinite. Gives 0/1 bytes. */
+export function classifyF32(a: Float32Array, mode: 0 | 1 | 2): Uint8Array | null {
   const s = getState();
-  if (s === null) return false;
+  if (s === null) return null;
   const n = a.length;
   const aPtr = 0;
   const outPtr = align16(n * 4);
   const total = outPtr + n;
-  if (!ensureBytes(s, total)) return false;
+  if (!ensureBytes(s, total)) return null;
   s.f32.set(a, 0);
   s.exports.classify_f32(aPtr, outPtr, n, mode);
-  out.set(s.u8.subarray(outPtr, outPtr + n));
-  return true;
+  return new Uint8Array(s.u8.subarray(outPtr, outPtr + n));
 }
 
 /** Exact float64-accumulated sum of float32 array. */
@@ -1277,38 +1284,93 @@ export function simdSumSqF64(a: Float64Array): number | null {
   return s.exports.sumsq_f64(0, n);
 }
 
-/** Fill float32 array with `f32(start + i * step)` using exact f64x2 SIMD arithmetic. */
-export function simdArangeF32(out: Float32Array, start: number, step: number): boolean {
+/** `n` float32 values `f32(start + i * step)`, computed in float64. */
+export function arangeF32(n: number, start: number, step: number): Float32Array | null {
   const s = getState();
-  if (s === null) return false;
-  const n = out.length;
-  if (!ensureBytes(s, n * 4)) return false;
+  if (s === null || !ensureBytes(s, n * 4)) return null;
   s.exports.arange_f32(0, start, step, n);
-  out.set(s.f32.subarray(0, n));
-  return true;
+  return new Float32Array(s.f32.subarray(0, n));
 }
 
-/** Element-wise float32 comparison (`eq`, `neq`, `gt`, `ge`, `lt`, `le`) into `Uint8Array`. */
-export function simdCompareF32(
+/** Element-wise float32 comparison (`eq`, `neq`, `gt`, `ge`, `lt`, `le`) into 0/1 bytes. */
+export function compareF32(
   op: "eq" | "neq" | "gt" | "ge" | "lt" | "le",
   a: Float32Array,
-  b: Float32Array,
-  out: Uint8Array
-): boolean {
+  b: Float32Array
+): Uint8Array | null {
   const s = getState();
-  if (s === null) return false;
+  if (s === null) return null;
   const n = a.length;
   const aBytes = n * 4;
   const aPtr = 0;
   const bPtr = align16(aBytes);
   const outPtr = align16(bPtr + aBytes);
   const total = outPtr + n + 4;
-  if (!ensureBytes(s, total)) return false;
+  if (!ensureBytes(s, total)) return null;
   s.f32.set(a, 0);
   s.f32.set(b, bPtr >> 2);
   const mode =
     op === "eq" ? 0 : op === "neq" ? 1 : op === "gt" ? 2 : op === "ge" ? 3 : op === "lt" ? 4 : 5;
   s.exports.cmp_f32(aPtr, bPtr, outPtr, n, mode);
-  out.set(s.u8.subarray(outPtr, outPtr + n));
+  return new Uint8Array(s.u8.subarray(outPtr, outPtr + n));
+}
+
+/** Store the results of a kernel, if there are any. */
+function store<T extends Float32Array | Float64Array | Uint8Array>(
+  out: T,
+  results: T | null
+): boolean {
+  if (results === null) return false;
+  out.set(results);
   return true;
+}
+
+/** The same as {@link binaryF32}, for tests that pass the output array. */
+export function simdBinaryF32(
+  op: SimdBinaryOp,
+  a: Float32Array,
+  b: Float32Array,
+  out: Float32Array
+): boolean {
+  return store(out, binaryF32(op, a, b));
+}
+
+/** The same as {@link binaryF64}, for tests that pass the output array. */
+export function simdBinaryF64(
+  op: SimdBinaryOp,
+  a: Float64Array,
+  b: Float64Array,
+  out: Float64Array
+): boolean {
+  return store(out, binaryF64(op, a, b));
+}
+
+/** The same as {@link clipF32}, for tests that pass the output array. */
+export function simdClipF32(a: Float32Array, out: Float32Array, lo: number, hi: number): boolean {
+  return store(out, clipF32(a, lo, hi));
+}
+
+/** The same as {@link sinCosF32}, for tests that pass the output array. */
+export function simdSinCosF32(a: Float32Array, out: Float32Array, isCos: boolean): boolean {
+  return store(out, sinCosF32(a, isCos));
+}
+
+/** The same as {@link classifyF32}, for tests that pass the output array. */
+export function simdClassifyF32(a: Float32Array, out: Uint8Array, mode: 0 | 1 | 2): boolean {
+  return store(out, classifyF32(a, mode));
+}
+
+/** The same as {@link compareF32}, for tests that pass the output array. */
+export function simdCompareF32(
+  op: "eq" | "neq" | "gt" | "ge" | "lt" | "le",
+  a: Float32Array,
+  b: Float32Array,
+  out: Uint8Array
+): boolean {
+  return store(out, compareF32(op, a, b));
+}
+
+/** The same as {@link arangeF32}, for tests that pass the output array. */
+export function simdArangeF32(out: Float32Array, start: number, step: number): boolean {
+  return store(out, arangeF32(out.length, start, step));
 }

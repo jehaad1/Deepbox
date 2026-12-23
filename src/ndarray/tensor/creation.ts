@@ -10,18 +10,11 @@ import {
   shapeToSize,
   validateShape,
 } from "../../core";
-import { simdArangeF32 } from "../../core/backend/cpu_simd";
+import { arangeF32 } from "../../core/backend/cpu_simd";
 import { __fillNormal, __normalRandom } from "../../random/random";
 
 import { roundToBFloat16, roundToFloat16 } from "./float16";
-import {
-  assertFitsNarrowInt,
-  dtypeToTypedArrayCtor,
-  type NarrowIntDType,
-  narrowIntRange,
-  Tensor,
-  toInt64,
-} from "./Tensor";
+import { assertFitsNarrowInt, dtypeToTypedArrayCtor, Tensor, toInt64 } from "./Tensor";
 
 /**
  * Recursive type for nested number arrays.
@@ -246,9 +239,32 @@ function validateRegularNestedArray(data: unknown, shape: Shape, depth = 0): voi
     );
   }
 
-  for (const item of data) {
-    validateRegularNestedArray(item, shape, depth + 1);
+  const isRow = depth === shape.length - 1;
+  for (let i = 0; i < data.length; i++) {
+    // Numbers need no further check, and most rows hold nothing else.
+    if (!isRow || typeof data[i] !== "number")
+      validateRegularNestedArray(data[i], shape, depth + 1);
   }
+}
+
+/**
+ * Store the numbers and booleans of a nested array that {@link validateRegularNestedArray} accepted
+ * in `out`, from index `at` on, and return the index after the last one.
+ */
+function storeNestedArray(
+  data: readonly unknown[],
+  out: Exclude<TypedArray, BigInt64Array>,
+  at: number,
+  convert: ((x: number) => number) | null
+): number {
+  let to = at;
+  for (let i = 0; i < data.length; i++) {
+    const v = data[i];
+    if (typeof v === "number") out[to++] = convert === null ? v : convert(v);
+    else if (Array.isArray(v)) to = storeNestedArray(v, out, to, convert);
+    else out[to++] = v ? 1 : 0;
+  }
+  return to;
 }
 
 function flattenNestedArray(data: unknown, out: number[]): void {
@@ -458,26 +474,15 @@ export function tensor(
 
   // Fast path: flatten directly into TypedArray for non-BigInt dtypes
   if (!(typed instanceof BigInt64Array) && numericDtype !== "int64" && numericDtype !== "bool") {
-    let idx = 0;
-    const round = halfRounder(numericDtype);
-    const narrow = narrowIntRange(numericDtype);
-    const flattenDirect = (arr: unknown): void => {
-      if (Array.isArray(arr)) {
-        for (let i = 0; i < arr.length; i++) {
-          flattenDirect(arr[i]);
-        }
-      } else if (typeof arr === "number") {
-        if (narrow !== null && !(arr > narrow[0] - 1 && arr < narrow[1] + 1)) {
-          assertFitsNarrowInt(arr, numericDtype as NarrowIntDType, "tensor");
-        }
-        typed[idx++] = round ? round(arr) : arr;
-      } else if (typeof arr === "boolean") {
-        typed[idx++] = arr ? 1 : 0;
-      } else {
-        throw new DataValidationError("Expected number");
-      }
-    };
-    flattenDirect(data);
+    const convert =
+      numericDtype === "int32" || numericDtype === "uint8"
+        ? (v: number): number => {
+            assertFitsNarrowInt(v, numericDtype, "tensor");
+            return v;
+          }
+        : halfRounder(numericDtype);
+    if (Array.isArray(data)) storeNestedArray(data, typed, 0, convert);
+    else typed[0] = convert === null ? Number(data) : convert(Number(data));
   } else {
     const flat: number[] = [];
     flattenNestedArray(data, flat);
@@ -673,6 +678,12 @@ export function full(
   return Tensor.fromTypedArray({ data, shape, dtype: numericDtype, device });
 }
 
+function assertFinite(name: string, value: number): void {
+  if (!Number.isFinite(value)) {
+    throw new InvalidParameterError(`${name} must be finite; received ${value}`, name, value);
+  }
+}
+
 /**
  * Evenly spaced values within a half-open interval, like NumPy's `arange`.
  *
@@ -713,15 +724,9 @@ export function arange(
   if (step === 0) {
     throw new InvalidParameterError("step must be non-zero", "step", step);
   }
-  for (const [name, v] of [
-    ["start", actualStart],
-    ["stop", actualStop],
-    ["step", step],
-  ] as const) {
-    if (!Number.isFinite(v)) {
-      throw new InvalidParameterError(`${name} must be finite; received ${v}`, name, v);
-    }
-  }
+  assertFinite("start", actualStart);
+  assertFinite("stop", actualStop);
+  assertFinite("step", step);
 
   if (numericDtype === "int64") {
     if (!Number.isInteger(actualStart)) {
@@ -752,12 +757,10 @@ export function arange(
   if (numericDtype === "float32" || numericDtype === "float64") {
     const Ctor = numericDtype === "float32" ? Float32Array : Float64Array;
     assertAllocatable([length], length, Ctor.BYTES_PER_ELEMENT);
-    const arr = new Ctor(length);
-    if (arr instanceof Float32Array && length >= 256 && simdArangeF32(arr, actualStart, step)) {
-      // Handled by WASM SIMD
-    } else {
-      for (let i = 0; i < length; i++) arr[i] = actualStart + i * step;
-    }
+    const fast =
+      numericDtype === "float32" && length >= 256 ? arangeF32(length, actualStart, step) : null;
+    const arr = fast ?? new Ctor(length);
+    if (fast === null) for (let i = 0; i < length; i++) arr[i] = actualStart + i * step;
     data = arr;
   } else if (numericDtype === "int32" || numericDtype === "uint8") {
     const Ctor = numericDtype === "int32" ? Int32Array : Uint8Array;

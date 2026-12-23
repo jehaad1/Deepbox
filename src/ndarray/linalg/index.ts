@@ -596,13 +596,12 @@ function contractKernel(a: Tensor, b: Tensor, op: ContractionOp): Tensor {
         throw new DTypeError(`${op} requires non-int64 dtype`);
       }
       if (outDtype !== "bool" && outDtype !== "int32") {
-        const strides = { aSM, aSK, bSK, bSN };
         multiplyFloats(
           aData,
           aOffsets ?? [a.offset],
           bData,
           bOffsets ?? [b.offset],
-          strides,
+          plan,
           result,
           m,
           k,

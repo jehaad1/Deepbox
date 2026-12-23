@@ -24,11 +24,11 @@ import {
   type Shape,
 } from "../../core";
 import {
-  simdBinaryF32,
-  simdBinaryF64,
-  simdClipF32,
-  simdUnaryF32,
-  simdUnaryF64,
+  binaryF32,
+  binaryF64,
+  clipF32,
+  type SimdBinaryOp,
+  unaryF32,
 } from "../../core/backend/cpu_simd";
 import { isFloatDType, toFloatDType } from "../../core/utils/dtype_utils";
 import type { NumericTypedArray } from "../../core/utils/typed_array_access";
@@ -40,14 +40,21 @@ import {
   type NarrowIntDType,
   Tensor,
 } from "../tensor/Tensor";
-import { flatOffset, readNumbers, readNumericContiguous, roundHalfResult } from "./_internal";
+import {
+  flatOffset,
+  readNumbers,
+  readNumericContiguous,
+  roundHalfResult,
+  shapesEqual,
+  unaryKernel,
+} from "./_internal";
 import {
   broadcastApply,
   ensureBroadcastableScalar,
   ensureNumericDType,
   getBroadcastShape,
   isScalar,
-  promoteOperands,
+  promoteOperand,
 } from "./broadcast";
 import { dispatchBinary, dispatchUnary } from "./device_dispatch";
 
@@ -61,7 +68,7 @@ function outDtypeForTrueDiv(dtype: NumericDType): NumericDType {
 
 function shapeSize(shape: Shape): number {
   let n = 1;
-  for (const d of shape) n *= d;
+  for (let d = 0; d < shape.length; d++) n *= shape[d] as number;
   return n;
 }
 
@@ -71,37 +78,31 @@ function getOutShape(a: Tensor, b: Tensor): Shape {
   return getBroadcastShape(a.shape, b.shape);
 }
 
-/**
- * Check if two tensors are eligible for the contiguous fast path:
- * same shape, both contiguous, both non-BigInt numeric.
- * Returns zero-based numeric typed arrays if eligible, or null otherwise.
- */
-function fastPathArrays(
-  a: Tensor,
-  b: Tensor
-): { aArr: NumericTypedArray; bArr: NumericTypedArray; size: number } | null {
-  if (a.size === 0) return null;
-  if (a.dtype === "int64" || b.dtype === "int64") return null;
-  const aData = a.data;
-  const bData = b.data;
-  if (Array.isArray(aData) || Array.isArray(bData)) return null;
-  if (aData instanceof BigInt64Array || bData instanceof BigInt64Array) return null;
-  // Same shape check
-  if (a.ndim !== b.ndim) return null;
-  for (let i = 0; i < a.ndim; i++) {
-    if (a.shape[i] !== b.shape[i]) return null;
-  }
-  if (!isContiguous(a.shape, a.strides) || !isContiguous(b.shape, b.strides)) return null;
-  // Slice offset views once so the hot loops index from 0 (V8 eliminates
-  // bounds checks for plain [i] indexing).
-  const size = a.size;
-  const aArr = (
-    a.offset === 0 ? aData : aData.subarray(a.offset, a.offset + size)
-  ) as NumericTypedArray;
-  const bArr = (
-    b.offset === 0 ? bData : bData.subarray(b.offset, b.offset + size)
-  ) as NumericTypedArray;
-  return { aArr, bArr, size };
+/** Whether both tensors have the same shape, dense number data and at least one element. */
+function sameDenseLayout(a: Tensor, b: Tensor): boolean {
+  if (a.size === 0 || a.dtype === "int64" || b.dtype === "int64") return false;
+  if (a.dtype === "string" || b.dtype === "string" || !shapesEqual(a.shape, b.shape)) return false;
+  return isContiguous(a.shape, a.strides) && isContiguous(b.shape, b.strides);
+}
+
+/** The elements of a tensor with dense number data, from index 0 on. */
+function denseArray(t: Tensor): NumericTypedArray {
+  const data = t.data as NumericTypedArray;
+  return t.offset === 0 && data.length === t.size
+    ? data
+    : data.subarray(t.offset, t.offset + t.size);
+}
+
+/** Results of a WASM kernel for at least `minSize` pairs of floats, or `null` for the loops here. */
+function binaryKernel(
+  op: SimdBinaryOp,
+  a: NumericTypedArray,
+  b: NumericTypedArray,
+  minSize: number
+): Float32Array | Float64Array | null {
+  if (a.length < minSize) return null;
+  if (a instanceof Float32Array) return b instanceof Float32Array ? binaryF32(op, a, b) : null;
+  return a instanceof Float64Array && b instanceof Float64Array ? binaryF64(op, a, b) : null;
 }
 
 /**
@@ -350,10 +351,10 @@ function mapBinaryNumbers(
     device: a.device,
   });
 
-  const fp = fastPathArrays(a, b);
-  if (fp) {
-    const { aArr, bArr, size } = fp;
-    for (let i = 0; i < size; i++) {
+  if (sameDenseLayout(a, b)) {
+    const aArr = denseArray(a);
+    const bArr = denseArray(b);
+    for (let i = 0; i < out.length; i++) {
       out[i] = f(aArr[i] as number, bArr[i] as number);
     }
     return result;
@@ -561,7 +562,8 @@ export function add(a: Tensor, b: Tensor): Tensor {
 }
 
 function addCore(a0: Tensor, b0: Tensor): Tensor {
-  const [a, b] = promoteOperands(a0, b0, "add");
+  const a = promoteOperand(a0, b0, "add");
+  const b = promoteOperand(b0, a0, "add");
   ensureBroadcastableScalar(a, b);
 
   if (a.device !== "cpu" || b.device !== "cpu") {
@@ -574,29 +576,17 @@ function addCore(a0: Tensor, b0: Tensor): Tensor {
   const isBool = a.dtype === "bool";
 
   // Fast path: contiguous same-shape numeric tensors
-  const fp = fastPathArrays(a, b);
-  if (fp) {
-    const Ctor = dtypeToTypedArrayCtor(a.dtype);
-    const out = new Ctor(fp.size);
-    const { aArr, bArr, size } = fp;
+  if (sameDenseLayout(a, b)) {
+    const aArr = denseArray(a);
+    const bArr = denseArray(b);
+    const fast = binaryKernel("add", aArr, bArr, 256);
+    const out = fast ?? new (dtypeToTypedArrayCtor(a.dtype))(a.size);
     if (isBool) {
-      for (let i = 0; i < size; i++) {
+      for (let i = 0; i < out.length; i++) {
         out[i] = (aArr[i] as number) !== 0 || (bArr[i] as number) !== 0 ? 1 : 0;
       }
-    } else if (
-      size >= 256 &&
-      ((aArr instanceof Float32Array &&
-        bArr instanceof Float32Array &&
-        out instanceof Float32Array &&
-        simdBinaryF32("add", aArr, bArr, out)) ||
-        (aArr instanceof Float64Array &&
-          bArr instanceof Float64Array &&
-          out instanceof Float64Array &&
-          simdBinaryF64("add", aArr, bArr, out)))
-    ) {
-      // Handled by WASM SIMD
-    } else {
-      for (let i = 0; i < size; i++) {
+    } else if (fast === null) {
+      for (let i = 0; i < out.length; i++) {
         out[i] = (aArr[i] as number) + (bArr[i] as number);
       }
     }
@@ -680,7 +670,8 @@ export function sub(a: Tensor, b: Tensor): Tensor {
 }
 
 function subCore(a0: Tensor, b0: Tensor): Tensor {
-  const [a, b] = promoteOperands(a0, b0, "sub");
+  const a = promoteOperand(a0, b0, "sub");
+  const b = promoteOperand(b0, a0, "sub");
   ensureBroadcastableScalar(a, b);
 
   if (a.device !== "cpu" || b.device !== "cpu") {
@@ -696,25 +687,13 @@ function subCore(a0: Tensor, b0: Tensor): Tensor {
   }
 
   // Fast path: contiguous same-shape numeric tensors
-  const fp = fastPathArrays(a, b);
-  if (fp) {
-    const Ctor = dtypeToTypedArrayCtor(a.dtype);
-    const out = new Ctor(fp.size);
-    const { aArr, bArr, size } = fp;
-    if (
-      size >= 256 &&
-      ((aArr instanceof Float32Array &&
-        bArr instanceof Float32Array &&
-        out instanceof Float32Array &&
-        simdBinaryF32("sub", aArr, bArr, out)) ||
-        (aArr instanceof Float64Array &&
-          bArr instanceof Float64Array &&
-          out instanceof Float64Array &&
-          simdBinaryF64("sub", aArr, bArr, out)))
-    ) {
-      // Handled by WASM SIMD
-    } else {
-      for (let i = 0; i < size; i++) {
+  if (sameDenseLayout(a, b)) {
+    const aArr = denseArray(a);
+    const bArr = denseArray(b);
+    const fast = binaryKernel("sub", aArr, bArr, 256);
+    const out = fast ?? new (dtypeToTypedArrayCtor(a.dtype))(a.size);
+    if (fast === null) {
+      for (let i = 0; i < out.length; i++) {
         out[i] = (aArr[i] as number) - (bArr[i] as number);
       }
     }
@@ -789,7 +768,8 @@ export function mul(a: Tensor, b: Tensor): Tensor {
 }
 
 function mulCore(a0: Tensor, b0: Tensor): Tensor {
-  const [a, b] = promoteOperands(a0, b0, "mul");
+  const a = promoteOperand(a0, b0, "mul");
+  const b = promoteOperand(b0, a0, "mul");
   ensureBroadcastableScalar(a, b);
 
   if (a.device !== "cpu" || b.device !== "cpu") {
@@ -800,29 +780,17 @@ function mulCore(a0: Tensor, b0: Tensor): Tensor {
   const int32 = a.dtype === "int32";
 
   // Fast path: contiguous same-shape numeric tensors
-  const fp = fastPathArrays(a, b);
-  if (fp) {
-    const Ctor = dtypeToTypedArrayCtor(a.dtype);
-    const out = new Ctor(fp.size);
-    const { aArr, bArr, size } = fp;
+  if (sameDenseLayout(a, b)) {
+    const aArr = denseArray(a);
+    const bArr = denseArray(b);
+    const fast = binaryKernel("mul", aArr, bArr, 256);
+    const out = fast ?? new (dtypeToTypedArrayCtor(a.dtype))(a.size);
     if (int32) {
-      for (let i = 0; i < size; i++) {
+      for (let i = 0; i < out.length; i++) {
         out[i] = Math.imul(aArr[i] as number, bArr[i] as number);
       }
-    } else if (
-      size >= 256 &&
-      ((aArr instanceof Float32Array &&
-        bArr instanceof Float32Array &&
-        out instanceof Float32Array &&
-        simdBinaryF32("mul", aArr, bArr, out)) ||
-        (aArr instanceof Float64Array &&
-          bArr instanceof Float64Array &&
-          out instanceof Float64Array &&
-          simdBinaryF64("mul", aArr, bArr, out)))
-    ) {
-      // Handled by WASM SIMD
-    } else {
-      for (let i = 0; i < size; i++) {
+    } else if (fast === null) {
+      for (let i = 0; i < out.length; i++) {
         out[i] = (aArr[i] as number) * (bArr[i] as number);
       }
     }
@@ -904,7 +872,8 @@ export function div(a: Tensor, b: Tensor): Tensor {
 }
 
 function divCore(a0: Tensor, b0: Tensor): Tensor {
-  const [a, b] = promoteOperands(a0, b0, "div");
+  const a = promoteOperand(a0, b0, "div");
+  const b = promoteOperand(b0, a0, "div");
   ensureBroadcastableScalar(a, b);
 
   if (a.device !== "cpu" || b.device !== "cpu") {
@@ -914,25 +883,13 @@ function divCore(a0: Tensor, b0: Tensor): Tensor {
 
   // Fast path: contiguous same-shape float tensors (no dtype promotion needed)
   const outDtype = outDtypeForTrueDiv(a.dtype);
-  const fp = fastPathArrays(a, b);
-  if (fp && outDtype === a.dtype) {
-    const Ctor = dtypeToTypedArrayCtor(outDtype);
-    const out = new Ctor(fp.size);
-    const { aArr, bArr, size } = fp;
-    if (
-      size >= 256 &&
-      ((aArr instanceof Float32Array &&
-        bArr instanceof Float32Array &&
-        out instanceof Float32Array &&
-        simdBinaryF32("div", aArr, bArr, out)) ||
-        (aArr instanceof Float64Array &&
-          bArr instanceof Float64Array &&
-          out instanceof Float64Array &&
-          simdBinaryF64("div", aArr, bArr, out)))
-    ) {
-      // Handled by WASM SIMD
-    } else {
-      for (let i = 0; i < size; i++) {
+  if (outDtype === a.dtype && sameDenseLayout(a, b)) {
+    const aArr = denseArray(a);
+    const bArr = denseArray(b);
+    const fast = binaryKernel("div", aArr, bArr, 256);
+    const out = fast ?? new (dtypeToTypedArrayCtor(outDtype))(a.size);
+    if (fast === null) {
+      for (let i = 0; i < out.length; i++) {
         out[i] = (aArr[i] as number) / (bArr[i] as number);
       }
     }
@@ -1142,7 +1099,8 @@ export function floorDiv(a: Tensor, b: Tensor): Tensor {
 }
 
 function floorDivCore(a0: Tensor, b0: Tensor): Tensor {
-  const [a, b] = promoteOperands(a0, b0, "floorDiv");
+  const a = promoteOperand(a0, b0, "floorDiv");
+  const b = promoteOperand(b0, a0, "floorDiv");
   ensureBroadcastableScalar(a, b);
 
   const outShape = getOutShape(a, b);
@@ -1182,7 +1140,8 @@ export function mod(a: Tensor, b: Tensor): Tensor {
 }
 
 function modCore(a0: Tensor, b0: Tensor): Tensor {
-  const [a, b] = promoteOperands(a0, b0, "mod");
+  const a = promoteOperand(a0, b0, "mod");
+  const b = promoteOperand(b0, a0, "mod");
   ensureBroadcastableScalar(a, b);
 
   const outShape = getOutShape(a, b);
@@ -1291,7 +1250,8 @@ export function pow(a: Tensor, b: Tensor): Tensor {
 }
 
 function powCore(a0: Tensor, b0: Tensor): Tensor {
-  const [a, b] = promoteOperands(a0, b0, "pow");
+  const a = promoteOperand(a0, b0, "pow");
+  const b = promoteOperand(b0, a0, "pow");
   ensureBroadcastableScalar(a, b);
 
   if (a.device !== "cpu" || b.device !== "cpu") {
@@ -1370,35 +1330,21 @@ export function neg(t: Tensor): Tensor {
     );
   }
 
-  const Ctor = dtypeToTypedArrayCtor(t.dtype);
-  const out = new Ctor(t.size);
-
-  if (isBigIntArray(out) && isBigIntArray(t.data)) {
+  if (isBigIntArray(t.data)) {
+    const out = new BigInt64Array(t.size);
     const logicalStrides = computeStrides(t.shape);
     const contiguous = isContiguous(t.shape, t.strides);
     for (let i = 0; i < t.size; i++) {
       const srcOffset = flatOffset(i, t.offset, contiguous, logicalStrides, t.strides);
       out[i] = -getBigIntElement(t.data, srcOffset);
     }
-  } else if (!isBigIntArray(out)) {
-    const src = readNumbers(t, "neg");
-    const n = t.size;
-    if (
-      n >= 256 &&
-      ((src instanceof Float32Array &&
-        out instanceof Float32Array &&
-        simdUnaryF32("neg", src, out)) ||
-        (src instanceof Float64Array &&
-          out instanceof Float64Array &&
-          simdUnaryF64("neg", src, out)))
-    ) {
-      // Handled by WASM SIMD
-    } else {
-      for (let i = 0; i < n; i++) {
-        out[i] = -(src[i] as number);
-      }
-    }
+    return Tensor.fromTypedArray({ data: out, shape: t.shape, dtype: "int64", device: t.device });
   }
+
+  const src = readNumbers(t, "neg");
+  const fast = src.length >= 256 ? unaryKernel("neg", src, toFloatDType(t.dtype)) : null;
+  const out = fast ?? new (dtypeToTypedArrayCtor(t.dtype))(t.size);
+  if (fast === null) for (let i = 0; i < out.length; i++) out[i] = -(src[i] as number);
 
   return Tensor.fromTypedArray({
     data: out,
@@ -1436,10 +1382,8 @@ export function abs(t: Tensor): Tensor {
     if (onDevice) return onDevice;
   }
 
-  const Ctor = dtypeToTypedArrayCtor(t.dtype);
-  const out = new Ctor(t.size);
-
-  if (isBigIntArray(out) && isBigIntArray(t.data)) {
+  if (isBigIntArray(t.data)) {
+    const out = new BigInt64Array(t.size);
     const logicalStrides = computeStrides(t.shape);
     const contiguous = isContiguous(t.shape, t.strides);
     for (let i = 0; i < t.size; i++) {
@@ -1447,25 +1391,13 @@ export function abs(t: Tensor): Tensor {
       const val = getBigIntElement(t.data, srcOffset);
       out[i] = val < 0n ? -val : val;
     }
-  } else if (!isBigIntArray(out)) {
-    const src = readNumbers(t, "abs");
-    const n = t.size;
-    if (
-      n >= 256 &&
-      ((src instanceof Float32Array &&
-        out instanceof Float32Array &&
-        simdUnaryF32("abs", src, out)) ||
-        (src instanceof Float64Array &&
-          out instanceof Float64Array &&
-          simdUnaryF64("abs", src, out)))
-    ) {
-      // Handled by WASM SIMD
-    } else {
-      for (let i = 0; i < n; i++) {
-        out[i] = Math.abs(src[i] as number);
-      }
-    }
+    return Tensor.fromTypedArray({ data: out, shape: t.shape, dtype: "int64", device: t.device });
   }
+
+  const src = readNumbers(t, "abs");
+  const fast = src.length >= 256 ? unaryKernel("abs", src, toFloatDType(t.dtype)) : null;
+  const out = fast ?? new (dtypeToTypedArrayCtor(t.dtype))(t.size);
+  if (fast === null) for (let i = 0; i < out.length; i++) out[i] = Math.abs(src[i] as number);
 
   return Tensor.fromTypedArray({
     data: out,
@@ -1561,22 +1493,11 @@ function reciprocalCore(t: Tensor): Tensor {
   }
 
   const outDtype = outDtypeForTrueDiv(t.dtype);
-  const Ctor = dtypeToTypedArrayCtor(outDtype);
   const n = t.size;
-  const out = new Ctor(n) as NumberTypedArray;
   const src = readNumbers(t, "reciprocal");
-  if (
-    n >= 256 &&
-    src instanceof Float32Array &&
-    out instanceof Float32Array &&
-    simdUnaryF32("recip", src, out)
-  ) {
-    // Handled by WASM SIMD
-  } else {
-    for (let i = 0; i < n; i++) {
-      out[i] = 1 / (src[i] as number);
-    }
-  }
+  const fast = n >= 256 && src instanceof Float32Array ? unaryF32("recip", src) : null;
+  const out = fast ?? (new (dtypeToTypedArrayCtor(outDtype))(n) as NumberTypedArray);
+  if (fast === null) for (let i = 0; i < n; i++) out[i] = 1 / (src[i] as number);
 
   return Tensor.fromTypedArray({
     data: out,
@@ -1610,7 +1531,8 @@ function reciprocalCore(t: Tensor): Tensor {
  * @see {@link https://deepbox.dev/docs/ndarray-ops | Deepbox Tensor Operations}
  */
 export function maximum(a0: Tensor, b0: Tensor): Tensor {
-  const [a, b] = promoteOperands(a0, b0, "maximum");
+  const a = promoteOperand(a0, b0, "maximum");
+  const b = promoteOperand(b0, a0, "maximum");
   ensureBroadcastableScalar(a, b);
 
   if (a.device !== "cpu" || b.device !== "cpu") {
@@ -1620,25 +1542,13 @@ export function maximum(a0: Tensor, b0: Tensor): Tensor {
 
   // Fast path: contiguous same-shape numeric tensors (mirrors add/sub/mul/div).
   // Math.max propagates NaN like NumPy's np.maximum.
-  const fp = fastPathArrays(a, b);
-  if (fp) {
-    const Ctor = dtypeToTypedArrayCtor(a.dtype);
-    const fpOut = new Ctor(fp.size);
-    const { aArr, bArr, size } = fp;
-    if (
-      size >= 1024 &&
-      ((aArr instanceof Float32Array &&
-        bArr instanceof Float32Array &&
-        fpOut instanceof Float32Array &&
-        simdBinaryF32("max", aArr, bArr, fpOut)) ||
-        (aArr instanceof Float64Array &&
-          bArr instanceof Float64Array &&
-          fpOut instanceof Float64Array &&
-          simdBinaryF64("max", aArr, bArr, fpOut)))
-    ) {
-      // Handled by WASM SIMD
-    } else {
-      for (let i = 0; i < size; i++) {
+  if (sameDenseLayout(a, b)) {
+    const aArr = denseArray(a);
+    const bArr = denseArray(b);
+    const fast = binaryKernel("max", aArr, bArr, 1024);
+    const fpOut = fast ?? new (dtypeToTypedArrayCtor(a.dtype))(a.size);
+    if (fast === null) {
+      for (let i = 0; i < fpOut.length; i++) {
         fpOut[i] = Math.max(aArr[i] as number, bArr[i] as number);
       }
     }
@@ -1679,7 +1589,8 @@ export function maximum(a0: Tensor, b0: Tensor): Tensor {
  * @see {@link https://deepbox.dev/docs/ndarray-ops | Deepbox Tensor Operations}
  */
 export function minimum(a0: Tensor, b0: Tensor): Tensor {
-  const [a, b] = promoteOperands(a0, b0, "minimum");
+  const a = promoteOperand(a0, b0, "minimum");
+  const b = promoteOperand(b0, a0, "minimum");
   ensureBroadcastableScalar(a, b);
 
   if (a.device !== "cpu" || b.device !== "cpu") {
@@ -1689,25 +1600,13 @@ export function minimum(a0: Tensor, b0: Tensor): Tensor {
 
   // Fast path: contiguous same-shape numeric tensors (mirrors add/sub/mul/div).
   // Math.min propagates NaN like NumPy's np.minimum.
-  const fp = fastPathArrays(a, b);
-  if (fp) {
-    const Ctor = dtypeToTypedArrayCtor(a.dtype);
-    const fpOut = new Ctor(fp.size);
-    const { aArr, bArr, size } = fp;
-    if (
-      size >= 1024 &&
-      ((aArr instanceof Float32Array &&
-        bArr instanceof Float32Array &&
-        fpOut instanceof Float32Array &&
-        simdBinaryF32("min", aArr, bArr, fpOut)) ||
-        (aArr instanceof Float64Array &&
-          bArr instanceof Float64Array &&
-          fpOut instanceof Float64Array &&
-          simdBinaryF64("min", aArr, bArr, fpOut)))
-    ) {
-      // Handled by WASM SIMD
-    } else {
-      for (let i = 0; i < size; i++) {
+  if (sameDenseLayout(a, b)) {
+    const aArr = denseArray(a);
+    const bArr = denseArray(b);
+    const fast = binaryKernel("min", aArr, bArr, 1024);
+    const fpOut = fast ?? new (dtypeToTypedArrayCtor(a.dtype))(a.size);
+    if (fast === null) {
+      for (let i = 0; i < fpOut.length; i++) {
         fpOut[i] = Math.min(aArr[i] as number, bArr[i] as number);
       }
     }
@@ -1813,24 +1712,20 @@ function clipCore(t: Tensor, min?: number, max?: number): Tensor {
 
   if (isFloatDType(t.dtype)) {
     const src = readNumbers(t, "clip");
-    const Ctor = dtypeToTypedArrayCtor(t.dtype);
-    const out = new Ctor(size) as Float32Array | Float64Array;
     // Branchless Math.max/Math.min chain (V8 emits float min/max ops, no
     // data-dependent branches); NaN passes through both.
     const l = lo ?? Number.NEGATIVE_INFINITY;
     const h = hi ?? Number.POSITIVE_INFINITY;
-    if (
+    const fast =
       size >= 1024 &&
       src instanceof Float32Array &&
-      out instanceof Float32Array &&
       (lo === undefined || Number.isNaN(lo) || Math.abs(lo) <= 3.4e38) &&
-      (hi === undefined || Number.isNaN(hi) || Math.abs(hi) <= 3.4e38) &&
-      simdClipF32(src, out, l, h)
-    ) {
-      return Tensor.fromTypedArray({ data: out, shape: t.shape, dtype: t.dtype, device: t.device });
-    }
-    for (let i = 0; i < size; i++) {
-      out[i] = Math.min(Math.max(src[i] as number, l), h);
+      (hi === undefined || Number.isNaN(hi) || Math.abs(hi) <= 3.4e38)
+        ? clipF32(src, l, h)
+        : null;
+    const out = fast ?? (new (dtypeToTypedArrayCtor(t.dtype))(size) as Float32Array | Float64Array);
+    if (fast === null) {
+      for (let i = 0; i < size; i++) out[i] = Math.min(Math.max(src[i] as number, l), h);
     }
     return Tensor.fromTypedArray({ data: out, shape: t.shape, dtype: t.dtype, device: t.device });
   }

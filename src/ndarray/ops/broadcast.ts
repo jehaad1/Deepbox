@@ -39,7 +39,7 @@ export function ensureNumericDType(
  * Assert that two tensors share one dtype.
  *
  * Binary element-wise ops no longer need this because they promote their operands with
- * {@link promoteOperands}; it stays for callers that require identical dtypes.
+ * {@link promoteOperand}; it stays for callers that require identical dtypes.
  *
  * @throws {DTypeError} If the dtypes differ
  */
@@ -50,29 +50,30 @@ export function ensureSameDType(a: Tensor, b: Tensor): void {
 }
 
 /**
- * Convert the operands of a binary op to their common dtype (PyTorch-style promotion).
+ * The first operand of a binary op in the common dtype of both (PyTorch-style promotion). Call it
+ * twice, with the operands swapped, to convert both.
  *
  * `bool < uint8 < int32 < int64 < float16, bfloat16 < float32 < float64`; an operand that
  * already has the common dtype is returned as it is (no copy). Both operands must be
  * numeric, and a tensor that lives in device memory cannot be converted.
  *
- * @param a - First operand
- * @param b - Second operand
+ * @param a - Operand to convert
+ * @param b - The other operand
  * @param op - Operation name used in the error message
- * @returns The two operands, both with the common dtype
+ * @returns `a` with the common dtype
  * @throws {DTypeError} If either tensor has string dtype, or a tensor in device memory would
  *   need a dtype conversion
  *
  * @example
  * ```ts fragment
- * const [x, y] = promoteOperands(tensor([1, 2], { dtype: "int32" }), tensor([0.5, 1.5]), "add");
+ * const x = promoteOperand(tensor([1, 2], { dtype: "int32" }), tensor([0.5, 1.5]), "add");
  * x.dtype; // "float32"
  * ```
  */
-export function promoteOperands(a: Tensor, b: Tensor, op: string): [NumericTensor, NumericTensor] {
+export function promoteOperand(a: Tensor, b: Tensor, op: string): NumericTensor {
   ensureNumericDType(a, op);
   ensureNumericDType(b, op);
-  if (a.dtype === b.dtype) return [a, b];
+  if (a.dtype === b.dtype) return a;
   const target = promoteTypes(a.dtype, b.dtype);
   if ((a.isDeviceTensor && a.dtype !== target) || (b.isDeviceTensor && b.dtype !== target)) {
     throw new DTypeError(
@@ -80,11 +81,9 @@ export function promoteOperands(a: Tensor, b: Tensor, op: string): [NumericTenso
         "move it to the CPU with `await t.cpu()` or give both operands the same dtype"
     );
   }
-  const x: Tensor = a.dtype === target ? a : a.astype(target);
-  const y: Tensor = b.dtype === target ? b : b.astype(target);
-  ensureNumericDType(x, op);
-  ensureNumericDType(y, op);
-  return [x, y];
+  const converted: Tensor = a.dtype === target ? a : a.astype(target);
+  ensureNumericDType(converted, op);
+  return converted;
 }
 
 /**

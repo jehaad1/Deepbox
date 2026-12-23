@@ -11,11 +11,12 @@ import {
   getBigIntElement,
   getNumericElement,
   type Shape,
+  shapeToSize,
   type TypedArray,
 } from "../../core";
 import { isContiguous } from "../tensor/strides";
 import { computeStrides, isBigIntArray, Tensor } from "../tensor/Tensor";
-import { flatOffset, readNumericContiguous } from "./_internal";
+import { flatOffset, readNumericContiguous, shapesEqual } from "./_internal";
 import {
   broadcastApply,
   ensureBroadcastableScalar,
@@ -106,14 +107,13 @@ function logicalBinary(a: Tensor, b: Tensor, op: LogicalOp): Tensor {
   }
   ensureBroadcastableScalar(a, b);
 
-  const outShape: Shape = isScalar(a)
-    ? b.shape
-    : isScalar(b)
+  const outShape: Shape =
+    isScalar(b) || shapesEqual(a.shape, b.shape)
       ? a.shape
-      : getBroadcastShape(a.shape, b.shape);
-  const outSize = outShape.reduce((acc, dim) => acc * dim, 1);
-
-  const out = new Uint8Array(outSize);
+      : isScalar(a)
+        ? b.shape
+        : getBroadcastShape(a.shape, b.shape);
+  const out = new Uint8Array(shapeToSize(outShape));
   const result = Tensor.fromTypedArray({
     data: out,
     shape: outShape,

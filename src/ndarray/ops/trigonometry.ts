@@ -10,7 +10,7 @@
  */
 
 import { DTypeError, type Shape } from "../../core";
-import { simdAtan2F32, simdSinCosF32, simdUnaryF32 } from "../../core/backend/cpu_simd";
+import { atan2F32, sinCosF32, unaryF32 } from "../../core/backend/cpu_simd";
 import { promoteTypes, toFloatDType } from "../../core/utils/dtype_utils";
 import { Tensor } from "../tensor/Tensor";
 import {
@@ -19,6 +19,7 @@ import {
   readAsNumberSafe,
   readNumbers,
   roundHalfResult,
+  shapesEqual,
 } from "./_internal";
 import {
   broadcastApply,
@@ -57,15 +58,9 @@ export function sin(t: Tensor): Tensor {
   const src = readNumbers(t, "sin");
   const n = t.size;
   const dtype = toFloatDType(t.dtype);
+  const fast = n >= 128 && src instanceof Float32Array ? sinCosF32(src, false) : null;
+  if (fast !== null) return floatResult(fast, t.shape, dtype, t.device);
   const out = allocFloat(dtype, n);
-  if (
-    n >= 128 &&
-    src instanceof Float32Array &&
-    out instanceof Float32Array &&
-    simdSinCosF32(src, out, false)
-  ) {
-    return floatResult(out, t.shape, dtype, t.device);
-  }
   for (let i = 0; i < n; i++) {
     out[i] = Math.sin(src[i] as number);
   }
@@ -98,15 +93,9 @@ export function cos(t: Tensor): Tensor {
   const src = readNumbers(t, "cos");
   const n = t.size;
   const dtype = toFloatDType(t.dtype);
+  const fast = n >= 128 && src instanceof Float32Array ? sinCosF32(src, true) : null;
+  if (fast !== null) return floatResult(fast, t.shape, dtype, t.device);
   const out = allocFloat(dtype, n);
-  if (
-    n >= 128 &&
-    src instanceof Float32Array &&
-    out instanceof Float32Array &&
-    simdSinCosF32(src, out, true)
-  ) {
-    return floatResult(out, t.shape, dtype, t.device);
-  }
   for (let i = 0; i < n; i++) {
     out[i] = Math.cos(src[i] as number);
   }
@@ -238,15 +227,9 @@ export function atan(t: Tensor): Tensor {
   const src = readNumbers(t, "atan");
   const n = t.size;
   const dtype = toFloatDType(t.dtype);
+  const fast = n >= 128 && src instanceof Float32Array ? atan2F32(src, ONE, n) : null;
+  if (fast !== null) return floatResult(fast, t.shape, dtype, t.device);
   const out = allocFloat(dtype, n);
-  if (
-    n >= 128 &&
-    src instanceof Float32Array &&
-    out instanceof Float32Array &&
-    simdAtan2F32(src, ONE, out)
-  ) {
-    return floatResult(out, t.shape, dtype, t.device);
-  }
   for (let i = 0; i < n; i++) {
     out[i] = Math.atan(src[i] as number);
   }
@@ -294,25 +277,18 @@ export function atan2(y: Tensor, x: Tensor): Tensor {
   const outSize = outShape.reduce((acc, dim) => acc * dim, 1);
 
   const dtype = toFloatDType(promoteTypes(y.dtype, x.dtype));
-  const out = allocFloat(dtype, outSize);
-  const result = Tensor.fromTypedArray({ data: out, shape: outShape, dtype, device: y.device });
-  if (outSize === 0) return result;
-
-  const sameShape = y.ndim === x.ndim && y.shape.every((dim, i) => dim === x.shape[i]);
+  const sameShape = shapesEqual(y.shape, x.shape);
 
   if (sameShape || xIsScalar || yIsScalar) {
     // Dense row-major reads; a 0-d operand is broadcast by index 0.
     const ys = readNumbers(y, "atan2");
     const xs = readNumbers(x, "atan2");
-    if (
-      outSize >= 128 &&
-      ys instanceof Float32Array &&
-      xs instanceof Float32Array &&
-      out instanceof Float32Array &&
-      simdAtan2F32(ys, xs, out)
-    ) {
-      return roundHalfResult(result);
-    }
+    const fast =
+      outSize >= 128 && ys instanceof Float32Array && xs instanceof Float32Array
+        ? atan2F32(ys, xs, outSize)
+        : null;
+    if (fast !== null) return floatResult(fast, outShape, dtype, y.device);
+    const out = allocFloat(dtype, outSize);
     if (sameShape) {
       for (let i = 0; i < outSize; i++) {
         out[i] = Math.atan2(ys[i] as number, xs[i] as number);
@@ -324,7 +300,7 @@ export function atan2(y: Tensor, x: Tensor): Tensor {
       const yv = ys[0] as number;
       for (let i = 0; i < outSize; i++) out[i] = Math.atan2(yv, xs[i] as number);
     }
-    return roundHalfResult(result);
+    return floatResult(out, outShape, dtype, y.device);
   }
 
   const yData = y.data;
@@ -332,6 +308,8 @@ export function atan2(y: Tensor, x: Tensor): Tensor {
   if (Array.isArray(yData) || Array.isArray(xData)) {
     throw new DTypeError("atan2 is not defined for string dtype");
   }
+  const out = allocFloat(dtype, outSize);
+  const result = Tensor.fromTypedArray({ data: out, shape: outShape, dtype, device: y.device });
   broadcastApply(y, x, result, (offY, offX, offOut) => {
     out[offOut] = Math.atan2(readAsNumberSafe(yData, offY), readAsNumberSafe(xData, offX));
   });
@@ -365,15 +343,9 @@ export function sinh(t: Tensor): Tensor {
   const src = readNumbers(t, "sinh");
   const n = t.size;
   const dtype = toFloatDType(t.dtype);
+  const fast = n >= 256 && src instanceof Float32Array ? unaryF32("sinh", src) : null;
+  if (fast !== null) return floatResult(fast, t.shape, dtype, t.device);
   const out = allocFloat(dtype, n);
-  if (
-    n >= 256 &&
-    src instanceof Float32Array &&
-    out instanceof Float32Array &&
-    simdUnaryF32("sinh", src, out)
-  ) {
-    return floatResult(out, t.shape, dtype, t.device);
-  }
   for (let i = 0; i < n; i++) {
     out[i] = Math.sinh(src[i] as number);
   }
@@ -406,15 +378,9 @@ export function cosh(t: Tensor): Tensor {
   const src = readNumbers(t, "cosh");
   const n = t.size;
   const dtype = toFloatDType(t.dtype);
+  const fast = n >= 256 && src instanceof Float32Array ? unaryF32("cosh", src) : null;
+  if (fast !== null) return floatResult(fast, t.shape, dtype, t.device);
   const out = allocFloat(dtype, n);
-  if (
-    n >= 256 &&
-    src instanceof Float32Array &&
-    out instanceof Float32Array &&
-    simdUnaryF32("cosh", src, out)
-  ) {
-    return floatResult(out, t.shape, dtype, t.device);
-  }
   for (let i = 0; i < n; i++) {
     out[i] = Math.cosh(src[i] as number);
   }
@@ -458,15 +424,9 @@ export function tanh(t: Tensor): Tensor {
   const src = readNumbers(t, "tanh");
   const n = t.size;
   const dtype = toFloatDType(t.dtype);
+  const fast = n >= 128 && src instanceof Float32Array ? unaryF32("tanh", src) : null;
+  if (fast !== null) return floatResult(fast, t.shape, dtype, t.device);
   const out = allocFloat(dtype, n);
-  if (
-    n >= 128 &&
-    src instanceof Float32Array &&
-    out instanceof Float32Array &&
-    simdUnaryF32("tanh", src, out)
-  ) {
-    return floatResult(out, t.shape, dtype, t.device);
-  }
   for (let i = 0; i < n; i++) {
     out[i] = Math.tanh(src[i] as number);
   }

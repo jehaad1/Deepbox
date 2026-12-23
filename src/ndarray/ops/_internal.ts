@@ -17,6 +17,7 @@ import {
   type Shape,
   type TypedArray,
 } from "../../core";
+import { type SimdUnaryF64Op, unaryF32, unaryF64 } from "../../core/backend/cpu_simd";
 import type { NumericTypedArray } from "../../core/utils/typed_array_access";
 import { roundToBFloat16, roundToFloat16 } from "../tensor/float16";
 import { isContiguous, offsetFromFlatIndex } from "../tensor/strides";
@@ -244,6 +245,26 @@ export type FloatArray = Float32Array | Float64Array;
  */
 export function allocFloat(dtype: FloatDType, size: number): FloatArray {
   return dtype === "float64" ? new Float64Array(size) : new Float32Array(size);
+}
+
+/**
+ * Results of a kernel that exists for both float types, or `null` when `src` needs the TypeScript
+ * loop: other storage, int64 values read as float64 for a narrower result, or no accelerator.
+ */
+export function unaryKernel(
+  op: SimdUnaryF64Op,
+  src: NumericTypedArray,
+  dtype: FloatDType
+): FloatArray | null {
+  if (src instanceof Float32Array) return unaryF32(op, src);
+  return src instanceof Float64Array && dtype === "float64" ? unaryF64(op, src) : null;
+}
+
+/** Whether two shapes have the same dimensions. */
+export function shapesEqual(a: Shape, b: Shape): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
 }
 
 /**
