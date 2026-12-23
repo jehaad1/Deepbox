@@ -17,7 +17,8 @@ exports were removed or renamed.
   `cosh`, `expm1`, `log1p`, `log2` and `log10`, and `pairwiseEuclidean`, are more
   accurate, so stored outputs can differ in their last digits.
   float32 `exp2`, `atan` and `atan2` are within 2 ULP and also differ in their last
-  digits. So can `stats.mean` of float32 data, `gaussian_kde` densities, and `trapz` of
+  digits. float32 `RNN`, `LSTM` and `GRU` layers use `tanh`, so their outputs and gradients
+  do too. So can `stats.mean` of float32 data, `gaussian_kde` densities, and `trapz` of
   values that nearly cancel.
 - **Damaged archives throw.** The dataset loaders raise `DataValidationError` for
   a truncated tar archive or an unreadable size, instead of returning part of the
@@ -25,7 +26,6 @@ exports were removed or renamed.
 - **Browser downloads have limits.** `DataFrame.readCsv` and `DataFrame.readJson`
   stop at 1 GB or 10 minutes when they fetch a URL. Set `maxBytes` or `timeout` to
   change that. Files read through Node.js are not affected.
-
 - **Kaggle over plain HTTP.** `apiBaseUrl` must use https, except on this machine, because
   the API key is sent to it.
 
@@ -59,6 +59,9 @@ exports were removed or renamed.
   `_standardscaler` instead of `standardscaler`, so documented parameter names did not
   work, and `Module.summary()` showed the wrong names. If you worked around this with
   names such as `_standardscaler__withMean`, remove the underscore.
+- **`klDivLoss` with inputs of different rank.** `backward` threw a `ShapeError` when the
+  input and the target had the same number of elements but a different number of axes, such as
+  `[n, 1]` and `[n]`.
 - **`random.beta` with very large shapes.** It threw when the sum of the two shapes
   overflows. It now returns samples.
 
@@ -93,6 +96,12 @@ exports were removed or renamed.
 - **float32 kernels.** The `sum`, `max` and `min` reductions use four accumulators, and
   the `sin`, `cos`, `tanh`, `sinh`, `cosh`, `expm1` and logarithm kernels keep their
   constants in registers.
+- **Training.** A training step of a small network is 1.6 times faster for a multilayer
+  perceptron, 2.6 for a convolutional network, 3.5 for a transformer block, 3.9 for `RNN`, 5
+  for `LSTM` and 6 for `GRU`. The array memory allocated per step drops by 51% to 92%.
+  Gradients are added in place when nothing else refers to them, and convolutions, recurrent
+  layers, attention projections, `LayerNorm`, `GroupNorm` and `mseLoss` record one graph node
+  instead of many.
 - **Linear algebra.** `svd`, `svdvals`, `qr`, `lstsq`, `pinv`, `hessenberg`, `schur`, `eig`
   and `eigh` of 100 by 100 matrices are 2.4 to 4.8 times faster, and `cholesky`, `lu`, `solve`,
   `inv` and `det` 1.4 to 2.3 times. Results are the same bits as before, except that a zero in
