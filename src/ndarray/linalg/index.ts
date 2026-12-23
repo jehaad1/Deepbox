@@ -10,19 +10,12 @@ import {
   getBigIntElement,
   type Shape,
 } from "../../core";
-import {
-  simdGemmF32NN,
-  simdGemmF32NT,
-  simdGemmF32TN,
-  simdGemmF64NN,
-  simdGemmF64NT,
-  simdGemmF64TN,
-} from "../../core/backend/cpu_simd";
+import { type GemmLayout, simdGemm, simdGemmStrided } from "../../core/backend/cpu_simd";
 import { roundHalfResult } from "../ops/_internal";
 import { dispatchDot } from "../ops/device_dispatch";
 import { transpose as tensorTranspose } from "../tensor/shape";
 import { type Tensor, Tensor as TensorClass } from "../tensor/Tensor";
-import { type MatmulOp, planMatmul } from "./matmul_plan";
+import { type MatmulOp, type MatmulPlan, planMatmul } from "./matmul_plan";
 
 const INT64_MIN = -(1n << 63n);
 const INT64_MAX = (1n << 63n) - 1n;
@@ -368,6 +361,141 @@ function batchOffsetTable(
   return offsets;
 }
 
+/** Smallest number of multiplications for which each accelerated kernel is used. */
+const MIN_OPS = {
+  /** float32 kernels. They accumulate in float32, so this limit also decides the last digits. */
+  float32: 1024,
+  /** float64 with `b` transposed. It adds in lane order, so this limit also decides the last digits. */
+  byTranspose: 2048,
+  /** float64 with `b` in order, the same bits as the TypeScript kernels: only speed matters. */
+  exact: 64,
+  /** Operands that are copied element by element or converted. Same bits as well. */
+  strided: 128,
+};
+
+/** Bytes of a batch that are copied to the accelerator at once: small enough to stay cached. */
+const BATCH_BYTES = 2 ** 21;
+
+/** Strides of the operands of a product: row and inner of `a`, inner and column of `b`. */
+type ProductStrides = Pick<MatmulPlan, "aSM" | "aSK" | "bSK" | "bSN">;
+
+/** The layout of a product of contiguous matrices, or null for any other strides. */
+function gemmLayout(s: ProductStrides, m: number, k: number, n: number): GemmLayout | null {
+  const aContig = (m === 1 || s.aSM === k) && (k === 1 || s.aSK === 1);
+  const bContig = (k === 1 || s.bSK === n) && (n === 1 || s.bSN === 1);
+  if (aContig && bContig && n > 1) return "NN";
+  const bTransp = (n === 1 || s.bSN === k) && (k === 1 || s.bSK === 1);
+  if (aContig && bTransp) return "NT";
+  const aTransp = (k === 1 || s.aSK === m) && (m === 1 || s.aSM === 1);
+  return aTransp && bContig && n > 1 ? "TN" : null;
+}
+
+/**
+ * Batch of float products. The accelerator computes them when they are large enough, and the
+ * TypeScript kernels the others, together with those that overflow in the accelerator.
+ */
+function multiplyFloats(
+  a: NumericOut,
+  aOffsets: readonly number[],
+  b: NumericOut,
+  bOffsets: readonly number[],
+  strides: ProductStrides,
+  out: NumericOut,
+  m: number,
+  k: number,
+  n: number
+): void {
+  const size = m * n;
+  const ops = size * k;
+  const count = aOffsets.length;
+  // Rows for the TypeScript kernels, shared by a batch
+  const r0 = count > 1 ? new Float64Array(n) : null;
+  const r1 = count > 1 ? new Float64Array(n) : null;
+  const allFloat32 =
+    a instanceof Float32Array && b instanceof Float32Array && out instanceof Float32Array;
+  const allFloat64 =
+    a instanceof Float64Array && b instanceof Float64Array && out instanceof Float64Array;
+  let layout: GemmLayout | null = null;
+  if (allFloat32 || allFloat64) {
+    layout = gemmLayout(strides, m, k, n);
+    const exact = allFloat64 && layout !== "NT";
+    const minOps = allFloat32 ? MIN_OPS.float32 : exact ? MIN_OPS.exact : MIN_OPS.byTranspose;
+    if ((exact ? ops * count : ops) < minOps) layout = null;
+  }
+  if (layout !== null && (allFloat32 || allFloat64)) {
+    const bytes = (m * k + k * n + size) * a.BYTES_PER_ELEMENT;
+    const step = Math.max(1, Math.floor(BATCH_BYTES / bytes));
+    for (let start = 0; start < count; start += step) {
+      const as = count <= step ? aOffsets : aOffsets.slice(start, start + step);
+      const bs = count <= step ? bOffsets : bOffsets.slice(start, start + step);
+      if (simdGemm(layout, a, as, b, bs, out, start * size, m, k, n)) continue;
+      for (let i = 0; i < as.length; i++) {
+        const aOff = as[i] as number;
+        const bOff = bs[i] as number;
+        const oOff = (start + i) * size;
+        if (as.length > 1 && simdGemm(layout, a, [aOff], b, [bOff], out, oOff, m, k, n)) continue;
+        multiplyExact(a, aOff, b, bOff, strides, out, oOff, m, k, n, r0, r1);
+      }
+    }
+    return;
+  }
+  for (let i = 0; i < count; i++) {
+    const aOff = aOffsets[i] as number;
+    const bOff = bOffsets[i] as number;
+    multiplyExact(a, aOff, b, bOff, strides, out, i * size, m, k, n, r0, r1);
+  }
+}
+
+/** One float product, with every result summed in float64 in ascending order. */
+function multiplyExact(
+  a: NumericOut,
+  aOff: number,
+  b: NumericOut,
+  bOff: number,
+  { aSM, aSK, bSK, bSN }: ProductStrides,
+  out: NumericOut,
+  oOff: number,
+  m: number,
+  k: number,
+  n: number,
+  row0: Float64Array | null,
+  row1: Float64Array | null
+): void {
+  if (m * k * n >= MIN_OPS.strided && (n > 1 || m >= 4)) {
+    if (
+      (a instanceof Float64Array || a instanceof Float32Array) &&
+      (b instanceof Float64Array || b instanceof Float32Array) &&
+      (out instanceof Float64Array || out instanceof Float32Array) &&
+      simdGemmStrided(a, aOff, aSM, aSK, b, bOff, bSK, bSN, out, oOff, m, k, n)
+    ) {
+      return;
+    }
+  }
+  if (n === 1) {
+    gemv(a, aOff, aSM, aSK, b, bOff, bSK, out, oOff, m, k);
+    return;
+  }
+  const r0 = row0 ?? new Float64Array(n);
+  const blocked = aSK === 1 && bSN === 1;
+  if (a instanceof Float64Array && b instanceof Float64Array) {
+    if (blocked) {
+      const r1 = row1 ?? new Float64Array(n);
+      gemmBlocked(a, aOff, aSM, b, bOff, bSK, out, oOff, m, k, n, r0, r1);
+    } else {
+      gemmF64(a, aOff, aSM, aSK, b, bOff, bSK, bSN, out, oOff, m, k, n, r0);
+    }
+  } else if (a instanceof Float32Array && b instanceof Float32Array) {
+    if (blocked) {
+      const r1 = row1 ?? new Float64Array(n);
+      gemmBlocked(a, aOff, aSM, b, bOff, bSK, out, oOff, m, k, n, r0, r1);
+    } else {
+      gemmF32(a, aOff, aSM, aSK, b, bOff, bSK, bSN, out, oOff, m, k, n, r0);
+    }
+  } else {
+    gemmGeneric(a, aOff, aSM, aSK, b, bOff, bSK, bSN, out, oOff, m, k, n, r0);
+  }
+}
+
 /**
  * Shared implementation of `dot` and the strict 2-D `matmul`.
  *
@@ -467,110 +595,59 @@ function contractKernel(a: Tensor, b: Tensor, op: ContractionOp): Tensor {
       ) {
         throw new DTypeError(`${op} requires non-int64 dtype`);
       }
-      // Scratch buffers are allocated lazily only when JS kernels run.
-      let r0: Float64Array | null = null;
-      let r1: Float64Array | null = null;
-      const rowAcc32 = outDtype === "int32" ? new Int32Array(n) : null;
-      const aContig = (m === 1 || aSM === k) && (k === 1 || aSK === 1);
-      const aTransp = (k === 1 || aSK === m) && (m === 1 || aSM === 1);
-      const bContig = (k === 1 || bSK === n) && (n === 1 || bSN === 1);
-      const bTransp = (n === 1 || bSN === k) && (k === 1 || bSK === 1);
-      const ops = m * k * n;
-
-      for (let bi = 0; bi < batchSize; bi++) {
-        const aBase = aOffsets ? (aOffsets[bi] as number) : a.offset;
-        const bBase = bOffsets ? (bOffsets[bi] as number) : b.offset;
-        const oBase = bi * blockSize;
-        if (outDtype === "bool") {
-          gemmBool(
-            aData as Uint8Array,
-            aBase,
-            aSM,
-            aSK,
-            bData as Uint8Array,
-            bBase,
-            bSK,
-            bSN,
-            result as Uint8Array,
-            oBase,
-            m,
-            k,
-            n
-          );
-        } else if (outDtype === "int32") {
-          gemmInt32(
-            aData as Int32Array,
-            aBase,
-            aSM,
-            aSK,
-            bData as Int32Array,
-            bBase,
-            bSK,
-            bSN,
-            result as Int32Array,
-            oBase,
-            m,
-            k,
-            n,
-            rowAcc32 as Int32Array
-          );
-        } else if (
-          aData instanceof Float32Array &&
-          bData instanceof Float32Array &&
-          result instanceof Float32Array &&
-          ops >= 1024 &&
-          ((aContig &&
-            bContig &&
-            n > 1 &&
-            simdGemmF32NN(aData, aBase, bData, bBase, result, oBase, m, k, n)) ||
-            (aContig &&
-              bTransp &&
-              simdGemmF32NT(aData, aBase, bData, bBase, result, oBase, m, k, n)) ||
-            (aTransp &&
-              bContig &&
-              n > 1 &&
-              simdGemmF32TN(aData, aBase, bData, bBase, result, oBase, m, k, n)))
-        ) {
-          // Handled by WASM SIMD GEMM kernel
-        } else if (
-          aData instanceof Float64Array &&
-          bData instanceof Float64Array &&
-          result instanceof Float64Array &&
-          ops >= 2048 &&
-          ((aContig &&
-            bContig &&
-            n > 1 &&
-            simdGemmF64NN(aData, aBase, bData, bBase, result, oBase, m, k, n)) ||
-            (aContig &&
-              bTransp &&
-              simdGemmF64NT(aData, aBase, bData, bBase, result, oBase, m, k, n)) ||
-            (aTransp &&
-              bContig &&
-              n > 1 &&
-              simdGemmF64TN(aData, aBase, bData, bBase, result, oBase, m, k, n)))
-        ) {
-          // Handled by WASM SIMD GEMM kernel
-        } else if (n === 1) {
-          gemv(aData, aBase, aSM, aSK, bData, bBase, bSK, result, oBase, m, k);
-        } else if (aData instanceof Float64Array && bData instanceof Float64Array) {
-          if (r0 === null) r0 = new Float64Array(n);
-          if (aSK === 1 && bSN === 1) {
-            if (r1 === null) r1 = new Float64Array(n);
-            gemmBlocked(aData, aBase, aSM, bData, bBase, bSK, result, oBase, m, k, n, r0, r1);
+      if (outDtype !== "bool" && outDtype !== "int32") {
+        const strides = { aSM, aSK, bSK, bSN };
+        multiplyFloats(
+          aData,
+          aOffsets ?? [a.offset],
+          bData,
+          bOffsets ?? [b.offset],
+          strides,
+          result,
+          m,
+          k,
+          n
+        );
+      } else {
+        const rowAcc = new Int32Array(outDtype === "int32" ? n : 0);
+        for (let bi = 0; bi < batchSize; bi++) {
+          const aBase = aOffsets ? (aOffsets[bi] as number) : a.offset;
+          const bBase = bOffsets ? (bOffsets[bi] as number) : b.offset;
+          const oBase = bi * blockSize;
+          if (outDtype === "bool") {
+            gemmBool(
+              aData as Uint8Array,
+              aBase,
+              aSM,
+              aSK,
+              bData as Uint8Array,
+              bBase,
+              bSK,
+              bSN,
+              result as Uint8Array,
+              oBase,
+              m,
+              k,
+              n
+            );
           } else {
-            gemmF64(aData, aBase, aSM, aSK, bData, bBase, bSK, bSN, result, oBase, m, k, n, r0);
+            gemmInt32(
+              aData as Int32Array,
+              aBase,
+              aSM,
+              aSK,
+              bData as Int32Array,
+              bBase,
+              bSK,
+              bSN,
+              result as Int32Array,
+              oBase,
+              m,
+              k,
+              n,
+              rowAcc
+            );
           }
-        } else if (aData instanceof Float32Array && bData instanceof Float32Array) {
-          if (r0 === null) r0 = new Float64Array(n);
-          if (aSK === 1 && bSN === 1) {
-            if (r1 === null) r1 = new Float64Array(n);
-            gemmBlocked(aData, aBase, aSM, bData, bBase, bSK, result, oBase, m, k, n, r0, r1);
-          } else {
-            gemmF32(aData, aBase, aSM, aSK, bData, bBase, bSK, bSN, result, oBase, m, k, n, r0);
-          }
-        } else {
-          if (r0 === null) r0 = new Float64Array(n);
-          gemmGeneric(aData, aBase, aSM, aSK, bData, bBase, bSK, bSN, result, oBase, m, k, n, r0);
         }
       }
     }

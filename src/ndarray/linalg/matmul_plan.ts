@@ -109,9 +109,9 @@ export function planMatmul(a: StridedShape, b: StridedShape, op: MatmulOp): Matm
   const aBatchRank = Math.max(0, aNdim - 2);
   const bBatchRank = Math.max(0, bNdim - 2);
   const batchRank = Math.max(aBatchRank, bBatchRank);
-  const batchShape: number[] = new Array<number>(batchRank);
-  const aBatchStrides: number[] = new Array<number>(batchRank).fill(0);
-  const bBatchStrides: number[] = new Array<number>(batchRank).fill(0);
+  const batchShape: number[] = [];
+  const aBatchStrides: number[] = [];
+  const bBatchStrides: number[] = [];
   for (let i = 0; i < batchRank; i++) {
     const ai = i - (batchRank - aBatchRank);
     const bi = i - (batchRank - bBatchRank);
@@ -123,12 +123,12 @@ export function planMatmul(a: StridedShape, b: StridedShape, op: MatmulOp): Matm
           `[${b.shape.slice(0, bBatchRank)}] cannot be broadcast together`
       );
     }
-    batchShape[i] = da === 1 ? db : da;
-    if (ai >= 0 && da !== 1) aBatchStrides[i] = a.strides[ai] ?? 0;
-    if (bi >= 0 && db !== 1) bBatchStrides[i] = b.strides[bi] ?? 0;
+    batchShape.push(da === 1 ? db : da);
+    aBatchStrides.push(ai >= 0 && da !== 1 ? (a.strides[ai] ?? 0) : 0);
+    bBatchStrides.push(bi >= 0 && db !== 1 ? (b.strides[bi] ?? 0) : 0);
   }
 
-  const outShape = [...batchShape];
+  const outShape = batchRank === 0 ? [] : batchShape.slice();
   if (aNdim >= 2) outShape.push(m);
   if (bNdim >= 2) outShape.push(n);
 
