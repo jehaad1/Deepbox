@@ -109,9 +109,10 @@ exports were removed or renamed.
 - **Random and statistics.** Normal, gamma, chi-squared and beta samples, `bootstrap`,
   `gaussian_kde`, shuffling and the solvers that shuffle (`LinearSVC`, `LinearSVR`) are
   faster. Seeded sequences do not change.
-- **Machine learning.** `KNeighborsClassifier`, `KNeighborsRegressor`, `LinearRegression`
-  and `PCA` are about twice as fast, and `SVC`, `NuSVC`, `SVR` and `LocalOutlierFactor` 1.2 to
-  1.5 times, with identical models and predictions.
+- **Machine learning.** `LinearRegression` and `PCA` are about twice as fast, and `SVC`,
+  `NuSVC`, `SVR` and `LocalOutlierFactor` 1.2 to 1.5 times. `KNeighborsClassifier`,
+  `KNeighborsRegressor` and `NearestNeighbors` are up to 2.5 times faster on spread out data and
+  about as fast as before on clustered or sorted data. Models and predictions are identical.
 - **Fairer benchmarks.** The Deepbox and Python cases now time the same work, on the same
   data types and with the same model settings, and inputs are built before the timer starts.
   Win counts from 1.7.0 and earlier are not comparable with new ones.
