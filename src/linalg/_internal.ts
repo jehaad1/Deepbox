@@ -131,6 +131,29 @@ export function asMatrix2D(t: Tensor): Matrix2D {
   };
 }
 
+/** Whether `data[from .. from + len)` holds no NaN and no infinity. */
+export function isAllFinite(
+  data: Float32Array | Float64Array,
+  from = 0,
+  len = data.length
+): boolean {
+  // Zero times a number that is not finite is NaN, which every later sum keeps.
+  let a = 0;
+  let b = 0;
+  let c = 0;
+  let d = 0;
+  const end = from + len;
+  let i = from;
+  for (; i + 3 < end; i += 4) {
+    a += (data[i] as number) * 0;
+    b += (data[i + 1] as number) * 0;
+    c += (data[i + 2] as number) * 0;
+    d += (data[i + 3] as number) * 0;
+  }
+  for (; i < end; i++) a += (data[i] as number) * 0;
+  return a + b + c + d === 0;
+}
+
 /**
  * Converts a tensor to a dense Float64Array in row-major order.
  *
@@ -169,27 +192,14 @@ export function toDenseMatrix2D(
     const start = m.offset;
     const len = rows * cols;
     const raw = m.tensor.data;
-    if (raw instanceof Float64Array) {
-      if (allowNonFinite) {
+    if (raw instanceof Float64Array || raw instanceof Float32Array) {
+      if (!allowNonFinite && !isAllFinite(raw, start, len)) {
+        throw new DataValidationError(nonFiniteMessage(context));
+      }
+      if (raw instanceof Float64Array) {
         out.set(start === 0 && raw.length === len ? raw : raw.subarray(start, start + len));
       } else {
-        for (let i = 0; i < len; i++) {
-          const val = raw[start + i] as number;
-          if (!Number.isFinite(val)) throw new DataValidationError(nonFiniteMessage(context));
-          out[i] = val;
-        }
-      }
-      return { rows, cols, data: out };
-    }
-    if (raw instanceof Float32Array) {
-      if (allowNonFinite) {
         for (let i = 0; i < len; i++) out[i] = raw[start + i] as number;
-      } else {
-        for (let i = 0; i < len; i++) {
-          const val = raw[start + i] as number;
-          if (!Number.isFinite(val)) throw new DataValidationError(nonFiniteMessage(context));
-          out[i] = val;
-        }
       }
       return { rows, cols, data: out };
     }

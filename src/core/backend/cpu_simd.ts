@@ -63,8 +63,16 @@ interface SimdExports {
   gemm_f32_nt: GemmByTransposeFn;
   gemm_f64: GemmFn;
   gemm_f64_nt: GemmByTransposeFn;
-  lu_factor_f64: (a: number, piv: number, n: number) => number;
-  lu_solve_f64: (lu: number, piv: number, b: number, x: number, n: number, nrhs: number) => void;
+  lu_factor_f64: (a: number, piv: number, n: number, t: number) => number;
+  lu_solve_f64: (
+    lu: number,
+    piv: number,
+    b: number,
+    x: number,
+    n: number,
+    nrhs: number,
+    t: number
+  ) => void;
   cholesky_f64: (a: number, l: number, n: number) => number;
   add_f32: BinFn;
   sub_f32: BinFn;
@@ -833,10 +841,10 @@ export function simdLuFactorF64(a: Float64Array, piv: Int32Array, n: number): nu
   const nn = n * n;
   const aPtr = 0;
   const pivPtr = align16(nn * 8);
-  const total = pivPtr + n * 4;
-  if (!ensureBytes(s, total)) return null;
+  const tPtr = align16(pivPtr + n * 4);
+  if (!ensureBytes(s, tPtr + 32)) return null;
   s.f64.set(a.subarray(0, nn), 0);
-  const sign = s.exports.lu_factor_f64(aPtr, pivPtr, n);
+  const sign = s.exports.lu_factor_f64(aPtr, pivPtr, n, tPtr);
   if (sign !== 0) {
     a.set(s.f64.subarray(0, nn), 0);
     piv.set(s.i32.subarray(pivPtr >> 2, (pivPtr >> 2) + n), 0);
@@ -861,12 +869,12 @@ export function simdLuSolveF64(
   const pivPtr = align16(nn * 8);
   const bPtr = align16(pivPtr + n * 4);
   const xPtr = align16(bPtr + nb * 8);
-  const total = xPtr + nb * 8;
-  if (!ensureBytes(s, total)) return false;
+  const tPtr = align16(xPtr + nb * 8);
+  if (!ensureBytes(s, tPtr + n * 8)) return false;
   s.f64.set(lu.subarray(0, nn), 0);
   s.i32.set(piv.subarray(0, n), pivPtr >> 2);
   s.f64.set(b.subarray(0, nb), bPtr >> 3);
-  s.exports.lu_solve_f64(luPtr, pivPtr, bPtr, xPtr, n, nrhs);
+  s.exports.lu_solve_f64(luPtr, pivPtr, bPtr, xPtr, n, nrhs, tPtr);
   x.set(s.f64.subarray(xPtr >> 3, (xPtr >> 3) + nb), 0);
   return true;
 }
@@ -891,16 +899,16 @@ export function simdLuFactorSolveF64(
   const pivPtr = align16(nn * 8);
   const bPtr = align16(pivPtr + n * 4);
   const xPtr = align16(bPtr + nb * 8);
-  const total = xPtr + nb * 8;
-  if (!ensureBytes(s, total)) return null;
+  const tPtr = align16(xPtr + nb * 8);
+  if (!ensureBytes(s, tPtr + 32 + n * 8)) return null;
   s.f64.set(a.subarray(0, nn), 0);
-  const sign = s.exports.lu_factor_f64(aPtr, pivPtr, n);
+  const sign = s.exports.lu_factor_f64(aPtr, pivPtr, n, tPtr);
   if (sign === 0) return 0;
   for (let i = 0; i < n; i++) {
     if (!Number.isFinite(s.f64[i * n + i] as number)) return null;
   }
   s.f64.set(b.subarray(0, nb), bPtr >> 3);
-  s.exports.lu_solve_f64(aPtr, pivPtr, bPtr, xPtr, n, nrhs);
+  s.exports.lu_solve_f64(aPtr, pivPtr, bPtr, xPtr, n, nrhs, tPtr);
   x.set(s.f64.subarray(xPtr >> 3, (xPtr >> 3) + nb), 0);
   return sign;
 }

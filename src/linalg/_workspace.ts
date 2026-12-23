@@ -81,6 +81,7 @@ export class Workspace {
 
   /** `out[i] = v . row i` for every row of the matrix at `a`. */
   dots(v: number, a: number, stride: number, rows: number, n: number, out: number): void {
+    this.x.fill(0, out, out + rows);
     if (this.kernels !== null) {
       this.kernels.dots_f64(v * 8, a * 8, stride * 8, rows, n, out * 8);
       return;

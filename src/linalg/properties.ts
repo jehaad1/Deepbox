@@ -11,6 +11,7 @@ import {
   fromDenseVector1D,
   getDim,
   getStride,
+  isAllFinite,
   luFactorSquare,
   toDenseMatrix2D,
   toDenseVector1D,
@@ -189,7 +190,7 @@ export function det(a: Tensor): number {
   if (n === 0) return 1;
 
   const { data: A } = toDenseMatrix2D(a, "det()", true);
-  if (A.some((v) => !Number.isFinite(v))) return ieeeDeterminant(A, n);
+  if (!isAllFinite(A)) return ieeeDeterminant(A, n);
 
   try {
     const { lu, pivSign } = luFactorSquare(A, n);

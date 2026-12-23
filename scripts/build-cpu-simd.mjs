@@ -573,7 +573,7 @@ function combineF64() {
       )}
       ${step("v", 8 * count)}
       ${set("a", addI(get(count === 1 ? "a" : `a${count - 1}`), get("stride")))}`;
-  return `(func (export "combine_f64") (param $v i32) (param $a i32) (param $stride i32) (param $rows i32) (param $n i32) (param $out i32)
+  return `(func $combine (export "combine_f64") (param $v i32) (param $a i32) (param $stride i32) (param $rows i32) (param $n i32) (param $out i32)
     ${locals("i32", ["j", "end", "a1", "a2", "a3"])} ${declare(range(4).map((r) => `v${r}`))}
     ${rowLoop("four", 4, block(4))}
     ${rowLoop("one", 1, block(1))}
@@ -595,15 +595,15 @@ function outerF64() {
 }
 
 /**
- * dots_f64(v, a, stride, rows, n, out): out[i] = the dot product of v and row i of a. Every sum is
- * taken in order; several rows at a time hide the latency of the additions.
+ * dots_f64(v, a, stride, rows, n, out): out[i] += v[0] a[i][0] + v[1] a[i][1] ..., added in order.
+ * Several rows at a time hide the latency of the additions.
  */
 function dotsF64() {
   const block = (count) => {
     const pairs = range(count / 2);
     const row = (r) => (r === 0 ? "a" : `a${r}`);
     return `${lines(range(count).slice(1), (r) => set(row(r), addI(get(row(r - 1)), get("stride"))))}
-      ${lines(pairs, (p) => set(`s${p}`, "(v128.const i64x2 0 0)"))}
+      ${lines(pairs, (p) => set(`s${p}`, `(v128.load offset=${16 * p} ${get("out")})`))}
       ${set("j", int(0))}
       (if ${get("end")} (then (loop $elements
         ${set("x", `(v128.load64_splat ${addI(get("v"), get("j"))})`)}
@@ -626,7 +626,7 @@ function dotsF64() {
       ${step("out", 8 * count)}
       ${set("a", addI(get(row(count - 1)), get("stride")))}`;
   };
-  return `(func (export "dots_f64") (param $v i32) (param $a i32) (param $stride i32) (param $rows i32) (param $n i32) (param $out i32)
+  return `(func $dots (export "dots_f64") (param $v i32) (param $a i32) (param $stride i32) (param $rows i32) (param $n i32) (param $out i32)
     ${locals("i32", [
       "j",
       "end",
@@ -639,12 +639,196 @@ function dotsF64() {
     ${rowLoop("eight", 8, block(8))}
     ${rowLoop("two", 2, block(2))}
     (if ${get("rows")} (then
-      ${set("s0", "(v128.const i64x2 0 0)")} ${set("j", int(0))}
+      ${set("s0", `(v128.load64_zero ${get("out")})`)} ${set("j", int(0))}
       (if ${get("end")} (then (loop $elements
         ${set("s0", addF64(get("s0"), mulF64(`(v128.load64_zero ${addI(get("v"), get("j"))})`, `(v128.load64_zero ${addI(get("a"), get("j"))})`)))}
         ${step("j", 8)}
         (br_if $elements (i32.lt_u ${get("j")} ${get("end")})))))
       (v128.store64_lane 0 ${get("out")} ${get("s0")})))
+  )`;
+}
+
+/**
+ * lu_factor_f64(a, piv, n, t): LU factorization in place with partial pivoting. Gives the sign of
+ * the permutation, or 0 for a zero pivot. Four columns are eliminated at a time, and then applied
+ * to the columns to the right of them in one pass, in the same order as one by one. t has room
+ * for 4 numbers.
+ */
+function luFactorF64() {
+  const cell = (row, col) => addI(row, `(i32.shl ${col} ${int(3)})`);
+  const row = (index) => addI(get("a"), mulI(index, get("stride")));
+  const each = (label, name, from, to, body) => `${set(name, from)}
+      (block $${label}End (loop $${label}
+        (br_if $${label}End (i32.ge_u ${get(name)} ${to}))
+        ${body}
+        ${step(name, 1)}
+        (br $${label})))`;
+  const exchange = (x, y) =>
+    `${set("at", `(i32.load ${x})`)} (i32.store ${x} (i32.load ${y})) (i32.store ${y} ${get("at")})`;
+  const pivotIndex = (name) => addI(get("piv"), `(i32.shl ${get(name)} ${int(2)})`);
+  // Row i loses its multipliers in columns [first, to) times the rows of those pivots.
+  const negate = `(f64.store ${cell(get("t"), `(i32.sub ${get("j")} ${get("first")})`)}
+          (f64.neg (f64.load ${cell(get("p"), get("j"))})))`;
+  const update = (label, to) => `${set("p", row(get("i")))}
+        ${each(label, "j", get("first"), to, negate)}
+        (call $combine ${get("t")} ${cell(row(get("first")), get("last"))} ${get("stride")}
+          (i32.sub ${get("j")} ${get("first")}) (i32.sub ${get("n")} ${get("last")}) ${cell(get("p"), get("last"))})`;
+  const search = `${set("value", `(f64.abs (f64.load ${get("p")}))`)}
+          (if (f64.gt ${get("value")} ${get("max")}) (then ${set("max", get("value"))} ${set("best", get("i"))}))
+          ${step("p", "stride")}`;
+  const swapRows = `${set("value", `(f64.load ${cell(get("p"), get("j"))})`)}
+            (f64.store ${cell(get("p"), get("j"))} (f64.load ${cell(get("q"), get("j"))}))
+            (f64.store ${cell(get("q"), get("j"))} ${get("value")})`;
+  const inPanel = `(f64.store ${cell(get("p"), get("j"))} (f64.sub (f64.load ${cell(get("p"), get("j"))})
+            (f64.mul ${get("value")} (f64.load ${cell(get("q"), get("j"))}))))`;
+  const next = addI(get("k"), int(1));
+  return `(func (export "lu_factor_f64") (param $a i32) (param $piv i32) (param $n i32) (param $t i32) (result i32)
+    ${locals("i32", ["i", "j", "k", "p", "q", "at", "stride", "best", "sign", "first", "last"])}
+    ${locals("f64", ["value", "max", "pivot"])}
+    ${set("sign", int(1))}
+    ${set("stride", `(i32.shl ${get("n")} ${int(3)})`)}
+    ${each("identity", "i", int(0), get("n"), `(i32.store ${pivotIndex("i")} ${get("i")})`)}
+    (block $done (loop $panels
+      (br_if $done (i32.ge_u ${get("k")} ${get("n")}))
+      ${set("first", get("k"))}
+      ${set("last", addI(get("k"), int(4)))}
+      (if (i32.gt_u ${get("last")} ${get("n")}) (then ${set("last", get("n"))}))
+      (loop $columns
+        ${set("q", row(get("k")))}
+        ${set("best", get("k"))}
+        ${set("p", cell(get("q"), get("k")))}
+        ${set("max", `(f64.abs (f64.load ${get("p")}))`)}
+        ${each("search", "i", get("k"), get("n"), search)}
+        (if (f64.eq ${get("max")} (f64.const 0)) (then (return ${int(0)})))
+        (if (i32.ne ${get("best")} ${get("k")}) (then
+          ${set("sign", `(i32.sub ${int(0)} ${get("sign")})`)}
+          ${set("p", row(get("best")))}
+          ${each("exchange", "j", int(0), get("n"), swapRows)}
+          ${exchange(pivotIndex("k"), pivotIndex("best"))}))
+        ${set("pivot", `(f64.load ${cell(get("q"), get("k"))})`)}
+        ${set("p", addI(get("q"), get("stride")))}
+        ${each(
+          "eliminate",
+          "i",
+          next,
+          get("n"),
+          `${set("value", `(f64.div (f64.load ${cell(get("p"), get("k"))}) ${get("pivot")})`)}
+          (f64.store ${cell(get("p"), get("k"))} ${get("value")})
+          ${each("panel", "j", next, get("last"), inPanel)}
+          ${step("p", "stride")}`
+        )}
+        (br_if $columns (i32.lt_u (local.tee $k ${next}) ${get("last")})))
+      ${each("top", "i", addI(get("first"), int(1)), get("last"), update("negateTop", get("i")))}
+      ${each("rest", "i", get("last"), get("n"), update("negateRest", get("last")))}
+      (br $panels)))
+    ${get("sign")}
+  )`;
+}
+
+/**
+ * lu_solve_f64(lu, piv, b, x, n, nrhs, t): solve LU x = P b. t has room for n numbers: the negated
+ * multipliers of a row, or with a single right-hand side the negated solution so far.
+ */
+function luSolveF64() {
+  const cell = (row, col) => addI(row, `(i32.shl ${col} ${int(3)})`);
+  const row = (base, index, stride) => addI(get(base), mulI(get(index), get(stride)));
+  // Subtract the rows [from, to) of x, times row i of the factor, from row i of x.
+  const eliminate = (label, from, to) => `${set("k", from)}
+        (if (i32.eq ${get("nrhs")} ${int(1)})
+          (then (call $dots ${cell(get("luRow"), get("k"))} ${cell(get("t"), get("k"))} ${int(0)} ${int(1)} (i32.sub ${to} ${get("k")}) ${get("out")}))
+          (else
+            (block $${label}End (loop $${label}
+              (br_if $${label}End (i32.ge_u ${get("k")} ${to}))
+              (f64.store ${cell(get("t"), get("k"))} (f64.neg (f64.load ${cell(get("luRow"), get("k"))})))
+              ${step("k", 1)}
+              (br $${label})))
+            ${set("k", from)}
+            (call $combine ${cell(get("t"), get("k"))} ${row("x", "k", "xStride")} ${get("xStride")} (i32.sub ${to} ${get("k")}) ${get("nrhs")} ${get("out")})))`;
+  const keep = `(if (i32.eq ${get("nrhs")} ${int(1)}) (then
+        (f64.store ${cell(get("t"), get("i"))} (f64.neg (f64.load ${get("out")})))))`;
+  return `(func (export "lu_solve_f64") (param $lu i32) (param $piv i32) (param $b i32) (param $x i32) (param $m i32) (param $nrhs i32) (param $t i32)
+    ${locals("i32", ["i", "j", "k", "n", "end", "out", "luRow", "luStride", "xStride"])} ${declare(["d"])}
+    ${set("luStride", `(i32.shl ${get("m")} ${int(3)})`)}
+    ${set("xStride", `(i32.shl ${get("nrhs")} ${int(3)})`)}
+    ${set("n", get("nrhs"))}
+    (block $forwardEnd (loop $forward
+      (br_if $forwardEnd (i32.ge_u ${get("i")} ${get("m")}))
+      ${set("out", row("x", "i", "xStride"))}
+      ${set("luRow", row("lu", "i", "luStride"))}
+      ${set("k", addI(get("b"), `(i32.mul (i32.load ${addI(get("piv"), `(i32.shl ${get("i")} ${int(2)})`)}) ${get("xStride")})`))}
+      ${elementLoop((load, store) => store("out", load("k")))}
+      ${eliminate("above", int(0), get("i"))}
+      ${keep}
+      ${step("i", 1)}
+      (br $forward)))
+    (block $backwardEnd (loop $backward
+      (br_if $backwardEnd (i32.eqz ${get("i")}))
+      ${step("i", -1)}
+      ${set("out", row("x", "i", "xStride"))}
+      ${set("luRow", row("lu", "i", "luStride"))}
+      ${eliminate("below", addI(get("i"), int(1)), get("m"))}
+      ${set("d", `(v128.load64_splat ${cell(get("luRow"), get("i"))})`)}
+      ${elementLoop((load, store) => store("out", `(f64x2.div ${load("out")} ${get("d")})`))}
+      ${keep}
+      (br $backward)))
+  )`;
+}
+
+/**
+ * cholesky_f64(a, l, n): the lower factor of a. Gives -1, or the first row whose pivot is not
+ * positive. The dot products of row j of l with the rows below it add even and odd elements apart.
+ */
+function choleskyF64() {
+  const name = (r) => (r === 0 ? "row" : `row${r}`);
+  const LOW = "0 1 2 3 4 5 6 7 16 17 18 19 20 21 22 23";
+  const HIGH = "8 9 10 11 12 13 14 15 24 25 26 27 28 29 30 31";
+  const at = (r) => addI(get(name(r)), get("j"));
+  const put = (r, value) => `(f64.store ${addI(get(name(r)), get("column"))} (f64.div
+        (f64.sub (f64.load ${addI(get(name(r)), addI(get("shift"), get("column")))}) ${value}) ${get("pivot")}))`;
+  const block = (
+    count
+  ) => `${lines(range(count).slice(1), (r) => set(name(r), addI(get(name(r - 1)), get("stride"))))}
+      ${lines(range(count), (r) => set(`s${r}`, "(v128.const i64x2 0 0)"))}
+      ${set("j", int(0))}
+      (if ${get("end")} (then (loop $elements
+        ${set("x", `(v128.load ${addI(get("top"), get("j"))})`)}
+        ${lines(range(count), (r) => set(`s${r}`, addF64(get(`s${r}`), mulF64(`(v128.load ${at(r)})`, get("x")))))}
+        ${step("j", 16)}
+        (br_if $elements (i32.lt_u ${get("j")} ${get("end")})))))
+      ${lines(range(count), (r) => {
+        const total = `(f64x2.add (i8x16.shuffle ${LOW} ${get(`s${r}`)} ${get(`s${r}`)}) (i8x16.shuffle ${HIGH} ${get(`s${r}`)} ${get(`s${r}`)}))`;
+        return `${set("sum", `(f64x2.extract_lane 0 ${total})`)}
+        (if (i32.and ${get("k")} ${int(1)}) (then ${set("sum", `(f64.add ${get("sum")} (f64.mul (f64.load ${at(r)}) (f64.load ${addI(get("top"), get("j"))})))`)}))
+        ${put(r, get("sum"))}`;
+      })}
+      ${set("row", addI(get(name(count - 1)), get("stride")))}`;
+  return `(func (export "cholesky_f64") (param $a i32) (param $l i32) (param $n i32) (result i32)
+    ${locals("i32", ["j", "k", "end", "top", "stride", "column", "shift", "rows", ...range(8).map(name)])}
+    ${locals("f64", ["sum", "pivot"])} ${declare(["x", ...range(8).map((r) => `s${r}`)])}
+    ${set("stride", `(i32.shl ${get("n")} ${int(3)})`)}
+    ${set("shift", `(i32.sub ${get("a")} ${get("l")})`)}
+    (block $done (loop $columns
+      (br_if $done (i32.ge_u ${get("k")} ${get("n")}))
+      ${set("top", addI(get("l"), mulI(get("k"), get("stride"))))}
+      ${set("column", `(i32.shl ${get("k")} ${int(3)})`)}
+      ${set("end", `(i32.shl (i32.and ${get("k")} ${int(-2)}) ${int(3)})`)}
+      ${set("rows", `(i32.sub ${get("n")} ${get("k")})`)}
+      ${set("row", get("top"))}
+      ${set("pivot", "(f64.const 1)")}
+      ${block(1)}
+      ${set("pivot", `(f64.load ${addI(get("top"), get("column"))})`)}
+      (if (i32.eqz (f64.gt ${get("pivot")} (f64.const 0))) (then (return ${get("k")})))
+      ${set("pivot", `(f64.sqrt ${get("pivot")})`)}
+      (f64.store ${addI(get("top"), get("column"))} ${get("pivot")})
+      ${step("rows", -1)}
+      ${rowLoop("eight", 8, block(8))}
+      ${rowLoop("two", 2, block(2))}
+      (if ${get("rows")} (then ${block(1)}))
+      ${set("j", addI(get("top"), addI(get("column"), int(8))))}
+      ${set("k", addI(get("k"), int(1)))}
+      (memory.fill ${get("j")} ${int(0)} (i32.sub ${addI(get("top"), get("stride"))} ${get("j")}))
+      (br $columns)))
+    ${int(-1)}
   )`;
 }
 
@@ -1420,365 +1604,12 @@ const WAT = `(module
   ${gemmByTranspose("f64", 2)}
 
   ;; ════════════════════════════════════════════════════════════════════════
-  ;; 2. LINEAR ALGEBRA KERNELS (LU, LU-Solve, Cholesky, Tridiagonalization)
+  ;; 2. LINEAR ALGEBRA KERNELS (LU, LU-Solve, Cholesky)
   ;; ════════════════════════════════════════════════════════════════════════
 
-  ;; lu_factor_f64: in-place square LU with partial pivoting (f64x2 SIMD row elimination)
-  ;; Returns: +1 or -1 (permutation sign), or 0 if singular (exact zero pivot).
-  (func (export "lu_factor_f64") (param $a i32) (param $piv i32) (param $n i32) (result i32)
-    (local $i i32) (local $j i32) (local $col i32) (local $maxRow i32)
-    (local $rowBytes i32) (local $cRow i32) (local $mRow i32) (local $iRow i32)
-    (local $maxVal f64) (local $v f64) (local $pivot f64) (local $factor f64)
-    (local $fv v128) (local $tmp f64) (local $tp i32) (local $sign i32)
-    (local $jEnd i32) (local $jEnd4 i32)
-
-    (local.set $sign (i32.const 1))
-    (local.set $rowBytes (i32.shl (local.get $n) (i32.const 3)))
-    (local.set $i (i32.const 0))
-    (block $init_d
-      (loop $init_l
-        (br_if $init_d (i32.ge_u (local.get $i) (local.get $n)))
-        (i32.store (i32.add (local.get $piv) (i32.shl (local.get $i) (i32.const 2))) (local.get $i))
-        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-        (br $init_l)
-      )
-    )
-
-    (local.set $col (i32.const 0))
-    (block $col_d
-      (loop $col_l
-        (br_if $col_d (i32.ge_u (local.get $col) (local.get $n)))
-        (local.set $cRow (i32.add (local.get $a) (i32.mul (local.get $col) (local.get $rowBytes))))
-        (local.set $maxRow (local.get $col))
-        (local.set $maxVal (f64.abs (f64.load (i32.add (local.get $cRow) (i32.shl (local.get $col) (i32.const 3))))))
-        (local.set $i (i32.add (local.get $col) (i32.const 1)))
-        (block $piv_d
-          (loop $piv_l
-            (br_if $piv_d (i32.ge_u (local.get $i) (local.get $n)))
-            (local.set $v (f64.abs (f64.load (i32.add (i32.add (local.get $a) (i32.mul (local.get $i) (local.get $rowBytes))) (i32.shl (local.get $col) (i32.const 3))))))
-            (if (f64.gt (local.get $v) (local.get $maxVal))
-              (then
-                (local.set $maxVal (local.get $v))
-                (local.set $maxRow (local.get $i))
-              )
-            )
-            (local.set $i (i32.add (local.get $i) (i32.const 1)))
-            (br $piv_l)
-          )
-        )
-        (if (f64.eq (local.get $maxVal) (f64.const 0))
-          (then (return (i32.const 0)))
-        )
-        (if (i32.ne (local.get $maxRow) (local.get $col))
-          (then
-            (local.set $mRow (i32.add (local.get $a) (i32.mul (local.get $maxRow) (local.get $rowBytes))))
-            (local.set $j (i32.const 0))
-            (block $sw_d
-              (loop $sw_l
-                (br_if $sw_d (i32.ge_u (local.get $j) (local.get $rowBytes)))
-                (local.set $tmp (f64.load (i32.add (local.get $cRow) (local.get $j))))
-                (f64.store (i32.add (local.get $cRow) (local.get $j)) (f64.load (i32.add (local.get $mRow) (local.get $j))))
-                (f64.store (i32.add (local.get $mRow) (local.get $j)) (local.get $tmp))
-                (local.set $j (i32.add (local.get $j) (i32.const 8)))
-                (br $sw_l)
-              )
-            )
-            (local.set $tp (i32.load (i32.add (local.get $piv) (i32.shl (local.get $col) (i32.const 2)))))
-            (i32.store (i32.add (local.get $piv) (i32.shl (local.get $col) (i32.const 2))) (i32.load (i32.add (local.get $piv) (i32.shl (local.get $maxRow) (i32.const 2)))))
-            (i32.store (i32.add (local.get $piv) (i32.shl (local.get $maxRow) (i32.const 2))) (local.get $tp))
-            (local.set $sign (i32.sub (i32.const 0) (local.get $sign)))
-          )
-        )
-        (local.set $pivot (f64.load (i32.add (local.get $cRow) (i32.shl (local.get $col) (i32.const 3)))))
-        (local.set $i (i32.add (local.get $col) (i32.const 1)))
-        (block $el_d
-          (loop $el_l
-            (br_if $el_d (i32.ge_u (local.get $i) (local.get $n)))
-            (local.set $iRow (i32.add (local.get $a) (i32.mul (local.get $i) (local.get $rowBytes))))
-            (local.set $factor (f64.div (f64.load (i32.add (local.get $iRow) (i32.shl (local.get $col) (i32.const 3)))) (local.get $pivot)))
-            (f64.store (i32.add (local.get $iRow) (i32.shl (local.get $col) (i32.const 3))) (local.get $factor))
-            (if (f64.ne (local.get $factor) (f64.const 0))
-              (then
-                (local.set $fv (f64x2.splat (local.get $factor)))
-                (local.set $j (i32.shl (i32.add (local.get $col) (i32.const 1)) (i32.const 3)))
-                (local.set $jEnd4 (i32.sub (local.get $rowBytes) (i32.const 64)))
-                (if (i32.ge_s (local.get $jEnd4) (i32.const 0))
-                  (then
-                    (block $e4d
-                      (loop $e4l
-                        (br_if $e4d (i32.gt_s (local.get $j) (local.get $jEnd4)))
-                        (v128.store (i32.add (local.get $iRow) (local.get $j))
-                          (f64x2.sub (v128.load (i32.add (local.get $iRow) (local.get $j))) (f64x2.mul (local.get $fv) (v128.load (i32.add (local.get $cRow) (local.get $j))))))
-                        (v128.store offset=16 (i32.add (local.get $iRow) (local.get $j))
-                          (f64x2.sub (v128.load offset=16 (i32.add (local.get $iRow) (local.get $j))) (f64x2.mul (local.get $fv) (v128.load offset=16 (i32.add (local.get $cRow) (local.get $j))))))
-                        (v128.store offset=32 (i32.add (local.get $iRow) (local.get $j))
-                          (f64x2.sub (v128.load offset=32 (i32.add (local.get $iRow) (local.get $j))) (f64x2.mul (local.get $fv) (v128.load offset=32 (i32.add (local.get $cRow) (local.get $j))))))
-                        (v128.store offset=48 (i32.add (local.get $iRow) (local.get $j))
-                          (f64x2.sub (v128.load offset=48 (i32.add (local.get $iRow) (local.get $j))) (f64x2.mul (local.get $fv) (v128.load offset=48 (i32.add (local.get $cRow) (local.get $j))))))
-                        (local.set $j (i32.add (local.get $j) (i32.const 64)))
-                        (br $e4l)
-                      )
-                    )
-                  )
-                )
-                (local.set $jEnd (i32.sub (local.get $rowBytes) (i32.const 16)))
-                (if (i32.ge_s (local.get $jEnd) (i32.const 0))
-                  (then
-                    (block $e2d
-                      (loop $e2l
-                        (br_if $e2d (i32.gt_s (local.get $j) (local.get $jEnd)))
-                        (v128.store (i32.add (local.get $iRow) (local.get $j))
-                          (f64x2.sub (v128.load (i32.add (local.get $iRow) (local.get $j))) (f64x2.mul (local.get $fv) (v128.load (i32.add (local.get $cRow) (local.get $j))))))
-                        (local.set $j (i32.add (local.get $j) (i32.const 16)))
-                        (br $e2l)
-                      )
-                    )
-                  )
-                )
-                (block $e1d
-                  (loop $e1l
-                    (br_if $e1d (i32.ge_u (local.get $j) (local.get $rowBytes)))
-                    (f64.store (i32.add (local.get $iRow) (local.get $j))
-                      (f64.sub (f64.load (i32.add (local.get $iRow) (local.get $j))) (f64.mul (local.get $factor) (f64.load (i32.add (local.get $cRow) (local.get $j))))))
-                    (local.set $j (i32.add (local.get $j) (i32.const 8)))
-                    (br $e1l)
-                  )
-                )
-              )
-            )
-            (local.set $i (i32.add (local.get $i) (i32.const 1)))
-            (br $el_l)
-          )
-        )
-        (local.set $col (i32.add (local.get $col) (i32.const 1)))
-        (br $col_l)
-      )
-    )
-    (local.get $sign)
-  )
-
-  ;; lu_solve_f64: solve LU @ X = P @ B into X (n x nrhs) using f64x2 SIMD along nrhs!
-  (func (export "lu_solve_f64") (param $lu i32) (param $piv i32) (param $b i32) (param $x i32) (param $n i32) (param $nrhs i32)
-    (local $i i32) (local $k i32) (local $c i32)
-    (local $nRow i32) (local $bRow i32) (local $bRow2 i32)
-    (local $src i32) (local $dst i32) (local $iRow i32) (local $kRow i32)
-    (local $f f64) (local $fv v128) (local $invDiag f64) (local $invV v128)
-
-    (local.set $nRow (i32.shl (local.get $n) (i32.const 3)))
-    (local.set $bRow (i32.shl (local.get $nrhs) (i32.const 3)))
-    (local.set $bRow2 (i32.shl (i32.and (local.get $nrhs) (i32.const -2)) (i32.const 3)))
-
-    ;; Permute rows: X[i, :] = B[piv[i], :]
-    (local.set $i (i32.const 0))
-    (block $pm_d
-      (loop $pm_l
-        (br_if $pm_d (i32.ge_u (local.get $i) (local.get $n)))
-        (local.set $src (i32.add (local.get $b) (i32.mul (i32.load (i32.add (local.get $piv) (i32.shl (local.get $i) (i32.const 2)))) (local.get $bRow))))
-        (local.set $dst (i32.add (local.get $x) (i32.mul (local.get $i) (local.get $bRow))))
-        (local.set $c (i32.const 0))
-        (block $cp_d
-          (loop $cp_l
-            (br_if $cp_d (i32.ge_u (local.get $c) (local.get $bRow)))
-            (f64.store (i32.add (local.get $dst) (local.get $c)) (f64.load (i32.add (local.get $src) (local.get $c))))
-            (local.set $c (i32.add (local.get $c) (i32.const 8)))
-            (br $cp_l)
-          )
-        )
-        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-        (br $pm_l)
-      )
-    )
-
-    ;; Forward substitution: L Y = P B (unit diagonal)
-    (local.set $i (i32.const 1))
-    (block $fw_d
-      (loop $fw_l
-        (br_if $fw_d (i32.ge_u (local.get $i) (local.get $n)))
-        (local.set $iRow (i32.add (local.get $lu) (i32.mul (local.get $i) (local.get $nRow))))
-        (local.set $dst (i32.add (local.get $x) (i32.mul (local.get $i) (local.get $bRow))))
-        (local.set $k (i32.const 0))
-        (block $fk_d
-          (loop $fk_l
-            (br_if $fk_d (i32.ge_u (local.get $k) (local.get $i)))
-            (local.set $f (f64.load (i32.add (local.get $iRow) (i32.shl (local.get $k) (i32.const 3)))))
-            (if (f64.ne (local.get $f) (f64.const 0))
-              (then
-                (local.set $fv (f64x2.splat (local.get $f)))
-                (local.set $kRow (i32.add (local.get $x) (i32.mul (local.get $k) (local.get $bRow))))
-                (local.set $c (i32.const 0))
-                (block $fc2_d
-                  (loop $fc2_l
-                    (br_if $fc2_d (i32.ge_u (local.get $c) (local.get $bRow2)))
-                    (v128.store (i32.add (local.get $dst) (local.get $c))
-                      (f64x2.sub (v128.load (i32.add (local.get $dst) (local.get $c))) (f64x2.mul (local.get $fv) (v128.load (i32.add (local.get $kRow) (local.get $c))))))
-                    (local.set $c (i32.add (local.get $c) (i32.const 16)))
-                    (br $fc2_l)
-                  )
-                )
-                (if (i32.lt_u (local.get $c) (local.get $bRow))
-                  (then
-                    (f64.store (i32.add (local.get $dst) (local.get $c))
-                      (f64.sub (f64.load (i32.add (local.get $dst) (local.get $c))) (f64.mul (local.get $f) (f64.load (i32.add (local.get $kRow) (local.get $c))))))
-                  )
-                )
-              )
-            )
-            (local.set $k (i32.add (local.get $k) (i32.const 1)))
-            (br $fk_l)
-          )
-        )
-        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-        (br $fw_l)
-      )
-    )
-
-    ;; Back substitution: U X = Y
-    (local.set $i (i32.sub (local.get $n) (i32.const 1)))
-    (block $bw_d
-      (loop $bw_l
-        (br_if $bw_d (i32.lt_s (local.get $i) (i32.const 0)))
-        (local.set $iRow (i32.add (local.get $lu) (i32.mul (local.get $i) (local.get $nRow))))
-        (local.set $dst (i32.add (local.get $x) (i32.mul (local.get $i) (local.get $bRow))))
-        (local.set $k (i32.add (local.get $i) (i32.const 1)))
-        (block $bk_d
-          (loop $bk_l
-            (br_if $bk_d (i32.ge_u (local.get $k) (local.get $n)))
-            (local.set $f (f64.load (i32.add (local.get $iRow) (i32.shl (local.get $k) (i32.const 3)))))
-            (if (f64.ne (local.get $f) (f64.const 0))
-              (then
-                (local.set $fv (f64x2.splat (local.get $f)))
-                (local.set $kRow (i32.add (local.get $x) (i32.mul (local.get $k) (local.get $bRow))))
-                (local.set $c (i32.const 0))
-                (block $bc2_d
-                  (loop $bc2_l
-                    (br_if $bc2_d (i32.ge_u (local.get $c) (local.get $bRow2)))
-                    (v128.store (i32.add (local.get $dst) (local.get $c))
-                      (f64x2.sub (v128.load (i32.add (local.get $dst) (local.get $c))) (f64x2.mul (local.get $fv) (v128.load (i32.add (local.get $kRow) (local.get $c))))))
-                    (local.set $c (i32.add (local.get $c) (i32.const 16)))
-                    (br $bc2_l)
-                  )
-                )
-                (if (i32.lt_u (local.get $c) (local.get $bRow))
-                  (then
-                    (f64.store (i32.add (local.get $dst) (local.get $c))
-                      (f64.sub (f64.load (i32.add (local.get $dst) (local.get $c))) (f64.mul (local.get $f) (f64.load (i32.add (local.get $kRow) (local.get $c))))))
-                  )
-                )
-              )
-            )
-            (local.set $k (i32.add (local.get $k) (i32.const 1)))
-            (br $bk_l)
-          )
-        )
-        (local.set $invDiag (f64.load (i32.add (local.get $iRow) (i32.shl (local.get $i) (i32.const 3)))))
-        (local.set $invV (f64x2.splat (local.get $invDiag)))
-        (local.set $c (i32.const 0))
-        (block $dv2_d
-          (loop $dv2_l
-            (br_if $dv2_d (i32.ge_u (local.get $c) (local.get $bRow2)))
-            (v128.store (i32.add (local.get $dst) (local.get $c))
-              (f64x2.div (v128.load (i32.add (local.get $dst) (local.get $c))) (local.get $invV)))
-            (local.set $c (i32.add (local.get $c) (i32.const 16)))
-            (br $dv2_l)
-          )
-        )
-        (if (i32.lt_u (local.get $c) (local.get $bRow))
-          (then
-            (f64.store (i32.add (local.get $dst) (local.get $c))
-              (f64.div (f64.load (i32.add (local.get $dst) (local.get $c))) (local.get $invDiag)))
-          )
-        )
-        (local.set $i (i32.sub (local.get $i) (i32.const 1)))
-        (br $bw_l)
-      )
-    )
-  )
-
-  ;; cholesky_f64: compute lower triangular L from A (n x n), f64x2 SIMD dots.
-  ;; Returns -1 on success, or the 0-based failing row i if not positive definite.
-  (func (export "cholesky_f64") (param $a i32) (param $l i32) (param $n i32) (result i32)
-    (local $i i32) (local $j i32) (local $k i32) (local $kEnd i32) (local $kEnd2 i32)
-    (local $rowBytes i32) (local $iRow i32) (local $jRow i32)
-    (local $acc v128) (local $sum f64) (local $val f64) (local $lv v128)
-
-    (local.set $rowBytes (i32.shl (local.get $n) (i32.const 3)))
-    (local.set $i (i32.const 0))
-    (block $id
-      (loop $il
-        (br_if $id (i32.ge_u (local.get $i) (local.get $n)))
-        (local.set $iRow (i32.add (local.get $l) (i32.mul (local.get $i) (local.get $rowBytes))))
-        (local.set $j (i32.const 0))
-        (block $jd
-          (loop $jl
-            (br_if $jd (i32.ge_u (local.get $j) (local.get $i)))
-            (local.set $jRow (i32.add (local.get $l) (i32.mul (local.get $j) (local.get $rowBytes))))
-            (local.set $kEnd (i32.shl (local.get $j) (i32.const 3)))
-            (local.set $kEnd2 (i32.shl (i32.and (local.get $j) (i32.const -2)) (i32.const 3)))
-            (local.set $acc (f64x2.splat (f64.const 0)))
-            (local.set $k (i32.const 0))
-            (block $kd
-              (loop $kl
-                (br_if $kd (i32.ge_u (local.get $k) (local.get $kEnd2)))
-                (local.set $acc (f64x2.add (local.get $acc) (f64x2.mul (v128.load (i32.add (local.get $iRow) (local.get $k))) (v128.load (i32.add (local.get $jRow) (local.get $k))))))
-                (local.set $k (i32.add (local.get $k) (i32.const 16)))
-                (br $kl)
-              )
-            )
-            (local.set $sum (f64.add (f64x2.extract_lane 0 (local.get $acc)) (f64x2.extract_lane 1 (local.get $acc))))
-            (if (i32.lt_u (local.get $k) (local.get $kEnd))
-              (then
-                (local.set $sum (f64.add (local.get $sum) (f64.mul (f64.load (i32.add (local.get $iRow) (local.get $k))) (f64.load (i32.add (local.get $jRow) (local.get $k))))))
-              )
-            )
-            (f64.store (i32.add (local.get $iRow) (local.get $kEnd))
-              (f64.div (f64.sub (f64.load (i32.add (i32.add (local.get $a) (i32.mul (local.get $i) (local.get $rowBytes))) (local.get $kEnd))) (local.get $sum))
-                       (f64.load (i32.add (local.get $jRow) (local.get $kEnd)))))
-            (local.set $j (i32.add (local.get $j) (i32.const 1)))
-            (br $jl)
-          )
-        )
-        ;; Diagonal entry
-        (local.set $kEnd (i32.shl (local.get $i) (i32.const 3)))
-        (local.set $kEnd2 (i32.shl (i32.and (local.get $i) (i32.const -2)) (i32.const 3)))
-        (local.set $acc (f64x2.splat (f64.const 0)))
-        (local.set $k (i32.const 0))
-        (block $dd
-          (loop $dl
-            (br_if $dd (i32.ge_u (local.get $k) (local.get $kEnd2)))
-            (local.set $lv (v128.load (i32.add (local.get $iRow) (local.get $k))))
-            (local.set $acc (f64x2.add (local.get $acc) (f64x2.mul (local.get $lv) (local.get $lv))))
-            (local.set $k (i32.add (local.get $k) (i32.const 16)))
-            (br $dl)
-          )
-        )
-        (local.set $sum (f64.add (f64x2.extract_lane 0 (local.get $acc)) (f64x2.extract_lane 1 (local.get $acc))))
-        (if (i32.lt_u (local.get $k) (local.get $kEnd))
-          (then
-            (local.set $val (f64.load (i32.add (local.get $iRow) (local.get $k))))
-            (local.set $sum (f64.add (local.get $sum) (f64.mul (local.get $val) (local.get $val))))
-          )
-        )
-        (local.set $val (f64.sub (f64.load (i32.add (i32.add (local.get $a) (i32.mul (local.get $i) (local.get $rowBytes))) (local.get $kEnd))) (local.get $sum)))
-        (if (i32.eqz (f64.gt (local.get $val) (f64.const 0)))
-          (then (return (local.get $i)))
-        )
-        (f64.store (i32.add (local.get $iRow) (local.get $kEnd)) (f64.sqrt (local.get $val)))
-        ;; Zero upper triangle of row i
-        (local.set $k (i32.add (local.get $kEnd) (i32.const 8)))
-        (block $zd
-          (loop $zl
-            (br_if $zd (i32.ge_u (local.get $k) (local.get $rowBytes)))
-            (f64.store (i32.add (local.get $iRow) (local.get $k)) (f64.const 0))
-            (local.set $k (i32.add (local.get $k) (i32.const 8)))
-            (br $zl)
-          )
-        )
-        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-        (br $il)
-      )
-    )
-    (i32.const -1)
-  )
+  ${luFactorF64()}
+  ${luSolveF64()}
+  ${choleskyF64()}
 
   ;; ════════════════════════════════════════════════════════════════════════
   ;; 3. ELEMENT-WISE BINARY & UNARY SIMD KERNELS (f32x4 and f64x2)

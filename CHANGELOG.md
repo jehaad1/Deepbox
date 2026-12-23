@@ -93,6 +93,10 @@ exports were removed or renamed.
 - **float32 kernels.** The `sum`, `max` and `min` reductions use four accumulators, and
   the `sin`, `cos`, `tanh`, `sinh`, `cosh`, `expm1` and logarithm kernels keep their
   constants in registers.
+- **Linear algebra.** `svd`, `svdvals`, `qr`, `lstsq`, `pinv`, `hessenberg`, `schur`, `eig`
+  and `eigh` of 100 by 100 matrices are 2.4 to 4.8 times faster, and `cholesky`, `lu`, `solve`,
+  `inv` and `det` 1.4 to 2.3 times. Results are the same bits as before, except that a zero in
+  the factors of `lu` can have the other sign.
 - **Random and statistics.** Normal, gamma, chi-squared and beta samples, `bootstrap`,
   `gaussian_kde`, shuffling and the solvers that shuffle (`LinearSVC`, `LinearSVR`) are
   faster. Seeded sequences do not change.
