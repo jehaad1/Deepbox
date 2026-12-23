@@ -1,6 +1,7 @@
-import { bench, describe } from "vitest";
+import { describe } from "vitest";
 import { tensor } from "../../src/ndarray";
 import { bar, Figure, figure, heatmap, hist, plot, scatter } from "../../src/plot";
+import { bench } from "./_bench";
 
 describe("Plot Performance Benchmarks", () => {
   describe("Line Plots", () => {

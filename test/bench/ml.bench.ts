@@ -1,4 +1,4 @@
-import { bench, describe } from "vitest";
+import { describe } from "vitest";
 import {
   DecisionTreeClassifier,
   GradientBoostingRegressor,
@@ -11,6 +11,7 @@ import {
   TSNE,
 } from "../../src/ml";
 import { tensor } from "../../src/ndarray";
+import { bench } from "./_bench";
 
 type Dataset = {
   readonly X: number[][];
