@@ -191,6 +191,8 @@ function unF64(name, simdOp, scalarOp) {
 // once before the loop, because V8 builds a splat constant again at every use.
 const get = (name) => `(local.get $${name})`;
 const set = (name, value) => `(local.set $${name} ${value})`;
+const int = (value) => `(i32.const ${value})`;
+const addI = (a, b) => `(i32.add ${a} ${b})`;
 const f4 = (value) => `(f32x4.splat (f32.const ${value}))`;
 const i4 = (value) => `(i32x4.splat (i32.const ${value}))`;
 const add = (a, b) => `(f32x4.add ${a} ${b})`;
@@ -378,8 +380,6 @@ function euclideanF64() {
   const each = (list, fn) => list.map(fn).join("\n            ");
   const vectors = [...pairs.map(([r, c]) => `s${r}${c}`), "x0", "x1", "y", "d"];
   const ints = "i i1 j p end a0 a1 o0 o1 b0 b1 b2 b3 j1 j2 j3".split(" ");
-  const addI = (a, b) => `(i32.add ${a} ${b})`;
-  const int = (value) => `(i32.const ${value})`;
   const clamp = (value, count) => {
     const last = `(i32.sub ${get(count)} ${int(1)})`;
     return `(select ${value} ${last} (i32.lt_s ${value} ${last}))`;
@@ -449,6 +449,333 @@ function euclideanF64() {
   )`;
 }
 
+const range = (count) => [...Array(count).keys()];
+const lines = (list, fn) => list.map(fn).join("\n");
+const mulI = (a, b) => `(i32.mul ${a} ${b})`;
+const locals = (type, names) => names.map((name) => `(local $${name} ${type})`).join(" ");
+/** Add a number or another local to an i32 local. */
+const step = (name, by) => set(name, addI(get(name), typeof by === "number" ? int(by) : get(by)));
+/** Run `body`, which has to lower `counter`, while the counter is at least `least`. */
+const whileAtLeast = (counter, least, body) => `(if (i32.ge_s ${get(counter)} ${int(least)})
+      (then (loop $again
+        ${body}
+        (br_if $again (i32.ge_s ${get(counter)} ${int(least)})))))`;
+const elementType = (type) => {
+  const bytes = type === "f32" ? 4 : 8;
+  const vec = type === "f32" ? "f32x4" : "f64x2";
+  return {
+    bytes,
+    lanes: 16 / bytes,
+    shift: Math.log2(bytes),
+    splat: `v128.load${bytes * 8}_splat`,
+    /** sum += x * y, rounded twice like every other kernel. */
+    madd: (sum, x, y) => set(sum, `(${vec}.add ${get(sum)} (${vec}.mul ${x} ${y}))`),
+    /** Every lane set to lane `i` of `x`. ARM engines fold this into the multiplication. */
+    lane: (x, i) =>
+      `(i8x16.shuffle ${range(16)
+        .map((b) => i * bytes + (b % bytes))
+        .join(" ")} ${get(x)} ${get(x)})`,
+    loadOne: `v128.load${bytes * 8}_zero`,
+    loadLane: `v128.load${bytes * 8}_lane`,
+    storeLane: `v128.store${bytes * 8}_lane`,
+    /** Set `to` to the sums of the lanes of each input, added pair by pair. Uses x and y0. */
+    laneSums: (names, to) => {
+      const every2nd = (first) =>
+        range(16)
+          .map((b) => 2 * bytes * Math.floor(b / bytes) + first * bytes + (b % bytes))
+          .join(" ");
+      const pairs = (x, y) =>
+        `(${vec}.add (i8x16.shuffle ${every2nd(0)} ${x} ${y}) (i8x16.shuffle ${every2nd(1)} ${x} ${y}))`;
+      const [low, high] = [names.slice(0, 2), names.slice(2)].map((two) => two.map(get));
+      return names.length === 2
+        ? set(to, pairs(...low))
+        : `${set("x", pairs(...low))} ${set("y0", pairs(...high))} ${set(to, pairs(get("x"), get("y0")))}`;
+    },
+  };
+};
+
+/**
+ * gemm_<type>(a, b, c, m, k, n, aRow, aCol, pack): C[m, n] = A @ B[k, n], where A[i, p] is at the
+ * address a + i * aRow + p * aCol, so one kernel serves plain and transposed A. Every result is
+ * summed one term at a time in ascending p.
+ *
+ * Blocks of four rows by two vectors do the work. Where A is contiguous along p or along i, whole
+ * vectors of A are loaded and multiplied lane by lane, which saves a splat for every element. A
+ * last block that would stick out is moved back inside, so it computes some results again. Rows
+ * shorter than a vector are computed with whole vectors all the same: what is stored past the end
+ * of a row is overwritten by the next rows, so C and B need 32 bytes of slack after them.
+ * One or two rows that remain are computed one at a time, as sums of scaled rows of B. When
+ * `pack` is not 0, each strip of B is first copied there, which keeps large products inside the
+ * caches.
+ */
+function gemmRows(type) {
+  const t = elementType(type);
+  const rows = range(4);
+  const cols = [0, 1];
+  const at = (base) => addI(get(base), get("offset"));
+  const loadB = (
+    columns = cols
+  ) => `${lines(columns, (c) => set(`y${c}`, `(v128.load offset=${c * 16} ${get("bp")})`))}
+    ${step("bp", "bStep")}`;
+  const accumulate = (r, x, columns = cols) =>
+    `${set("z", x)} ${lines(columns, (c) => t.madd(`s${r}${c}`, get(`y${c}`), get("z")))}`;
+  // One p at a time, for any layout of A.
+  const eachP = (columns) =>
+    whileAtLeast(
+      "p",
+      1,
+      `${loadB(columns)}
+      ${lines(rows, (r) => accumulate(r, `(${t.splat} ${at(`a${r}`)})`, columns))}
+      ${step("offset", "aCol")} ${step("p", -1)}`
+    );
+  // A is contiguous along p: the lanes of a load are consecutive values of p.
+  const alongP = (columns) =>
+    whileAtLeast(
+      "p",
+      t.lanes,
+      `${lines(rows, (r) => set(`x${r}`, `(v128.load ${at(`a${r}`)})`))}
+      ${lines(range(t.lanes), (l) => `${loadB(columns)} ${lines(rows, (r) => accumulate(r, t.lane(`x${r}`, l), columns))}`)}
+      ${step("offset", 16)} ${step("p", -t.lanes)}`
+    );
+  // A is contiguous along i: the lanes of a load are consecutive rows.
+  const alongRows = (columns) =>
+    whileAtLeast(
+      "p",
+      1,
+      `${loadB(columns)}
+      ${lines(range(4 / t.lanes), (v) => set(`x${v}`, `(v128.load offset=${v * 16} ${at("a0")})`))}
+      ${lines(rows, (r) => accumulate(r, t.lane(`x${Math.floor(r / t.lanes)}`, r % t.lanes), columns))}
+      ${step("offset", "aCol")} ${step("p", -1)}`
+    );
+  /** All terms of a block, whatever the layout of A. */
+  const products = (columns) => `(if (i32.eq ${get("aRow")} ${int(t.bytes)})
+      (then ${alongRows(columns)})
+      (else (if (i32.eq ${get("aCol")} ${int(t.bytes)}) (then ${alongP(columns)}))))
+    ${eachP(columns)}`;
+  /** One block with `cols` vectors per row, from the start to the stored results. */
+  const wholeBlock = (
+    columns
+  ) => `${lines(rows, (r) => lines(columns, (c) => set(`s${r}${c}`, "(v128.const i64x2 0 0)")))}
+    ${products(columns)}
+    ${set("cp", addI(get("ci"), get("start")))}
+    ${lines(rows, (r) => `${lines(columns, (c) => `(v128.store offset=${c * 16} ${get("cp")} ${get(`s${r}${c}`)})`)} ${step("cp", "cRow")}`)}`;
+  const inBlocks = `(i32.lt_s ${get("i")} ${get("whole")})`;
+  /** C[0] += x0 * B[0] + ..., term by term, for `count` rows of B at a time. */
+  const addScaledRows = (count) => {
+    const terms = range(count);
+    return whileAtLeast(
+      "p",
+      count,
+      `${lines(
+        terms,
+        (q) => `${set(`x${q}`, `(${t.splat} ${at("a")})`)} ${step("offset", "aCol")}
+      ${set(`a${q}`, get("bp"))} ${step("bp", "cRow")}`
+      )}
+      ${set("j", int(0))}
+      (loop $vectors
+        ${set("z", `(v128.load ${addI(get("c"), get("j"))})`)}
+        ${lines(terms, (q) => t.madd("z", get(`x${q}`), `(v128.load ${addI(get(`a${q}`), get("j"))})`))}
+        (v128.store ${addI(get("c"), get("j"))} ${get("z")})
+        ${step("j", 16)}
+        (br_if $vectors (i32.lt_s ${get("j")} ${get("cRow")})))
+      ${step("p", -count)}`
+    );
+  };
+  /** Four rows for a product of only `count` terms, a vector at a time over the whole row. */
+  const fewTerms = (count) => {
+    const terms = range(count);
+    return `(if (i32.eq ${get("k")} ${int(count)})
+      (then
+        (loop $rows
+          (if (i32.gt_s ${addI(get("i"), int(4))} ${get("m")}) (then ${set("i", `(i32.sub ${get("m")} ${int(4)})`)}))
+          ${set("a0", addI(get("a"), mulI(get("i"), get("aRow"))))}
+          ${lines(rows, (r) => `${lines(terms, (q) => set(`s${r}${q}`, `(${t.splat} ${atTerm("a0", "aCol", q)})`))} ${step("a0", "aRow")}`)}
+          ${set("a0", addI(get("c"), mulI(get("i"), get("cRow"))))}
+          ${lines([1, 2, 3], (r) => set(`a${r}`, addI(get(`a${r - 1}`), get("cRow"))))}
+          ${set("j", int(0))}
+          (loop $vectors
+            (if (i32.and (i32.gt_s ${addI(get("j"), int(16))} ${get("cRow")}) (i32.ne ${get("j")} ${int(0)}))
+              (then ${set("j", `(i32.sub ${get("cRow")} ${int(16)})`)}))
+            ${lines(terms, (q) => set(`y${q}`, `(v128.load ${addI(atTerm("b", "cRow", q), get("j"))})`))}
+            ${lines(rows, (r) => `${set("z", "(v128.const i64x2 0 0)")} ${lines(terms, (q) => t.madd("z", get(`s${r}${q}`), get(`y${q}`)))} (v128.store ${at2(`a${r}`)} ${get("z")})`)}
+            ${step("j", 16)}
+            (br_if $vectors (i32.lt_s ${get("j")} ${get("cRow")})))
+          ${step("i", 4)}
+          (br_if $rows ${inBlocks}))
+        (br $blocksDone)))`;
+  };
+  const at2 = (base) => addI(get(base), get("j"));
+  const atTerm = (base, by, q) => (q === 0 ? get(base) : addI(atTerm(base, by, q - 1), get(by)));
+  return `(func (export "gemm_${type}") (param $a i32) (param $b i32) (param $c i32) (param $m i32) (param $k i32) (param $n i32) (param $aRow i32) (param $aCol i32) (param $pack i32)
+    ${locals("i32", ["i", "j", "p", "offset", "a0", "a1", "a2", "a3", "bp", "bStep", "ci", "cp", "cRow", "start", "whole", "left", "width"])}
+    ${locals("v128", ["x0", "x1", "x2", "x3", "y0", "y1", "z", ...rows.flatMap((r) => [0, 1, 2].map((c) => `s${r}${c}`)), "y2"])}
+    ${set("cRow", `(i32.shl ${get("n")} ${int(t.shift)})`)}
+    ;; Rows computed in blocks of four: all but one or two that remain
+    ${set("whole", `(i32.and ${get("m")} ${int(-4)})`)}
+    (if (i32.and (i32.gt_s ${get("m")} ${int(3)}) (i32.eq (i32.and ${get("m")} ${int(3)}) ${int(3)}))
+      (then ${set("whole", get("m"))}))
+    (block $blocksDone
+    (br_if $blocksDone (i32.eqz ${get("whole")}))
+    ${lines([1, 2, 3], fewTerms)}
+    ${set("bStep", `(select ${int(32)} ${get("cRow")} ${get("pack")})`)}
+    (loop $blocks
+      ;; Four rows. With packing, all rows of a strip come before the next strip.
+      (if (i32.or (i32.eqz ${get("j")}) (i32.ne ${get("pack")} ${int(0)}))
+        (then
+          (if (i32.gt_s ${addI(get("i"), int(4))} ${get("m")}) (then ${set("i", `(i32.sub ${get("m")} ${int(4)})`)}))
+          ${set("a0", addI(get("a"), mulI(get("i"), get("aRow"))))}
+          ${lines([1, 2, 3], (r) => set(`a${r}`, addI(get(`a${r - 1}`), get("aRow"))))}
+          ${set("ci", addI(get("c"), mulI(get("i"), get("cRow"))))}))
+      ;; Two vectors, or one if that is enough, moved back when they stick out of a longer row.
+      ${set("start", get("j"))}
+      ${set("left", `(i32.sub ${get("cRow")} ${get("j")})`)}
+      ${set("width", `(select ${int(32)} ${int(16)} (i32.gt_s ${get("left")} ${int(16)}))`)}
+      (if (i32.and (i32.lt_s ${get("left")} ${get("width")}) (i32.ge_s ${get("cRow")} ${get("width")}))
+        (then ${set("start", `(i32.sub ${get("cRow")} ${get("width")})`)}))
+      ${set("bp", addI(get("b"), get("start")))}
+      (if ${get("pack")}
+        (then
+          (if (i32.eqz ${get("i")})
+            (then
+              ${set("cp", get("pack"))} ${set("p", get("k"))}
+              (loop $copy
+                ${lines(cols, (c) => `(v128.store offset=${c * 16} ${get("cp")} (v128.load offset=${c * 16} ${get("bp")}))`)}
+                ${step("cp", 32)} ${step("bp", "cRow")}
+                (br_if $copy (local.tee $p ${addI(get("p"), int(-1))})))))
+          ${set("bp", get("pack"))}))
+      ${set("offset", int(0))}
+      ${set("p", get("k"))}
+      (if (i32.eq ${get("width")} ${int(16)})
+        (then ${wholeBlock([0])})
+        (else ${wholeBlock(cols)}))
+      (if ${get("pack")}
+        (then
+          ${step("i", 4)}
+          (br_if $blocks ${inBlocks})
+          ${set("i", int(0))}
+          ${step("j", 32)}
+          (br_if $blocks (i32.lt_s ${get("j")} ${get("cRow")})))
+        (else
+          ${step("j", 32)}
+          (br_if $blocks (i32.lt_s ${get("j")} ${get("cRow")}))
+          ${set("j", int(0))}
+          ${step("i", 4)}
+          (br_if $blocks ${inBlocks})))))
+    ;; The other rows, one at a time
+    ${set("m", `(i32.sub ${get("m")} ${get("whole")})`)}
+    ${set("a", addI(get("a"), mulI(get("whole"), get("aRow"))))}
+    ${set("c", addI(get("c"), mulI(get("whole"), get("cRow"))))}
+    ${whileAtLeast(
+      "m",
+      1,
+      `${set("j", int(0))}
+        (loop $clear
+          (v128.store ${addI(get("c"), get("j"))} (v128.const i64x2 0 0))
+          ${step("j", 16)}
+          (br_if $clear (i32.lt_s ${get("j")} ${get("cRow")})))
+        ${set("offset", int(0))} ${set("bp", get("b"))} ${set("p", get("k"))}
+        ${addScaledRows(4)}
+        ${addScaledRows(1)}
+        ${step("a", "aRow")} ${step("c", "cRow")} ${step("m", -1)}`
+    )}
+  )`;
+}
+
+/**
+ * gemm_<type>_nt(a, b, c, m, k, n): C[m, n] = A[m, k] @ B[n, k]^T, with both matrices contiguous
+ * along k. The products of each lane are summed on their own, then the lanes, then the last
+ * k % lanes products one by one. Blocks are four rows of A by `width` rows of B.
+ */
+function gemmByTranspose(type, width) {
+  const t = elementType(type);
+  /** The products of some rows of A and some rows of B, in vectors of t.lanes results. */
+  const block = (rows, cols) => {
+    const cells = rows.flatMap((r) =>
+      cols.map((c) => ({ sum: `s${r}${c}`, a: `a${r}`, b: `b${c}`, r, c }))
+    );
+    const alone = cells.length === 1;
+    const vectors = range(alone ? 1 : cells.length / t.lanes).map((v) =>
+      range(t.lanes).map((l) => cells[alone ? 0 : v * t.lanes + l])
+    );
+    const at = (base) => addI(get(base), get("p"));
+    /** One element from each address. */
+    const gather = (bases) =>
+      bases.every((base) => base === bases[0])
+        ? `(${t.splat} ${at(bases[0])})`
+        : bases.reduce(
+            (vector, base, l) =>
+              l === 0 ? `(${t.loadOne} ${at(base)})` : `(${t.loadLane} ${l} ${at(base)} ${vector})`,
+            ""
+          );
+    const target = (cell) => `offset=${cell.c * t.bytes}`;
+    const address = (cell) => addI(get(`c${cell.r}`), get("j"));
+    const store = (vector, name) =>
+      !alone && vector[0].r === vector[1].r
+        ? `(v128.store ${target(vector[0])} ${address(vector[0])} ${get(name)})`
+        : lines(
+            alone ? [vector[0]] : vector,
+            (cell, l) => `(${t.storeLane} ${target(cell)} ${l} ${address(cell)} ${get(name)})`
+          );
+    return `${lines(cells, (cell) => set(cell.sum, "(v128.const i64x2 0 0)"))}
+      ${set("p", int(0))}
+      (block $done (loop $lanes
+        (br_if $done (i32.ge_s ${get("p")} ${get("whole")}))
+        ${lines(cols, (c) => set(`y${c}`, `(v128.load ${at(`b${c}`)})`))}
+        ${lines(rows, (r) => `${set("x", `(v128.load ${at(`a${r}`)})`)} ${lines(cols, (c) => t.madd(`s${r}${c}`, get("x"), get(`y${c}`)))}`)}
+        ${step("p", 16)} (br $lanes)))
+      ${lines(vectors, (vector, v) =>
+        t.laneSums(
+          vector.map((cell) => cell.sum),
+          `t${v}`
+        )
+      )}
+      (block $done (loop $ones
+        (br_if $done (i32.ge_s ${get("p")} ${get("row")}))
+        ${lines(vectors, (vector, v) => t.madd(`t${v}`, gather(vector.map((cell) => cell.a)), gather(vector.map((cell) => cell.b))))}
+        ${step("p", t.bytes)} (br $ones)))
+      ${lines(vectors, (vector, v) => store(vector, `t${v}`))}`;
+  };
+  const rows = range(4);
+  const wide = range(width);
+  const colsLoop = (rowSet, cols) => `(block $done (loop $cols
+        (br_if $done (i32.gt_s ${addI(get("j"), int(cols.length * t.bytes))} ${get("cRow")}))
+        ${lines(cols, (c) => set(`b${c}`, c === 0 ? addI(get("b"), mulI(get("j"), get("k"))) : addI(get(`b${c - 1}`), get("row"))))}
+        ${block(rowSet, cols)}
+        ${step("j", cols.length * t.bytes)} (br $cols)))`;
+  /** The row r of a block, or the last row of A for a block that sticks out. */
+  const pointers = lines(rows, (r) => {
+    const index = `(select ${addI(get("i"), int(r))} ${get("last")} (i32.lt_s ${addI(get("i"), int(r))} ${get("last")}))`;
+    return `${set("p", index)} ${set(`a${r}`, addI(get("a"), mulI(get("p"), get("row"))))} ${set(`c${r}`, addI(get("c"), mulI(get("p"), get("cRow"))))}`;
+  });
+  // At most two rows left: half a block. The float32 blocks are too wide for that to pay off.
+  const tailRows = (whole) =>
+    type === "f32"
+      ? whole
+      : `(if (i32.ge_s ${addI(get("i"), int(2))} ${get("m")})
+        (then ${colsLoop([0, 1], wide)} ${colsLoop([0, 1], [0])})
+        (else ${whole}))`;
+  return `(func (export "gemm_${type}_nt") (param $a i32) (param $b i32) (param $c i32) (param $m i32) (param $k i32) (param $n i32)
+    ${locals("i32", ["i", "j", "p", "row", "whole", "cRow", "last", ...wide.map((c) => `b${c}`), ...rows.flatMap((r) => [`a${r}`, `c${r}`])])}
+    ${locals("v128", ["x", "t0", "t1", "t2", "t3", ...wide.map((c) => `y${c}`), ...rows.flatMap((r) => wide.map((c) => `s${r}${c}`))])}
+    ${set("row", `(i32.shl ${get("k")} ${int(t.shift)})`)}
+    ${set("whole", `(i32.and ${get("row")} ${int(-16)})`)}
+    ${set("cRow", `(i32.shl ${get("n")} ${int(t.shift)})`)}
+    ${set("last", `(i32.sub ${get("m")} ${int(1)})`)}
+    (if (i32.eqz ${get("last")})
+      (then
+        ${set("a0", get("a"))} ${set("c0", get("c"))}
+        ${colsLoop([0], [0])}
+        (return)))
+    (loop $blocks
+      ${pointers}
+      ${set("j", int(0))}
+      ${tailRows(`${colsLoop(rows, wide)}
+      ${colsLoop(rows, [0])}`)}
+      ${step("i", 4)}
+      (br_if $blocks (i32.lt_s ${get("i")} ${get("m")})))
+  )`;
+}
+
 /** Two distances of product_to_euclidean_f64, in the local square; keep is set where they are kept. */
 const distanceFromProduct = (
   load
@@ -468,1213 +795,10 @@ const WAT = `(module
   ;; 1. GEMM KERNELS (f32 and f64, NN / NT / TN, exact tails)
   ;; ════════════════════════════════════════════════════════════════════════
 
-  ;; gemm_f32_nn: C[m,n] = A[m,k] @ B[k,n] (4x8 register-blocked f32x4 + exact tails)
-  (func (export "gemm_f32_nn")
-    (param $a i32) (param $b i32) (param $c i32) (param $m i32) (param $k i32) (param $n i32)
-    (local $i i32) (local $j i32) (local $p i32)
-    (local $aRow i32) (local $bRow i32)
-    (local $a0 i32) (local $a1 i32) (local $a2 i32) (local $a3 i32)
-    (local $bPtr i32) (local $cPtr i32)
-    (local $c00 v128) (local $c01 v128) (local $c10 v128) (local $c11 v128)
-    (local $c20 v128) (local $c21 v128) (local $c30 v128) (local $c31 v128)
-    (local $b0 v128) (local $b1 v128) (local $av v128)
-    (local $m4 i32) (local $n8 i32) (local $n4 i32)
-    (local $s0 f32) (local $s1 f32) (local $s2 f32) (local $s3 f32) (local $bv f32)
-
-    (local.set $aRow (i32.shl (local.get $k) (i32.const 2)))
-    (local.set $bRow (i32.shl (local.get $n) (i32.const 2)))
-    (local.set $m4 (i32.and (local.get $m) (i32.const -4)))
-    (local.set $n8 (i32.and (local.get $n) (i32.const -8)))
-    (local.set $n4 (i32.and (local.get $n) (i32.const -4)))
-
-    ;; 4-row main loop
-    (local.set $i (i32.const 0))
-    (block $i4_done
-      (loop $i4_loop
-        (br_if $i4_done (i32.ge_u (local.get $i) (local.get $m4)))
-        (local.set $a0 (i32.add (local.get $a) (i32.mul (local.get $i) (local.get $aRow))))
-        (local.set $a1 (i32.add (local.get $a0) (local.get $aRow)))
-        (local.set $a2 (i32.add (local.get $a1) (local.get $aRow)))
-        (local.set $a3 (i32.add (local.get $a2) (local.get $aRow)))
-
-        ;; 8-col SIMD blocks
-        (local.set $j (i32.const 0))
-        (block $j8_done
-          (loop $j8_loop
-            (br_if $j8_done (i32.ge_u (local.get $j) (local.get $n8)))
-            (local.set $c00 (f32x4.splat (f32.const 0)))
-            (local.set $c01 (f32x4.splat (f32.const 0)))
-            (local.set $c10 (f32x4.splat (f32.const 0)))
-            (local.set $c11 (f32x4.splat (f32.const 0)))
-            (local.set $c20 (f32x4.splat (f32.const 0)))
-            (local.set $c21 (f32x4.splat (f32.const 0)))
-            (local.set $c30 (f32x4.splat (f32.const 0)))
-            (local.set $c31 (f32x4.splat (f32.const 0)))
-            (local.set $bPtr (i32.add (local.get $b) (i32.shl (local.get $j) (i32.const 2))))
-            (local.set $p (i32.const 0))
-            (block $p8_done
-              (loop $p8_loop
-                (br_if $p8_done (i32.ge_u (local.get $p) (local.get $aRow)))
-                (local.set $b0 (v128.load (local.get $bPtr)))
-                (local.set $b1 (v128.load offset=16 (local.get $bPtr)))
-                (local.set $av (v128.load32_splat (i32.add (local.get $a0) (local.get $p))))
-                (local.set $c00 (f32x4.add (local.get $c00) (f32x4.mul (local.get $av) (local.get $b0))))
-                (local.set $c01 (f32x4.add (local.get $c01) (f32x4.mul (local.get $av) (local.get $b1))))
-                (local.set $av (v128.load32_splat (i32.add (local.get $a1) (local.get $p))))
-                (local.set $c10 (f32x4.add (local.get $c10) (f32x4.mul (local.get $av) (local.get $b0))))
-                (local.set $c11 (f32x4.add (local.get $c11) (f32x4.mul (local.get $av) (local.get $b1))))
-                (local.set $av (v128.load32_splat (i32.add (local.get $a2) (local.get $p))))
-                (local.set $c20 (f32x4.add (local.get $c20) (f32x4.mul (local.get $av) (local.get $b0))))
-                (local.set $c21 (f32x4.add (local.get $c21) (f32x4.mul (local.get $av) (local.get $b1))))
-                (local.set $av (v128.load32_splat (i32.add (local.get $a3) (local.get $p))))
-                (local.set $c30 (f32x4.add (local.get $c30) (f32x4.mul (local.get $av) (local.get $b0))))
-                (local.set $c31 (f32x4.add (local.get $c31) (f32x4.mul (local.get $av) (local.get $b1))))
-                (local.set $bPtr (i32.add (local.get $bPtr) (local.get $bRow)))
-                (local.set $p (i32.add (local.get $p) (i32.const 4)))
-                (br $p8_loop)
-              )
-            )
-            (local.set $cPtr (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $bRow)) (i32.shl (local.get $j) (i32.const 2)))))
-            (v128.store (local.get $cPtr) (local.get $c00))
-            (v128.store offset=16 (local.get $cPtr) (local.get $c01))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (v128.store (local.get $cPtr) (local.get $c10))
-            (v128.store offset=16 (local.get $cPtr) (local.get $c11))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (v128.store (local.get $cPtr) (local.get $c20))
-            (v128.store offset=16 (local.get $cPtr) (local.get $c21))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (v128.store (local.get $cPtr) (local.get $c30))
-            (v128.store offset=16 (local.get $cPtr) (local.get $c31))
-            (local.set $j (i32.add (local.get $j) (i32.const 8)))
-            (br $j8_loop)
-          )
-        )
-        ;; 4-col tail if any
-        (if (i32.lt_u (local.get $j) (local.get $n4))
-          (then
-            (local.set $c00 (f32x4.splat (f32.const 0)))
-            (local.set $c10 (f32x4.splat (f32.const 0)))
-            (local.set $c20 (f32x4.splat (f32.const 0)))
-            (local.set $c30 (f32x4.splat (f32.const 0)))
-            (local.set $bPtr (i32.add (local.get $b) (i32.shl (local.get $j) (i32.const 2))))
-            (local.set $p (i32.const 0))
-            (block $p4_done
-              (loop $p4_loop
-                (br_if $p4_done (i32.ge_u (local.get $p) (local.get $aRow)))
-                (local.set $b0 (v128.load (local.get $bPtr)))
-                (local.set $c00 (f32x4.add (local.get $c00) (f32x4.mul (v128.load32_splat (i32.add (local.get $a0) (local.get $p))) (local.get $b0))))
-                (local.set $c10 (f32x4.add (local.get $c10) (f32x4.mul (v128.load32_splat (i32.add (local.get $a1) (local.get $p))) (local.get $b0))))
-                (local.set $c20 (f32x4.add (local.get $c20) (f32x4.mul (v128.load32_splat (i32.add (local.get $a2) (local.get $p))) (local.get $b0))))
-                (local.set $c30 (f32x4.add (local.get $c30) (f32x4.mul (v128.load32_splat (i32.add (local.get $a3) (local.get $p))) (local.get $b0))))
-                (local.set $bPtr (i32.add (local.get $bPtr) (local.get $bRow)))
-                (local.set $p (i32.add (local.get $p) (i32.const 4)))
-                (br $p4_loop)
-              )
-            )
-            (local.set $cPtr (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $bRow)) (i32.shl (local.get $j) (i32.const 2)))))
-            (v128.store (local.get $cPtr) (local.get $c00))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (v128.store (local.get $cPtr) (local.get $c10))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (v128.store (local.get $cPtr) (local.get $c20))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (v128.store (local.get $cPtr) (local.get $c30))
-            (local.set $j (i32.add (local.get $j) (i32.const 4)))
-          )
-        )
-        ;; 1-col scalar tail for 4 rows
-        (block $jt_done
-          (loop $jt_loop
-            (br_if $jt_done (i32.ge_u (local.get $j) (local.get $n)))
-            (local.set $s0 (f32.const 0))
-            (local.set $s1 (f32.const 0))
-            (local.set $s2 (f32.const 0))
-            (local.set $s3 (f32.const 0))
-            (local.set $bPtr (i32.add (local.get $b) (i32.shl (local.get $j) (i32.const 2))))
-            (local.set $p (i32.const 0))
-            (block $pt_done
-              (loop $pt_loop
-                (br_if $pt_done (i32.ge_u (local.get $p) (local.get $aRow)))
-                (local.set $bv (f32.load (local.get $bPtr)))
-                (local.set $s0 (f32.add (local.get $s0) (f32.mul (f32.load (i32.add (local.get $a0) (local.get $p))) (local.get $bv))))
-                (local.set $s1 (f32.add (local.get $s1) (f32.mul (f32.load (i32.add (local.get $a1) (local.get $p))) (local.get $bv))))
-                (local.set $s2 (f32.add (local.get $s2) (f32.mul (f32.load (i32.add (local.get $a2) (local.get $p))) (local.get $bv))))
-                (local.set $s3 (f32.add (local.get $s3) (f32.mul (f32.load (i32.add (local.get $a3) (local.get $p))) (local.get $bv))))
-                (local.set $bPtr (i32.add (local.get $bPtr) (local.get $bRow)))
-                (local.set $p (i32.add (local.get $p) (i32.const 4)))
-                (br $pt_loop)
-              )
-            )
-            (local.set $cPtr (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $bRow)) (i32.shl (local.get $j) (i32.const 2)))))
-            (f32.store (local.get $cPtr) (local.get $s0))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (f32.store (local.get $cPtr) (local.get $s1))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (f32.store (local.get $cPtr) (local.get $s2))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (f32.store (local.get $cPtr) (local.get $s3))
-            (local.set $j (i32.add (local.get $j) (i32.const 1)))
-            (br $jt_loop)
-          )
-        )
-        (local.set $i (i32.add (local.get $i) (i32.const 4)))
-        (br $i4_loop)
-      )
-    )
-
-    ;; Remaining 1..3 rows
-    (block $ir_done
-      (loop $ir_loop
-        (br_if $ir_done (i32.ge_u (local.get $i) (local.get $m)))
-        (local.set $a0 (i32.add (local.get $a) (i32.mul (local.get $i) (local.get $aRow))))
-        (local.set $j (i32.const 0))
-        (block $jr4_done
-          (loop $jr4_loop
-            (br_if $jr4_done (i32.ge_u (local.get $j) (local.get $n4)))
-            (local.set $c00 (f32x4.splat (f32.const 0)))
-            (local.set $bPtr (i32.add (local.get $b) (i32.shl (local.get $j) (i32.const 2))))
-            (local.set $p (i32.const 0))
-            (block $pr4_done
-              (loop $pr4_loop
-                (br_if $pr4_done (i32.ge_u (local.get $p) (local.get $aRow)))
-                (local.set $c00 (f32x4.add (local.get $c00) (f32x4.mul (v128.load32_splat (i32.add (local.get $a0) (local.get $p))) (v128.load (local.get $bPtr)))))
-                (local.set $bPtr (i32.add (local.get $bPtr) (local.get $bRow)))
-                (local.set $p (i32.add (local.get $p) (i32.const 4)))
-                (br $pr4_loop)
-              )
-            )
-            (v128.store (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $bRow)) (i32.shl (local.get $j) (i32.const 2)))) (local.get $c00))
-            (local.set $j (i32.add (local.get $j) (i32.const 4)))
-            (br $jr4_loop)
-          )
-        )
-        (block $jrt_done
-          (loop $jrt_loop
-            (br_if $jrt_done (i32.ge_u (local.get $j) (local.get $n)))
-            (local.set $s0 (f32.const 0))
-            (local.set $bPtr (i32.add (local.get $b) (i32.shl (local.get $j) (i32.const 2))))
-            (local.set $p (i32.const 0))
-            (block $prt_done
-              (loop $prt_loop
-                (br_if $prt_done (i32.ge_u (local.get $p) (local.get $aRow)))
-                (local.set $s0 (f32.add (local.get $s0) (f32.mul (f32.load (i32.add (local.get $a0) (local.get $p))) (f32.load (local.get $bPtr)))))
-                (local.set $bPtr (i32.add (local.get $bPtr) (local.get $bRow)))
-                (local.set $p (i32.add (local.get $p) (i32.const 4)))
-                (br $prt_loop)
-              )
-            )
-            (f32.store (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $bRow)) (i32.shl (local.get $j) (i32.const 2)))) (local.get $s0))
-            (local.set $j (i32.add (local.get $j) (i32.const 1)))
-            (br $jrt_loop)
-          )
-        )
-        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-        (br $ir_loop)
-      )
-    )
-  )
-
-  ;; gemm_f32_nt: C[m,n] = A[m,k] @ B[n,k]^T (both A and B contiguous along k!)
-  ;; 4x4 microkernel: 16 v128 accumulators, 100% sequential loads!
-  (func (export "gemm_f32_nt")
-    (param $a i32) (param $b i32) (param $c i32) (param $m i32) (param $k i32) (param $n i32)
-    (local $i i32) (local $j i32) (local $p i32)
-    (local $kBytes i32) (local $k4Bytes i32) (local $cRow i32)
-    (local $a0 i32) (local $a1 i32) (local $a2 i32) (local $a3 i32)
-    (local $b0 i32) (local $b1 i32) (local $b2 i32) (local $b3 i32)
-    (local $cPtr i32)
-    (local $va0 v128) (local $va1 v128) (local $va2 v128) (local $va3 v128)
-    (local $vb0 v128) (local $vb1 v128) (local $vb2 v128) (local $vb3 v128)
-    (local $s00 v128) (local $s01 v128) (local $s02 v128) (local $s03 v128)
-    (local $s10 v128) (local $s11 v128) (local $s12 v128) (local $s13 v128)
-    (local $s20 v128) (local $s21 v128) (local $s22 v128) (local $s23 v128)
-    (local $s30 v128) (local $s31 v128) (local $s32 v128) (local $s33 v128)
-    (local $m4 i32) (local $n4 i32)
-    (local $t00 f32) (local $t01 f32) (local $t02 f32) (local $t03 f32)
-    (local $t10 f32) (local $t11 f32) (local $t12 f32) (local $t13 f32)
-    (local $t20 f32) (local $t21 f32) (local $t22 f32) (local $t23 f32)
-    (local $t30 f32) (local $t31 f32) (local $t32 f32) (local $t33 f32)
-    (local $fa0 f32) (local $fa1 f32) (local $fa2 f32) (local $fa3 f32)
-    (local $fb0 f32) (local $fb1 f32) (local $fb2 f32) (local $fb3 f32)
-
-    (local.set $kBytes (i32.shl (local.get $k) (i32.const 2)))
-    (local.set $k4Bytes (i32.shl (i32.and (local.get $k) (i32.const -4)) (i32.const 2)))
-    (local.set $cRow (i32.shl (local.get $n) (i32.const 2)))
-    (local.set $m4 (i32.and (local.get $m) (i32.const -4)))
-    (local.set $n4 (i32.and (local.get $n) (i32.const -4)))
-
-    (local.set $i (i32.const 0))
-    (block $i4d
-      (loop $i4l
-        (br_if $i4d (i32.ge_u (local.get $i) (local.get $m4)))
-        (local.set $a0 (i32.add (local.get $a) (i32.mul (local.get $i) (local.get $kBytes))))
-        (local.set $a1 (i32.add (local.get $a0) (local.get $kBytes)))
-        (local.set $a2 (i32.add (local.get $a1) (local.get $kBytes)))
-        (local.set $a3 (i32.add (local.get $a2) (local.get $kBytes)))
-
-        (local.set $j (i32.const 0))
-        (block $j4d
-          (loop $j4l
-            (br_if $j4d (i32.ge_u (local.get $j) (local.get $n4)))
-            (local.set $b0 (i32.add (local.get $b) (i32.mul (local.get $j) (local.get $kBytes))))
-            (local.set $b1 (i32.add (local.get $b0) (local.get $kBytes)))
-            (local.set $b2 (i32.add (local.get $b1) (local.get $kBytes)))
-            (local.set $b3 (i32.add (local.get $b2) (local.get $kBytes)))
-
-            (local.set $s00 (f32x4.splat (f32.const 0)))
-            (local.set $s01 (f32x4.splat (f32.const 0)))
-            (local.set $s02 (f32x4.splat (f32.const 0)))
-            (local.set $s03 (f32x4.splat (f32.const 0)))
-            (local.set $s10 (f32x4.splat (f32.const 0)))
-            (local.set $s11 (f32x4.splat (f32.const 0)))
-            (local.set $s12 (f32x4.splat (f32.const 0)))
-            (local.set $s13 (f32x4.splat (f32.const 0)))
-            (local.set $s20 (f32x4.splat (f32.const 0)))
-            (local.set $s21 (f32x4.splat (f32.const 0)))
-            (local.set $s22 (f32x4.splat (f32.const 0)))
-            (local.set $s23 (f32x4.splat (f32.const 0)))
-            (local.set $s30 (f32x4.splat (f32.const 0)))
-            (local.set $s31 (f32x4.splat (f32.const 0)))
-            (local.set $s32 (f32x4.splat (f32.const 0)))
-            (local.set $s33 (f32x4.splat (f32.const 0)))
-
-            (local.set $p (i32.const 0))
-            (block $pd
-              (loop $pl
-                (br_if $pd (i32.ge_u (local.get $p) (local.get $k4Bytes)))
-                (local.set $va0 (v128.load (i32.add (local.get $a0) (local.get $p))))
-                (local.set $va1 (v128.load (i32.add (local.get $a1) (local.get $p))))
-                (local.set $va2 (v128.load (i32.add (local.get $a2) (local.get $p))))
-                (local.set $va3 (v128.load (i32.add (local.get $a3) (local.get $p))))
-                (local.set $vb0 (v128.load (i32.add (local.get $b0) (local.get $p))))
-                (local.set $vb1 (v128.load (i32.add (local.get $b1) (local.get $p))))
-                (local.set $vb2 (v128.load (i32.add (local.get $b2) (local.get $p))))
-                (local.set $vb3 (v128.load (i32.add (local.get $b3) (local.get $p))))
-                (local.set $s00 (f32x4.add (local.get $s00) (f32x4.mul (local.get $va0) (local.get $vb0))))
-                (local.set $s01 (f32x4.add (local.get $s01) (f32x4.mul (local.get $va0) (local.get $vb1))))
-                (local.set $s02 (f32x4.add (local.get $s02) (f32x4.mul (local.get $va0) (local.get $vb2))))
-                (local.set $s03 (f32x4.add (local.get $s03) (f32x4.mul (local.get $va0) (local.get $vb3))))
-                (local.set $s10 (f32x4.add (local.get $s10) (f32x4.mul (local.get $va1) (local.get $vb0))))
-                (local.set $s11 (f32x4.add (local.get $s11) (f32x4.mul (local.get $va1) (local.get $vb1))))
-                (local.set $s12 (f32x4.add (local.get $s12) (f32x4.mul (local.get $va1) (local.get $vb2))))
-                (local.set $s13 (f32x4.add (local.get $s13) (f32x4.mul (local.get $va1) (local.get $vb3))))
-                (local.set $s20 (f32x4.add (local.get $s20) (f32x4.mul (local.get $va2) (local.get $vb0))))
-                (local.set $s21 (f32x4.add (local.get $s21) (f32x4.mul (local.get $va2) (local.get $vb1))))
-                (local.set $s22 (f32x4.add (local.get $s22) (f32x4.mul (local.get $va2) (local.get $vb2))))
-                (local.set $s23 (f32x4.add (local.get $s23) (f32x4.mul (local.get $va2) (local.get $vb3))))
-                (local.set $s30 (f32x4.add (local.get $s30) (f32x4.mul (local.get $va3) (local.get $vb0))))
-                (local.set $s31 (f32x4.add (local.get $s31) (f32x4.mul (local.get $va3) (local.get $vb1))))
-                (local.set $s32 (f32x4.add (local.get $s32) (f32x4.mul (local.get $va3) (local.get $vb2))))
-                (local.set $s33 (f32x4.add (local.get $s33) (f32x4.mul (local.get $va3) (local.get $vb3))))
-                (local.set $p (i32.add (local.get $p) (i32.const 16)))
-                (br $pl)
-              )
-            )
-            ;; Horizontal sums + k tail
-            (local.set $t00 (f32.add (f32.add (f32x4.extract_lane 0 (local.get $s00)) (f32x4.extract_lane 1 (local.get $s00))) (f32.add (f32x4.extract_lane 2 (local.get $s00)) (f32x4.extract_lane 3 (local.get $s00)))))
-            (local.set $t01 (f32.add (f32.add (f32x4.extract_lane 0 (local.get $s01)) (f32x4.extract_lane 1 (local.get $s01))) (f32.add (f32x4.extract_lane 2 (local.get $s01)) (f32x4.extract_lane 3 (local.get $s01)))))
-            (local.set $t02 (f32.add (f32.add (f32x4.extract_lane 0 (local.get $s02)) (f32x4.extract_lane 1 (local.get $s02))) (f32.add (f32x4.extract_lane 2 (local.get $s02)) (f32x4.extract_lane 3 (local.get $s02)))))
-            (local.set $t03 (f32.add (f32.add (f32x4.extract_lane 0 (local.get $s03)) (f32x4.extract_lane 1 (local.get $s03))) (f32.add (f32x4.extract_lane 2 (local.get $s03)) (f32x4.extract_lane 3 (local.get $s03)))))
-            (local.set $t10 (f32.add (f32.add (f32x4.extract_lane 0 (local.get $s10)) (f32x4.extract_lane 1 (local.get $s10))) (f32.add (f32x4.extract_lane 2 (local.get $s10)) (f32x4.extract_lane 3 (local.get $s10)))))
-            (local.set $t11 (f32.add (f32.add (f32x4.extract_lane 0 (local.get $s11)) (f32x4.extract_lane 1 (local.get $s11))) (f32.add (f32x4.extract_lane 2 (local.get $s11)) (f32x4.extract_lane 3 (local.get $s11)))))
-            (local.set $t12 (f32.add (f32.add (f32x4.extract_lane 0 (local.get $s12)) (f32x4.extract_lane 1 (local.get $s12))) (f32.add (f32x4.extract_lane 2 (local.get $s12)) (f32x4.extract_lane 3 (local.get $s12)))))
-            (local.set $t13 (f32.add (f32.add (f32x4.extract_lane 0 (local.get $s13)) (f32x4.extract_lane 1 (local.get $s13))) (f32.add (f32x4.extract_lane 2 (local.get $s13)) (f32x4.extract_lane 3 (local.get $s13)))))
-            (local.set $t20 (f32.add (f32.add (f32x4.extract_lane 0 (local.get $s20)) (f32x4.extract_lane 1 (local.get $s20))) (f32.add (f32x4.extract_lane 2 (local.get $s20)) (f32x4.extract_lane 3 (local.get $s20)))))
-            (local.set $t21 (f32.add (f32.add (f32x4.extract_lane 0 (local.get $s21)) (f32x4.extract_lane 1 (local.get $s21))) (f32.add (f32x4.extract_lane 2 (local.get $s21)) (f32x4.extract_lane 3 (local.get $s21)))))
-            (local.set $t22 (f32.add (f32.add (f32x4.extract_lane 0 (local.get $s22)) (f32x4.extract_lane 1 (local.get $s22))) (f32.add (f32x4.extract_lane 2 (local.get $s22)) (f32x4.extract_lane 3 (local.get $s22)))))
-            (local.set $t23 (f32.add (f32.add (f32x4.extract_lane 0 (local.get $s23)) (f32x4.extract_lane 1 (local.get $s23))) (f32.add (f32x4.extract_lane 2 (local.get $s23)) (f32x4.extract_lane 3 (local.get $s23)))))
-            (local.set $t30 (f32.add (f32.add (f32x4.extract_lane 0 (local.get $s30)) (f32x4.extract_lane 1 (local.get $s30))) (f32.add (f32x4.extract_lane 2 (local.get $s30)) (f32x4.extract_lane 3 (local.get $s30)))))
-            (local.set $t31 (f32.add (f32.add (f32x4.extract_lane 0 (local.get $s31)) (f32x4.extract_lane 1 (local.get $s31))) (f32.add (f32x4.extract_lane 2 (local.get $s31)) (f32x4.extract_lane 3 (local.get $s31)))))
-            (local.set $t32 (f32.add (f32.add (f32x4.extract_lane 0 (local.get $s32)) (f32x4.extract_lane 1 (local.get $s32))) (f32.add (f32x4.extract_lane 2 (local.get $s32)) (f32x4.extract_lane 3 (local.get $s32)))))
-            (local.set $t33 (f32.add (f32.add (f32x4.extract_lane 0 (local.get $s33)) (f32x4.extract_lane 1 (local.get $s33))) (f32.add (f32x4.extract_lane 2 (local.get $s33)) (f32x4.extract_lane 3 (local.get $s33)))))
-
-            (block $ptd
-              (loop $ptl
-                (br_if $ptd (i32.ge_u (local.get $p) (local.get $kBytes)))
-                (local.set $fa0 (f32.load (i32.add (local.get $a0) (local.get $p))))
-                (local.set $fa1 (f32.load (i32.add (local.get $a1) (local.get $p))))
-                (local.set $fa2 (f32.load (i32.add (local.get $a2) (local.get $p))))
-                (local.set $fa3 (f32.load (i32.add (local.get $a3) (local.get $p))))
-                (local.set $fb0 (f32.load (i32.add (local.get $b0) (local.get $p))))
-                (local.set $fb1 (f32.load (i32.add (local.get $b1) (local.get $p))))
-                (local.set $fb2 (f32.load (i32.add (local.get $b2) (local.get $p))))
-                (local.set $fb3 (f32.load (i32.add (local.get $b3) (local.get $p))))
-                (local.set $t00 (f32.add (local.get $t00) (f32.mul (local.get $fa0) (local.get $fb0))))
-                (local.set $t01 (f32.add (local.get $t01) (f32.mul (local.get $fa0) (local.get $fb1))))
-                (local.set $t02 (f32.add (local.get $t02) (f32.mul (local.get $fa0) (local.get $fb2))))
-                (local.set $t03 (f32.add (local.get $t03) (f32.mul (local.get $fa0) (local.get $fb3))))
-                (local.set $t10 (f32.add (local.get $t10) (f32.mul (local.get $fa1) (local.get $fb0))))
-                (local.set $t11 (f32.add (local.get $t11) (f32.mul (local.get $fa1) (local.get $fb1))))
-                (local.set $t12 (f32.add (local.get $t12) (f32.mul (local.get $fa1) (local.get $fb2))))
-                (local.set $t13 (f32.add (local.get $t13) (f32.mul (local.get $fa1) (local.get $fb3))))
-                (local.set $t20 (f32.add (local.get $t20) (f32.mul (local.get $fa2) (local.get $fb0))))
-                (local.set $t21 (f32.add (local.get $t21) (f32.mul (local.get $fa2) (local.get $fb1))))
-                (local.set $t22 (f32.add (local.get $t22) (f32.mul (local.get $fa2) (local.get $fb2))))
-                (local.set $t23 (f32.add (local.get $t23) (f32.mul (local.get $fa2) (local.get $fb3))))
-                (local.set $t30 (f32.add (local.get $t30) (f32.mul (local.get $fa3) (local.get $fb0))))
-                (local.set $t31 (f32.add (local.get $t31) (f32.mul (local.get $fa3) (local.get $fb1))))
-                (local.set $t32 (f32.add (local.get $t32) (f32.mul (local.get $fa3) (local.get $fb2))))
-                (local.set $t33 (f32.add (local.get $t33) (f32.mul (local.get $fa3) (local.get $fb3))))
-                (local.set $p (i32.add (local.get $p) (i32.const 4)))
-                (br $ptl)
-              )
-            )
-            (local.set $cPtr (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $cRow)) (i32.shl (local.get $j) (i32.const 2)))))
-            (f32.store (local.get $cPtr) (local.get $t00))
-            (f32.store offset=4 (local.get $cPtr) (local.get $t01))
-            (f32.store offset=8 (local.get $cPtr) (local.get $t02))
-            (f32.store offset=12 (local.get $cPtr) (local.get $t03))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $cRow)))
-            (f32.store (local.get $cPtr) (local.get $t10))
-            (f32.store offset=4 (local.get $cPtr) (local.get $t11))
-            (f32.store offset=8 (local.get $cPtr) (local.get $t12))
-            (f32.store offset=12 (local.get $cPtr) (local.get $t13))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $cRow)))
-            (f32.store (local.get $cPtr) (local.get $t20))
-            (f32.store offset=4 (local.get $cPtr) (local.get $t21))
-            (f32.store offset=8 (local.get $cPtr) (local.get $t22))
-            (f32.store offset=12 (local.get $cPtr) (local.get $t23))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $cRow)))
-            (f32.store (local.get $cPtr) (local.get $t30))
-            (f32.store offset=4 (local.get $cPtr) (local.get $t31))
-            (f32.store offset=8 (local.get $cPtr) (local.get $t32))
-            (f32.store offset=12 (local.get $cPtr) (local.get $t33))
-
-            (local.set $j (i32.add (local.get $j) (i32.const 4)))
-            (br $j4l)
-          )
-        )
-        ;; j tail for 4 rows
-        (block $jtd
-          (loop $jtl
-            (br_if $jtd (i32.ge_u (local.get $j) (local.get $n)))
-            (local.set $b0 (i32.add (local.get $b) (i32.mul (local.get $j) (local.get $kBytes))))
-            (local.set $s00 (f32x4.splat (f32.const 0)))
-            (local.set $s10 (f32x4.splat (f32.const 0)))
-            (local.set $s20 (f32x4.splat (f32.const 0)))
-            (local.set $s30 (f32x4.splat (f32.const 0)))
-            (local.set $p (i32.const 0))
-            (block $p1d
-              (loop $p1l
-                (br_if $p1d (i32.ge_u (local.get $p) (local.get $k4Bytes)))
-                (local.set $vb0 (v128.load (i32.add (local.get $b0) (local.get $p))))
-                (local.set $s00 (f32x4.add (local.get $s00) (f32x4.mul (v128.load (i32.add (local.get $a0) (local.get $p))) (local.get $vb0))))
-                (local.set $s10 (f32x4.add (local.get $s10) (f32x4.mul (v128.load (i32.add (local.get $a1) (local.get $p))) (local.get $vb0))))
-                (local.set $s20 (f32x4.add (local.get $s20) (f32x4.mul (v128.load (i32.add (local.get $a2) (local.get $p))) (local.get $vb0))))
-                (local.set $s30 (f32x4.add (local.get $s30) (f32x4.mul (v128.load (i32.add (local.get $a3) (local.get $p))) (local.get $vb0))))
-                (local.set $p (i32.add (local.get $p) (i32.const 16)))
-                (br $p1l)
-              )
-            )
-            (local.set $t00 (f32.add (f32.add (f32x4.extract_lane 0 (local.get $s00)) (f32x4.extract_lane 1 (local.get $s00))) (f32.add (f32x4.extract_lane 2 (local.get $s00)) (f32x4.extract_lane 3 (local.get $s00)))))
-            (local.set $t10 (f32.add (f32.add (f32x4.extract_lane 0 (local.get $s10)) (f32x4.extract_lane 1 (local.get $s10))) (f32.add (f32x4.extract_lane 2 (local.get $s10)) (f32x4.extract_lane 3 (local.get $s10)))))
-            (local.set $t20 (f32.add (f32.add (f32x4.extract_lane 0 (local.get $s20)) (f32x4.extract_lane 1 (local.get $s20))) (f32.add (f32x4.extract_lane 2 (local.get $s20)) (f32x4.extract_lane 3 (local.get $s20)))))
-            (local.set $t30 (f32.add (f32.add (f32x4.extract_lane 0 (local.get $s30)) (f32x4.extract_lane 1 (local.get $s30))) (f32.add (f32x4.extract_lane 2 (local.get $s30)) (f32x4.extract_lane 3 (local.get $s30)))))
-            (block $p2d
-              (loop $p2l
-                (br_if $p2d (i32.ge_u (local.get $p) (local.get $kBytes)))
-                (local.set $fb0 (f32.load (i32.add (local.get $b0) (local.get $p))))
-                (local.set $t00 (f32.add (local.get $t00) (f32.mul (f32.load (i32.add (local.get $a0) (local.get $p))) (local.get $fb0))))
-                (local.set $t10 (f32.add (local.get $t10) (f32.mul (f32.load (i32.add (local.get $a1) (local.get $p))) (local.get $fb0))))
-                (local.set $t20 (f32.add (local.get $t20) (f32.mul (f32.load (i32.add (local.get $a2) (local.get $p))) (local.get $fb0))))
-                (local.set $t30 (f32.add (local.get $t30) (f32.mul (f32.load (i32.add (local.get $a3) (local.get $p))) (local.get $fb0))))
-                (local.set $p (i32.add (local.get $p) (i32.const 4)))
-                (br $p2l)
-              )
-            )
-            (local.set $cPtr (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $cRow)) (i32.shl (local.get $j) (i32.const 2)))))
-            (f32.store (local.get $cPtr) (local.get $t00))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $cRow)))
-            (f32.store (local.get $cPtr) (local.get $t10))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $cRow)))
-            (f32.store (local.get $cPtr) (local.get $t20))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $cRow)))
-            (f32.store (local.get $cPtr) (local.get $t30))
-            (local.set $j (i32.add (local.get $j) (i32.const 1)))
-            (br $jtl)
-          )
-        )
-        (local.set $i (i32.add (local.get $i) (i32.const 4)))
-        (br $i4l)
-      )
-    )
-    ;; Remaining 1..3 rows
-    (block $ird
-      (loop $irl
-        (br_if $ird (i32.ge_u (local.get $i) (local.get $m)))
-        (local.set $a0 (i32.add (local.get $a) (i32.mul (local.get $i) (local.get $kBytes))))
-        (local.set $j (i32.const 0))
-        (block $jrd
-          (loop $jrl
-            (br_if $jrd (i32.ge_u (local.get $j) (local.get $n)))
-            (local.set $b0 (i32.add (local.get $b) (i32.mul (local.get $j) (local.get $kBytes))))
-            (local.set $s00 (f32x4.splat (f32.const 0)))
-            (local.set $p (i32.const 0))
-            (block $prd
-              (loop $prl
-                (br_if $prd (i32.ge_u (local.get $p) (local.get $k4Bytes)))
-                (local.set $s00 (f32x4.add (local.get $s00) (f32x4.mul (v128.load (i32.add (local.get $a0) (local.get $p))) (v128.load (i32.add (local.get $b0) (local.get $p))))))
-                (local.set $p (i32.add (local.get $p) (i32.const 16)))
-                (br $prl)
-              )
-            )
-            (local.set $t00 (f32.add (f32.add (f32x4.extract_lane 0 (local.get $s00)) (f32x4.extract_lane 1 (local.get $s00))) (f32.add (f32x4.extract_lane 2 (local.get $s00)) (f32x4.extract_lane 3 (local.get $s00)))))
-            (block $prtd
-              (loop $prtl
-                (br_if $prtd (i32.ge_u (local.get $p) (local.get $kBytes)))
-                (local.set $t00 (f32.add (local.get $t00) (f32.mul (f32.load (i32.add (local.get $a0) (local.get $p))) (f32.load (i32.add (local.get $b0) (local.get $p))))))
-                (local.set $p (i32.add (local.get $p) (i32.const 4)))
-                (br $prtl)
-              )
-            )
-            (f32.store (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $cRow)) (i32.shl (local.get $j) (i32.const 2)))) (local.get $t00))
-            (local.set $j (i32.add (local.get $j) (i32.const 1)))
-            (br $jrl)
-          )
-        )
-        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-        (br $irl)
-      )
-    )
-  )
-
-  ;; gemm_f64_nn: C[m,n] = A[m,k] @ B[k,n] (4x4 register-blocked f64x2 + exact tails)
-  (func (export "gemm_f64_nn")
-    (param $a i32) (param $b i32) (param $c i32) (param $m i32) (param $k i32) (param $n i32)
-    (local $i i32) (local $j i32) (local $p i32)
-    (local $aRow i32) (local $bRow i32)
-    (local $a0 i32) (local $a1 i32) (local $a2 i32) (local $a3 i32)
-    (local $bPtr i32) (local $cPtr i32)
-    (local $c00 v128) (local $c01 v128) (local $c10 v128) (local $c11 v128)
-    (local $c20 v128) (local $c21 v128) (local $c30 v128) (local $c31 v128)
-    (local $b0 v128) (local $b1 v128) (local $av v128)
-    (local $m4 i32) (local $n4 i32) (local $n2 i32)
-    (local $s0 f64) (local $s1 f64) (local $s2 f64) (local $s3 f64) (local $bv f64)
-
-    (local.set $aRow (i32.shl (local.get $k) (i32.const 3)))
-    (local.set $bRow (i32.shl (local.get $n) (i32.const 3)))
-    (local.set $m4 (i32.and (local.get $m) (i32.const -4)))
-    (local.set $n4 (i32.and (local.get $n) (i32.const -4)))
-    (local.set $n2 (i32.and (local.get $n) (i32.const -2)))
-
-    (local.set $i (i32.const 0))
-    (block $i4d
-      (loop $i4l
-        (br_if $i4d (i32.ge_u (local.get $i) (local.get $m4)))
-        (local.set $a0 (i32.add (local.get $a) (i32.mul (local.get $i) (local.get $aRow))))
-        (local.set $a1 (i32.add (local.get $a0) (local.get $aRow)))
-        (local.set $a2 (i32.add (local.get $a1) (local.get $aRow)))
-        (local.set $a3 (i32.add (local.get $a2) (local.get $aRow)))
-
-        (local.set $j (i32.const 0))
-        (block $j4d
-          (loop $j4l
-            (br_if $j4d (i32.ge_u (local.get $j) (local.get $n4)))
-            (local.set $c00 (f64x2.splat (f64.const 0)))
-            (local.set $c01 (f64x2.splat (f64.const 0)))
-            (local.set $c10 (f64x2.splat (f64.const 0)))
-            (local.set $c11 (f64x2.splat (f64.const 0)))
-            (local.set $c20 (f64x2.splat (f64.const 0)))
-            (local.set $c21 (f64x2.splat (f64.const 0)))
-            (local.set $c30 (f64x2.splat (f64.const 0)))
-            (local.set $c31 (f64x2.splat (f64.const 0)))
-            (local.set $bPtr (i32.add (local.get $b) (i32.shl (local.get $j) (i32.const 3))))
-            (local.set $p (i32.const 0))
-            (block $pd
-              (loop $pl
-                (br_if $pd (i32.ge_u (local.get $p) (local.get $aRow)))
-                (local.set $b0 (v128.load (local.get $bPtr)))
-                (local.set $b1 (v128.load offset=16 (local.get $bPtr)))
-                (local.set $av (v128.load64_splat (i32.add (local.get $a0) (local.get $p))))
-                (local.set $c00 (f64x2.add (local.get $c00) (f64x2.mul (local.get $av) (local.get $b0))))
-                (local.set $c01 (f64x2.add (local.get $c01) (f64x2.mul (local.get $av) (local.get $b1))))
-                (local.set $av (v128.load64_splat (i32.add (local.get $a1) (local.get $p))))
-                (local.set $c10 (f64x2.add (local.get $c10) (f64x2.mul (local.get $av) (local.get $b0))))
-                (local.set $c11 (f64x2.add (local.get $c11) (f64x2.mul (local.get $av) (local.get $b1))))
-                (local.set $av (v128.load64_splat (i32.add (local.get $a2) (local.get $p))))
-                (local.set $c20 (f64x2.add (local.get $c20) (f64x2.mul (local.get $av) (local.get $b0))))
-                (local.set $c21 (f64x2.add (local.get $c21) (f64x2.mul (local.get $av) (local.get $b1))))
-                (local.set $av (v128.load64_splat (i32.add (local.get $a3) (local.get $p))))
-                (local.set $c30 (f64x2.add (local.get $c30) (f64x2.mul (local.get $av) (local.get $b0))))
-                (local.set $c31 (f64x2.add (local.get $c31) (f64x2.mul (local.get $av) (local.get $b1))))
-                (local.set $bPtr (i32.add (local.get $bPtr) (local.get $bRow)))
-                (local.set $p (i32.add (local.get $p) (i32.const 8)))
-                (br $pl)
-              )
-            )
-            (local.set $cPtr (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $bRow)) (i32.shl (local.get $j) (i32.const 3)))))
-            (v128.store (local.get $cPtr) (local.get $c00))
-            (v128.store offset=16 (local.get $cPtr) (local.get $c01))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (v128.store (local.get $cPtr) (local.get $c10))
-            (v128.store offset=16 (local.get $cPtr) (local.get $c11))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (v128.store (local.get $cPtr) (local.get $c20))
-            (v128.store offset=16 (local.get $cPtr) (local.get $c21))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (v128.store (local.get $cPtr) (local.get $c30))
-            (v128.store offset=16 (local.get $cPtr) (local.get $c31))
-            (local.set $j (i32.add (local.get $j) (i32.const 4)))
-            (br $j4l)
-          )
-        )
-        ;; 2-col tail if any
-        (if (i32.lt_u (local.get $j) (local.get $n2))
-          (then
-            (local.set $c00 (f64x2.splat (f64.const 0)))
-            (local.set $c10 (f64x2.splat (f64.const 0)))
-            (local.set $c20 (f64x2.splat (f64.const 0)))
-            (local.set $c30 (f64x2.splat (f64.const 0)))
-            (local.set $bPtr (i32.add (local.get $b) (i32.shl (local.get $j) (i32.const 3))))
-            (local.set $p (i32.const 0))
-            (block $p2d
-              (loop $p2l
-                (br_if $p2d (i32.ge_u (local.get $p) (local.get $aRow)))
-                (local.set $b0 (v128.load (local.get $bPtr)))
-                (local.set $c00 (f64x2.add (local.get $c00) (f64x2.mul (v128.load64_splat (i32.add (local.get $a0) (local.get $p))) (local.get $b0))))
-                (local.set $c10 (f64x2.add (local.get $c10) (f64x2.mul (v128.load64_splat (i32.add (local.get $a1) (local.get $p))) (local.get $b0))))
-                (local.set $c20 (f64x2.add (local.get $c20) (f64x2.mul (v128.load64_splat (i32.add (local.get $a2) (local.get $p))) (local.get $b0))))
-                (local.set $c30 (f64x2.add (local.get $c30) (f64x2.mul (v128.load64_splat (i32.add (local.get $a3) (local.get $p))) (local.get $b0))))
-                (local.set $bPtr (i32.add (local.get $bPtr) (local.get $bRow)))
-                (local.set $p (i32.add (local.get $p) (i32.const 8)))
-                (br $p2l)
-              )
-            )
-            (local.set $cPtr (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $bRow)) (i32.shl (local.get $j) (i32.const 3)))))
-            (v128.store (local.get $cPtr) (local.get $c00))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (v128.store (local.get $cPtr) (local.get $c10))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (v128.store (local.get $cPtr) (local.get $c20))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (v128.store (local.get $cPtr) (local.get $c30))
-            (local.set $j (i32.add (local.get $j) (i32.const 2)))
-          )
-        )
-        ;; 1-col scalar tail
-        (if (i32.lt_u (local.get $j) (local.get $n))
-          (then
-            (local.set $s0 (f64.const 0))
-            (local.set $s1 (f64.const 0))
-            (local.set $s2 (f64.const 0))
-            (local.set $s3 (f64.const 0))
-            (local.set $bPtr (i32.add (local.get $b) (i32.shl (local.get $j) (i32.const 3))))
-            (local.set $p (i32.const 0))
-            (block $p1d
-              (loop $p1l
-                (br_if $p1d (i32.ge_u (local.get $p) (local.get $aRow)))
-                (local.set $bv (f64.load (local.get $bPtr)))
-                (local.set $s0 (f64.add (local.get $s0) (f64.mul (f64.load (i32.add (local.get $a0) (local.get $p))) (local.get $bv))))
-                (local.set $s1 (f64.add (local.get $s1) (f64.mul (f64.load (i32.add (local.get $a1) (local.get $p))) (local.get $bv))))
-                (local.set $s2 (f64.add (local.get $s2) (f64.mul (f64.load (i32.add (local.get $a2) (local.get $p))) (local.get $bv))))
-                (local.set $s3 (f64.add (local.get $s3) (f64.mul (f64.load (i32.add (local.get $a3) (local.get $p))) (local.get $bv))))
-                (local.set $bPtr (i32.add (local.get $bPtr) (local.get $bRow)))
-                (local.set $p (i32.add (local.get $p) (i32.const 8)))
-                (br $p1l)
-              )
-            )
-            (local.set $cPtr (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $bRow)) (i32.shl (local.get $j) (i32.const 3)))))
-            (f64.store (local.get $cPtr) (local.get $s0))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (f64.store (local.get $cPtr) (local.get $s1))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (f64.store (local.get $cPtr) (local.get $s2))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (f64.store (local.get $cPtr) (local.get $s3))
-          )
-        )
-        (local.set $i (i32.add (local.get $i) (i32.const 4)))
-        (br $i4l)
-      )
-    )
-    ;; Remaining 1..3 rows
-    (block $ird
-      (loop $irl
-        (br_if $ird (i32.ge_u (local.get $i) (local.get $m)))
-        (local.set $a0 (i32.add (local.get $a) (i32.mul (local.get $i) (local.get $aRow))))
-        (local.set $j (i32.const 0))
-        (block $jr2d
-          (loop $jr2l
-            (br_if $jr2d (i32.ge_u (local.get $j) (local.get $n2)))
-            (local.set $c00 (f64x2.splat (f64.const 0)))
-            (local.set $bPtr (i32.add (local.get $b) (i32.shl (local.get $j) (i32.const 3))))
-            (local.set $p (i32.const 0))
-            (block $pr2d
-              (loop $pr2l
-                (br_if $pr2d (i32.ge_u (local.get $p) (local.get $aRow)))
-                (local.set $c00 (f64x2.add (local.get $c00) (f64x2.mul (v128.load64_splat (i32.add (local.get $a0) (local.get $p))) (v128.load (local.get $bPtr)))))
-                (local.set $bPtr (i32.add (local.get $bPtr) (local.get $bRow)))
-                (local.set $p (i32.add (local.get $p) (i32.const 8)))
-                (br $pr2l)
-              )
-            )
-            (v128.store (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $bRow)) (i32.shl (local.get $j) (i32.const 3)))) (local.get $c00))
-            (local.set $j (i32.add (local.get $j) (i32.const 2)))
-            (br $jr2l)
-          )
-        )
-        (if (i32.lt_u (local.get $j) (local.get $n))
-          (then
-            (local.set $s0 (f64.const 0))
-            (local.set $bPtr (i32.add (local.get $b) (i32.shl (local.get $j) (i32.const 3))))
-            (local.set $p (i32.const 0))
-            (block $pr1d
-              (loop $pr1l
-                (br_if $pr1d (i32.ge_u (local.get $p) (local.get $aRow)))
-                (local.set $s0 (f64.add (local.get $s0) (f64.mul (f64.load (i32.add (local.get $a0) (local.get $p))) (f64.load (local.get $bPtr)))))
-                (local.set $bPtr (i32.add (local.get $bPtr) (local.get $bRow)))
-                (local.set $p (i32.add (local.get $p) (i32.const 8)))
-                (br $pr1l)
-              )
-            )
-            (f64.store (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $bRow)) (i32.shl (local.get $j) (i32.const 3)))) (local.get $s0))
-          )
-        )
-        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-        (br $irl)
-      )
-    )
-  )
-
-  ;; gemm_f64_nt: C[m,n] = A[m,k] @ B[n,k]^T (2x2 f64x2 blocked + tails)
-  (func (export "gemm_f64_nt")
-    (param $a i32) (param $b i32) (param $c i32) (param $m i32) (param $k i32) (param $n i32)
-    (local $i i32) (local $j i32) (local $p i32)
-    (local $kBytes i32) (local $k2Bytes i32) (local $cRow i32)
-    (local $a0 i32) (local $a1 i32) (local $b0 i32) (local $b1 i32) (local $cPtr i32)
-    (local $va0 v128) (local $va1 v128) (local $vb0 v128) (local $vb1 v128)
-    (local $s00 v128) (local $s01 v128) (local $s10 v128) (local $s11 v128)
-    (local $m2 i32) (local $n2 i32)
-    (local $t00 f64) (local $t01 f64) (local $t10 f64) (local $t11 f64)
-
-    (local.set $kBytes (i32.shl (local.get $k) (i32.const 3)))
-    (local.set $k2Bytes (i32.shl (i32.and (local.get $k) (i32.const -2)) (i32.const 3)))
-    (local.set $cRow (i32.shl (local.get $n) (i32.const 3)))
-    (local.set $m2 (i32.and (local.get $m) (i32.const -2)))
-    (local.set $n2 (i32.and (local.get $n) (i32.const -2)))
-
-    (local.set $i (i32.const 0))
-    (block $i2d
-      (loop $i2l
-        (br_if $i2d (i32.ge_u (local.get $i) (local.get $m2)))
-        (local.set $a0 (i32.add (local.get $a) (i32.mul (local.get $i) (local.get $kBytes))))
-        (local.set $a1 (i32.add (local.get $a0) (local.get $kBytes)))
-        (local.set $j (i32.const 0))
-        (block $j2d
-          (loop $j2l
-            (br_if $j2d (i32.ge_u (local.get $j) (local.get $n2)))
-            (local.set $b0 (i32.add (local.get $b) (i32.mul (local.get $j) (local.get $kBytes))))
-            (local.set $b1 (i32.add (local.get $b0) (local.get $kBytes)))
-            (local.set $s00 (f64x2.splat (f64.const 0)))
-            (local.set $s01 (f64x2.splat (f64.const 0)))
-            (local.set $s10 (f64x2.splat (f64.const 0)))
-            (local.set $s11 (f64x2.splat (f64.const 0)))
-            (local.set $p (i32.const 0))
-            (block $pd
-              (loop $pl
-                (br_if $pd (i32.ge_u (local.get $p) (local.get $k2Bytes)))
-                (local.set $va0 (v128.load (i32.add (local.get $a0) (local.get $p))))
-                (local.set $va1 (v128.load (i32.add (local.get $a1) (local.get $p))))
-                (local.set $vb0 (v128.load (i32.add (local.get $b0) (local.get $p))))
-                (local.set $vb1 (v128.load (i32.add (local.get $b1) (local.get $p))))
-                (local.set $s00 (f64x2.add (local.get $s00) (f64x2.mul (local.get $va0) (local.get $vb0))))
-                (local.set $s01 (f64x2.add (local.get $s01) (f64x2.mul (local.get $va0) (local.get $vb1))))
-                (local.set $s10 (f64x2.add (local.get $s10) (f64x2.mul (local.get $va1) (local.get $vb0))))
-                (local.set $s11 (f64x2.add (local.get $s11) (f64x2.mul (local.get $va1) (local.get $vb1))))
-                (local.set $p (i32.add (local.get $p) (i32.const 16)))
-                (br $pl)
-              )
-            )
-            (local.set $t00 (f64.add (f64x2.extract_lane 0 (local.get $s00)) (f64x2.extract_lane 1 (local.get $s00))))
-            (local.set $t01 (f64.add (f64x2.extract_lane 0 (local.get $s01)) (f64x2.extract_lane 1 (local.get $s01))))
-            (local.set $t10 (f64.add (f64x2.extract_lane 0 (local.get $s10)) (f64x2.extract_lane 1 (local.get $s10))))
-            (local.set $t11 (f64.add (f64x2.extract_lane 0 (local.get $s11)) (f64x2.extract_lane 1 (local.get $s11))))
-            (if (i32.lt_u (local.get $p) (local.get $kBytes))
-              (then
-                (local.set $t00 (f64.add (local.get $t00) (f64.mul (f64.load (i32.add (local.get $a0) (local.get $p))) (f64.load (i32.add (local.get $b0) (local.get $p))))))
-                (local.set $t01 (f64.add (local.get $t01) (f64.mul (f64.load (i32.add (local.get $a0) (local.get $p))) (f64.load (i32.add (local.get $b1) (local.get $p))))))
-                (local.set $t10 (f64.add (local.get $t10) (f64.mul (f64.load (i32.add (local.get $a1) (local.get $p))) (f64.load (i32.add (local.get $b0) (local.get $p))))))
-                (local.set $t11 (f64.add (local.get $t11) (f64.mul (f64.load (i32.add (local.get $a1) (local.get $p))) (f64.load (i32.add (local.get $b1) (local.get $p))))))
-              )
-            )
-            (local.set $cPtr (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $cRow)) (i32.shl (local.get $j) (i32.const 3)))))
-            (f64.store (local.get $cPtr) (local.get $t00))
-            (f64.store offset=8 (local.get $cPtr) (local.get $t01))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $cRow)))
-            (f64.store (local.get $cPtr) (local.get $t10))
-            (f64.store offset=8 (local.get $cPtr) (local.get $t11))
-            (local.set $j (i32.add (local.get $j) (i32.const 2)))
-            (br $j2l)
-          )
-        )
-        (if (i32.lt_u (local.get $j) (local.get $n))
-          (then
-            (local.set $b0 (i32.add (local.get $b) (i32.mul (local.get $j) (local.get $kBytes))))
-            (local.set $s00 (f64x2.splat (f64.const 0)))
-            (local.set $s10 (f64x2.splat (f64.const 0)))
-            (local.set $p (i32.const 0))
-            (block $p1d
-              (loop $p1l
-                (br_if $p1d (i32.ge_u (local.get $p) (local.get $k2Bytes)))
-                (local.set $vb0 (v128.load (i32.add (local.get $b0) (local.get $p))))
-                (local.set $s00 (f64x2.add (local.get $s00) (f64x2.mul (v128.load (i32.add (local.get $a0) (local.get $p))) (local.get $vb0))))
-                (local.set $s10 (f64x2.add (local.get $s10) (f64x2.mul (v128.load (i32.add (local.get $a1) (local.get $p))) (local.get $vb0))))
-                (local.set $p (i32.add (local.get $p) (i32.const 16)))
-                (br $p1l)
-              )
-            )
-            (local.set $t00 (f64.add (f64x2.extract_lane 0 (local.get $s00)) (f64x2.extract_lane 1 (local.get $s00))))
-            (local.set $t10 (f64.add (f64x2.extract_lane 0 (local.get $s10)) (f64x2.extract_lane 1 (local.get $s10))))
-            (if (i32.lt_u (local.get $p) (local.get $kBytes))
-              (then
-                (local.set $t00 (f64.add (local.get $t00) (f64.mul (f64.load (i32.add (local.get $a0) (local.get $p))) (f64.load (i32.add (local.get $b0) (local.get $p))))))
-                (local.set $t10 (f64.add (local.get $t10) (f64.mul (f64.load (i32.add (local.get $a1) (local.get $p))) (f64.load (i32.add (local.get $b0) (local.get $p))))))
-              )
-            )
-            (local.set $cPtr (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $cRow)) (i32.shl (local.get $j) (i32.const 3)))))
-            (f64.store (local.get $cPtr) (local.get $t00))
-            (f64.store (i32.add (local.get $cPtr) (local.get $cRow)) (local.get $t10))
-          )
-        )
-        (local.set $i (i32.add (local.get $i) (i32.const 2)))
-        (br $i2l)
-      )
-    )
-    (if (i32.lt_u (local.get $i) (local.get $m))
-      (then
-        (local.set $a0 (i32.add (local.get $a) (i32.mul (local.get $i) (local.get $kBytes))))
-        (local.set $j (i32.const 0))
-        (block $jrd
-          (loop $jrl
-            (br_if $jrd (i32.ge_u (local.get $j) (local.get $n)))
-            (local.set $b0 (i32.add (local.get $b) (i32.mul (local.get $j) (local.get $kBytes))))
-            (local.set $s00 (f64x2.splat (f64.const 0)))
-            (local.set $p (i32.const 0))
-            (block $prd
-              (loop $prl
-                (br_if $prd (i32.ge_u (local.get $p) (local.get $k2Bytes)))
-                (local.set $s00 (f64x2.add (local.get $s00) (f64x2.mul (v128.load (i32.add (local.get $a0) (local.get $p))) (v128.load (i32.add (local.get $b0) (local.get $p))))))
-                (local.set $p (i32.add (local.get $p) (i32.const 16)))
-                (br $prl)
-              )
-            )
-            (local.set $t00 (f64.add (f64x2.extract_lane 0 (local.get $s00)) (f64x2.extract_lane 1 (local.get $s00))))
-            (if (i32.lt_u (local.get $p) (local.get $kBytes))
-              (then
-                (local.set $t00 (f64.add (local.get $t00) (f64.mul (f64.load (i32.add (local.get $a0) (local.get $p))) (f64.load (i32.add (local.get $b0) (local.get $p))))))
-              )
-            )
-            (f64.store (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $cRow)) (i32.shl (local.get $j) (i32.const 3)))) (local.get $t00))
-            (local.set $j (i32.add (local.get $j) (i32.const 1)))
-            (br $jrl)
-          )
-        )
-      )
-    )
-  )
-
-  ;; gemm_f32_tn: C[m,n] = A[k,m]^T @ B[k,n] (4x8 f32x4 register-blocked)
-  (func (export "gemm_f32_tn")
-    (param $a i32) (param $b i32) (param $c i32) (param $m i32) (param $k i32) (param $n i32)
-    (local $i i32) (local $j i32) (local $p i32)
-    (local $aRow i32) (local $bRow i32)
-    (local $aPtr i32) (local $bPtr i32) (local $cPtr i32)
-    (local $b0 v128) (local $b1 v128) (local $av v128)
-    (local $c00 v128) (local $c01 v128) (local $c10 v128) (local $c11 v128)
-    (local $c20 v128) (local $c21 v128) (local $c30 v128) (local $c31 v128)
-    (local $m4 i32) (local $n8 i32) (local $n4 i32)
-    (local $s0 f32) (local $s1 f32) (local $s2 f32) (local $s3 f32) (local $bv f32)
-
-    (local.set $aRow (i32.shl (local.get $m) (i32.const 2)))
-    (local.set $bRow (i32.shl (local.get $n) (i32.const 2)))
-    (local.set $m4 (i32.and (local.get $m) (i32.const -4)))
-    (local.set $n8 (i32.and (local.get $n) (i32.const -8)))
-    (local.set $n4 (i32.and (local.get $n) (i32.const -4)))
-
-    (local.set $i (i32.const 0))
-    (block $i4d
-      (loop $i4l
-        (br_if $i4d (i32.ge_u (local.get $i) (local.get $m4)))
-        (local.set $j (i32.const 0))
-        (block $j8d
-          (loop $j8l
-            (br_if $j8d (i32.ge_u (local.get $j) (local.get $n8)))
-            (local.set $c00 (f32x4.splat (f32.const 0)))
-            (local.set $c01 (f32x4.splat (f32.const 0)))
-            (local.set $c10 (f32x4.splat (f32.const 0)))
-            (local.set $c11 (f32x4.splat (f32.const 0)))
-            (local.set $c20 (f32x4.splat (f32.const 0)))
-            (local.set $c21 (f32x4.splat (f32.const 0)))
-            (local.set $c30 (f32x4.splat (f32.const 0)))
-            (local.set $c31 (f32x4.splat (f32.const 0)))
-            (local.set $aPtr (i32.add (local.get $a) (i32.shl (local.get $i) (i32.const 2))))
-            (local.set $bPtr (i32.add (local.get $b) (i32.shl (local.get $j) (i32.const 2))))
-            (local.set $p (i32.const 0))
-            (block $pd
-              (loop $pl
-                (br_if $pd (i32.ge_u (local.get $p) (local.get $k)))
-                (local.set $b0 (v128.load (local.get $bPtr)))
-                (local.set $b1 (v128.load offset=16 (local.get $bPtr)))
-                (local.set $av (v128.load32_splat (local.get $aPtr)))
-                (local.set $c00 (f32x4.add (local.get $c00) (f32x4.mul (local.get $av) (local.get $b0))))
-                (local.set $c01 (f32x4.add (local.get $c01) (f32x4.mul (local.get $av) (local.get $b1))))
-                (local.set $av (v128.load32_splat offset=4 (local.get $aPtr)))
-                (local.set $c10 (f32x4.add (local.get $c10) (f32x4.mul (local.get $av) (local.get $b0))))
-                (local.set $c11 (f32x4.add (local.get $c11) (f32x4.mul (local.get $av) (local.get $b1))))
-                (local.set $av (v128.load32_splat offset=8 (local.get $aPtr)))
-                (local.set $c20 (f32x4.add (local.get $c20) (f32x4.mul (local.get $av) (local.get $b0))))
-                (local.set $c21 (f32x4.add (local.get $c21) (f32x4.mul (local.get $av) (local.get $b1))))
-                (local.set $av (v128.load32_splat offset=12 (local.get $aPtr)))
-                (local.set $c30 (f32x4.add (local.get $c30) (f32x4.mul (local.get $av) (local.get $b0))))
-                (local.set $c31 (f32x4.add (local.get $c31) (f32x4.mul (local.get $av) (local.get $b1))))
-                (local.set $aPtr (i32.add (local.get $aPtr) (local.get $aRow)))
-                (local.set $bPtr (i32.add (local.get $bPtr) (local.get $bRow)))
-                (local.set $p (i32.add (local.get $p) (i32.const 1)))
-                (br $pl)
-              )
-            )
-            (local.set $cPtr (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $bRow)) (i32.shl (local.get $j) (i32.const 2)))))
-            (v128.store (local.get $cPtr) (local.get $c00))
-            (v128.store offset=16 (local.get $cPtr) (local.get $c01))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (v128.store (local.get $cPtr) (local.get $c10))
-            (v128.store offset=16 (local.get $cPtr) (local.get $c11))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (v128.store (local.get $cPtr) (local.get $c20))
-            (v128.store offset=16 (local.get $cPtr) (local.get $c21))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (v128.store (local.get $cPtr) (local.get $c30))
-            (v128.store offset=16 (local.get $cPtr) (local.get $c31))
-            (local.set $j (i32.add (local.get $j) (i32.const 8)))
-            (br $j8l)
-          )
-        )
-        (if (i32.lt_u (local.get $j) (local.get $n4))
-          (then
-            (local.set $c00 (f32x4.splat (f32.const 0)))
-            (local.set $c10 (f32x4.splat (f32.const 0)))
-            (local.set $c20 (f32x4.splat (f32.const 0)))
-            (local.set $c30 (f32x4.splat (f32.const 0)))
-            (local.set $aPtr (i32.add (local.get $a) (i32.shl (local.get $i) (i32.const 2))))
-            (local.set $bPtr (i32.add (local.get $b) (i32.shl (local.get $j) (i32.const 2))))
-            (local.set $p (i32.const 0))
-            (block $p4d
-              (loop $p4l
-                (br_if $p4d (i32.ge_u (local.get $p) (local.get $k)))
-                (local.set $b0 (v128.load (local.get $bPtr)))
-                (local.set $c00 (f32x4.add (local.get $c00) (f32x4.mul (v128.load32_splat (local.get $aPtr)) (local.get $b0))))
-                (local.set $c10 (f32x4.add (local.get $c10) (f32x4.mul (v128.load32_splat offset=4 (local.get $aPtr)) (local.get $b0))))
-                (local.set $c20 (f32x4.add (local.get $c20) (f32x4.mul (v128.load32_splat offset=8 (local.get $aPtr)) (local.get $b0))))
-                (local.set $c30 (f32x4.add (local.get $c30) (f32x4.mul (v128.load32_splat offset=12 (local.get $aPtr)) (local.get $b0))))
-                (local.set $aPtr (i32.add (local.get $aPtr) (local.get $aRow)))
-                (local.set $bPtr (i32.add (local.get $bPtr) (local.get $bRow)))
-                (local.set $p (i32.add (local.get $p) (i32.const 1)))
-                (br $p4l)
-              )
-            )
-            (local.set $cPtr (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $bRow)) (i32.shl (local.get $j) (i32.const 2)))))
-            (v128.store (local.get $cPtr) (local.get $c00))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (v128.store (local.get $cPtr) (local.get $c10))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (v128.store (local.get $cPtr) (local.get $c20))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (v128.store (local.get $cPtr) (local.get $c30))
-            (local.set $j (i32.add (local.get $j) (i32.const 4)))
-          )
-        )
-        (block $j1d
-          (loop $j1l
-            (br_if $j1d (i32.ge_u (local.get $j) (local.get $n)))
-            (local.set $s0 (f32.const 0))
-            (local.set $s1 (f32.const 0))
-            (local.set $s2 (f32.const 0))
-            (local.set $s3 (f32.const 0))
-            (local.set $aPtr (i32.add (local.get $a) (i32.shl (local.get $i) (i32.const 2))))
-            (local.set $bPtr (i32.add (local.get $b) (i32.shl (local.get $j) (i32.const 2))))
-            (local.set $p (i32.const 0))
-            (block $p1d
-              (loop $p1l
-                (br_if $p1d (i32.ge_u (local.get $p) (local.get $k)))
-                (local.set $bv (f32.load (local.get $bPtr)))
-                (local.set $s0 (f32.add (local.get $s0) (f32.mul (f32.load (local.get $aPtr)) (local.get $bv))))
-                (local.set $s1 (f32.add (local.get $s1) (f32.mul (f32.load offset=4 (local.get $aPtr)) (local.get $bv))))
-                (local.set $s2 (f32.add (local.get $s2) (f32.mul (f32.load offset=8 (local.get $aPtr)) (local.get $bv))))
-                (local.set $s3 (f32.add (local.get $s3) (f32.mul (f32.load offset=12 (local.get $aPtr)) (local.get $bv))))
-                (local.set $aPtr (i32.add (local.get $aPtr) (local.get $aRow)))
-                (local.set $bPtr (i32.add (local.get $bPtr) (local.get $bRow)))
-                (local.set $p (i32.add (local.get $p) (i32.const 1)))
-                (br $p1l)
-              )
-            )
-            (local.set $cPtr (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $bRow)) (i32.shl (local.get $j) (i32.const 2)))))
-            (f32.store (local.get $cPtr) (local.get $s0))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (f32.store (local.get $cPtr) (local.get $s1))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (f32.store (local.get $cPtr) (local.get $s2))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (f32.store (local.get $cPtr) (local.get $s3))
-            (local.set $j (i32.add (local.get $j) (i32.const 1)))
-            (br $j1l)
-          )
-        )
-        (local.set $i (i32.add (local.get $i) (i32.const 4)))
-        (br $i4l)
-      )
-    )
-    (block $ird
-      (loop $irl
-        (br_if $ird (i32.ge_u (local.get $i) (local.get $m)))
-        (local.set $j (i32.const 0))
-        (block $jr4d
-          (loop $jr4l
-            (br_if $jr4d (i32.ge_u (local.get $j) (local.get $n4)))
-            (local.set $c00 (f32x4.splat (f32.const 0)))
-            (local.set $aPtr (i32.add (local.get $a) (i32.shl (local.get $i) (i32.const 2))))
-            (local.set $bPtr (i32.add (local.get $b) (i32.shl (local.get $j) (i32.const 2))))
-            (local.set $p (i32.const 0))
-            (block $pr4d
-              (loop $pr4l
-                (br_if $pr4d (i32.ge_u (local.get $p) (local.get $k)))
-                (local.set $c00 (f32x4.add (local.get $c00) (f32x4.mul (v128.load32_splat (local.get $aPtr)) (v128.load (local.get $bPtr)))))
-                (local.set $aPtr (i32.add (local.get $aPtr) (local.get $aRow)))
-                (local.set $bPtr (i32.add (local.get $bPtr) (local.get $bRow)))
-                (local.set $p (i32.add (local.get $p) (i32.const 1)))
-                (br $pr4l)
-              )
-            )
-            (v128.store (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $bRow)) (i32.shl (local.get $j) (i32.const 2)))) (local.get $c00))
-            (local.set $j (i32.add (local.get $j) (i32.const 4)))
-            (br $jr4l)
-          )
-        )
-        (block $jr1d
-          (loop $jr1l
-            (br_if $jr1d (i32.ge_u (local.get $j) (local.get $n)))
-            (local.set $s0 (f32.const 0))
-            (local.set $aPtr (i32.add (local.get $a) (i32.shl (local.get $i) (i32.const 2))))
-            (local.set $bPtr (i32.add (local.get $b) (i32.shl (local.get $j) (i32.const 2))))
-            (local.set $p (i32.const 0))
-            (block $pr1d
-              (loop $pr1l
-                (br_if $pr1d (i32.ge_u (local.get $p) (local.get $k)))
-                (local.set $s0 (f32.add (local.get $s0) (f32.mul (f32.load (local.get $aPtr)) (f32.load (local.get $bPtr)))))
-                (local.set $aPtr (i32.add (local.get $aPtr) (local.get $aRow)))
-                (local.set $bPtr (i32.add (local.get $bPtr) (local.get $bRow)))
-                (local.set $p (i32.add (local.get $p) (i32.const 1)))
-                (br $pr1l)
-              )
-            )
-            (f32.store (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $bRow)) (i32.shl (local.get $j) (i32.const 2)))) (local.get $s0))
-            (local.set $j (i32.add (local.get $j) (i32.const 1)))
-            (br $jr1l)
-          )
-        )
-        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-        (br $irl)
-      )
-    )
-  )
-
-  ;; gemm_f64_tn: C[m,n] = A[k,m]^T @ B[k,n] (4x4 f64x2 register-blocked)
-  (func (export "gemm_f64_tn")
-    (param $a i32) (param $b i32) (param $c i32) (param $m i32) (param $k i32) (param $n i32)
-    (local $i i32) (local $j i32) (local $p i32)
-    (local $aRow i32) (local $bRow i32)
-    (local $aPtr i32) (local $bPtr i32) (local $cPtr i32)
-    (local $b0 v128) (local $b1 v128) (local $av v128)
-    (local $c00 v128) (local $c01 v128) (local $c10 v128) (local $c11 v128)
-    (local $c20 v128) (local $c21 v128) (local $c30 v128) (local $c31 v128)
-    (local $m4 i32) (local $n4 i32) (local $n2 i32)
-    (local $s0 f64) (local $s1 f64) (local $s2 f64) (local $s3 f64) (local $bv f64)
-
-    (local.set $aRow (i32.shl (local.get $m) (i32.const 3)))
-    (local.set $bRow (i32.shl (local.get $n) (i32.const 3)))
-    (local.set $m4 (i32.and (local.get $m) (i32.const -4)))
-    (local.set $n4 (i32.and (local.get $n) (i32.const -4)))
-    (local.set $n2 (i32.and (local.get $n) (i32.const -2)))
-
-    (local.set $i (i32.const 0))
-    (block $i4d
-      (loop $i4l
-        (br_if $i4d (i32.ge_u (local.get $i) (local.get $m4)))
-        (local.set $j (i32.const 0))
-        (block $j4d
-          (loop $j4l
-            (br_if $j4d (i32.ge_u (local.get $j) (local.get $n4)))
-            (local.set $c00 (f64x2.splat (f64.const 0)))
-            (local.set $c01 (f64x2.splat (f64.const 0)))
-            (local.set $c10 (f64x2.splat (f64.const 0)))
-            (local.set $c11 (f64x2.splat (f64.const 0)))
-            (local.set $c20 (f64x2.splat (f64.const 0)))
-            (local.set $c21 (f64x2.splat (f64.const 0)))
-            (local.set $c30 (f64x2.splat (f64.const 0)))
-            (local.set $c31 (f64x2.splat (f64.const 0)))
-            (local.set $aPtr (i32.add (local.get $a) (i32.shl (local.get $i) (i32.const 3))))
-            (local.set $bPtr (i32.add (local.get $b) (i32.shl (local.get $j) (i32.const 3))))
-            (local.set $p (i32.const 0))
-            (block $pd
-              (loop $pl
-                (br_if $pd (i32.ge_u (local.get $p) (local.get $k)))
-                (local.set $b0 (v128.load (local.get $bPtr)))
-                (local.set $b1 (v128.load offset=16 (local.get $bPtr)))
-                (local.set $av (v128.load64_splat (local.get $aPtr)))
-                (local.set $c00 (f64x2.add (local.get $c00) (f64x2.mul (local.get $av) (local.get $b0))))
-                (local.set $c01 (f64x2.add (local.get $c01) (f64x2.mul (local.get $av) (local.get $b1))))
-                (local.set $av (v128.load64_splat offset=8 (local.get $aPtr)))
-                (local.set $c10 (f64x2.add (local.get $c10) (f64x2.mul (local.get $av) (local.get $b0))))
-                (local.set $c11 (f64x2.add (local.get $c11) (f64x2.mul (local.get $av) (local.get $b1))))
-                (local.set $av (v128.load64_splat offset=16 (local.get $aPtr)))
-                (local.set $c20 (f64x2.add (local.get $c20) (f64x2.mul (local.get $av) (local.get $b0))))
-                (local.set $c21 (f64x2.add (local.get $c21) (f64x2.mul (local.get $av) (local.get $b1))))
-                (local.set $av (v128.load64_splat offset=24 (local.get $aPtr)))
-                (local.set $c30 (f64x2.add (local.get $c30) (f64x2.mul (local.get $av) (local.get $b0))))
-                (local.set $c31 (f64x2.add (local.get $c31) (f64x2.mul (local.get $av) (local.get $b1))))
-                (local.set $aPtr (i32.add (local.get $aPtr) (local.get $aRow)))
-                (local.set $bPtr (i32.add (local.get $bPtr) (local.get $bRow)))
-                (local.set $p (i32.add (local.get $p) (i32.const 1)))
-                (br $pl)
-              )
-            )
-            (local.set $cPtr (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $bRow)) (i32.shl (local.get $j) (i32.const 3)))))
-            (v128.store (local.get $cPtr) (local.get $c00))
-            (v128.store offset=16 (local.get $cPtr) (local.get $c01))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (v128.store (local.get $cPtr) (local.get $c10))
-            (v128.store offset=16 (local.get $cPtr) (local.get $c11))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (v128.store (local.get $cPtr) (local.get $c20))
-            (v128.store offset=16 (local.get $cPtr) (local.get $c21))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (v128.store (local.get $cPtr) (local.get $c30))
-            (v128.store offset=16 (local.get $cPtr) (local.get $c31))
-            (local.set $j (i32.add (local.get $j) (i32.const 4)))
-            (br $j4l)
-          )
-        )
-        (if (i32.lt_u (local.get $j) (local.get $n2))
-          (then
-            (local.set $c00 (f64x2.splat (f64.const 0)))
-            (local.set $c10 (f64x2.splat (f64.const 0)))
-            (local.set $c20 (f64x2.splat (f64.const 0)))
-            (local.set $c30 (f64x2.splat (f64.const 0)))
-            (local.set $aPtr (i32.add (local.get $a) (i32.shl (local.get $i) (i32.const 3))))
-            (local.set $bPtr (i32.add (local.get $b) (i32.shl (local.get $j) (i32.const 3))))
-            (local.set $p (i32.const 0))
-            (block $p2d
-              (loop $p2l
-                (br_if $p2d (i32.ge_u (local.get $p) (local.get $k)))
-                (local.set $b0 (v128.load (local.get $bPtr)))
-                (local.set $c00 (f64x2.add (local.get $c00) (f64x2.mul (v128.load64_splat (local.get $aPtr)) (local.get $b0))))
-                (local.set $c10 (f64x2.add (local.get $c10) (f64x2.mul (v128.load64_splat offset=8 (local.get $aPtr)) (local.get $b0))))
-                (local.set $c20 (f64x2.add (local.get $c20) (f64x2.mul (v128.load64_splat offset=16 (local.get $aPtr)) (local.get $b0))))
-                (local.set $c30 (f64x2.add (local.get $c30) (f64x2.mul (v128.load64_splat offset=24 (local.get $aPtr)) (local.get $b0))))
-                (local.set $aPtr (i32.add (local.get $aPtr) (local.get $aRow)))
-                (local.set $bPtr (i32.add (local.get $bPtr) (local.get $bRow)))
-                (local.set $p (i32.add (local.get $p) (i32.const 1)))
-                (br $p2l)
-              )
-            )
-            (local.set $cPtr (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $bRow)) (i32.shl (local.get $j) (i32.const 3)))))
-            (v128.store (local.get $cPtr) (local.get $c00))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (v128.store (local.get $cPtr) (local.get $c10))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (v128.store (local.get $cPtr) (local.get $c20))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (v128.store (local.get $cPtr) (local.get $c30))
-            (local.set $j (i32.add (local.get $j) (i32.const 2)))
-          )
-        )
-        (if (i32.lt_u (local.get $j) (local.get $n))
-          (then
-            (local.set $s0 (f64.const 0))
-            (local.set $s1 (f64.const 0))
-            (local.set $s2 (f64.const 0))
-            (local.set $s3 (f64.const 0))
-            (local.set $aPtr (i32.add (local.get $a) (i32.shl (local.get $i) (i32.const 3))))
-            (local.set $bPtr (i32.add (local.get $b) (i32.shl (local.get $j) (i32.const 3))))
-            (local.set $p (i32.const 0))
-            (block $p1d
-              (loop $p1l
-                (br_if $p1d (i32.ge_u (local.get $p) (local.get $k)))
-                (local.set $bv (f64.load (local.get $bPtr)))
-                (local.set $s0 (f64.add (local.get $s0) (f64.mul (f64.load (local.get $aPtr)) (local.get $bv))))
-                (local.set $s1 (f64.add (local.get $s1) (f64.mul (f64.load offset=8 (local.get $aPtr)) (local.get $bv))))
-                (local.set $s2 (f64.add (local.get $s2) (f64.mul (f64.load offset=16 (local.get $aPtr)) (local.get $bv))))
-                (local.set $s3 (f64.add (local.get $s3) (f64.mul (f64.load offset=24 (local.get $aPtr)) (local.get $bv))))
-                (local.set $aPtr (i32.add (local.get $aPtr) (local.get $aRow)))
-                (local.set $bPtr (i32.add (local.get $bPtr) (local.get $bRow)))
-                (local.set $p (i32.add (local.get $p) (i32.const 1)))
-                (br $p1l)
-              )
-            )
-            (local.set $cPtr (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $bRow)) (i32.shl (local.get $j) (i32.const 3)))))
-            (f64.store (local.get $cPtr) (local.get $s0))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (f64.store (local.get $cPtr) (local.get $s1))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (f64.store (local.get $cPtr) (local.get $s2))
-            (local.set $cPtr (i32.add (local.get $cPtr) (local.get $bRow)))
-            (f64.store (local.get $cPtr) (local.get $s3))
-          )
-        )
-        (local.set $i (i32.add (local.get $i) (i32.const 4)))
-        (br $i4l)
-      )
-    )
-    (block $ird
-      (loop $irl
-        (br_if $ird (i32.ge_u (local.get $i) (local.get $m)))
-        (local.set $j (i32.const 0))
-        (block $jr2d
-          (loop $jr2l
-            (br_if $jr2d (i32.ge_u (local.get $j) (local.get $n2)))
-            (local.set $c00 (f64x2.splat (f64.const 0)))
-            (local.set $aPtr (i32.add (local.get $a) (i32.shl (local.get $i) (i32.const 3))))
-            (local.set $bPtr (i32.add (local.get $b) (i32.shl (local.get $j) (i32.const 3))))
-            (local.set $p (i32.const 0))
-            (block $pr2d
-              (loop $pr2l
-                (br_if $pr2d (i32.ge_u (local.get $p) (local.get $k)))
-                (local.set $c00 (f64x2.add (local.get $c00) (f64x2.mul (v128.load64_splat (local.get $aPtr)) (v128.load (local.get $bPtr)))))
-                (local.set $aPtr (i32.add (local.get $aPtr) (local.get $aRow)))
-                (local.set $bPtr (i32.add (local.get $bPtr) (local.get $bRow)))
-                (local.set $p (i32.add (local.get $p) (i32.const 1)))
-                (br $pr2l)
-              )
-            )
-            (v128.store (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $bRow)) (i32.shl (local.get $j) (i32.const 3)))) (local.get $c00))
-            (local.set $j (i32.add (local.get $j) (i32.const 2)))
-            (br $jr2l)
-          )
-        )
-        (if (i32.lt_u (local.get $j) (local.get $n))
-          (then
-            (local.set $s0 (f64.const 0))
-            (local.set $aPtr (i32.add (local.get $a) (i32.shl (local.get $i) (i32.const 3))))
-            (local.set $bPtr (i32.add (local.get $b) (i32.shl (local.get $j) (i32.const 3))))
-            (local.set $p (i32.const 0))
-            (block $pr1d
-              (loop $pr1l
-                (br_if $pr1d (i32.ge_u (local.get $p) (local.get $k)))
-                (local.set $s0 (f64.add (local.get $s0) (f64.mul (f64.load (local.get $aPtr)) (f64.load (local.get $bPtr)))))
-                (local.set $aPtr (i32.add (local.get $aPtr) (local.get $aRow)))
-                (local.set $bPtr (i32.add (local.get $bPtr) (local.get $bRow)))
-                (local.set $p (i32.add (local.get $p) (i32.const 1)))
-                (br $pr1l)
-              )
-            )
-            (f64.store (i32.add (local.get $c) (i32.add (i32.mul (local.get $i) (local.get $bRow)) (i32.shl (local.get $j) (i32.const 3)))) (local.get $s0))
-          )
-        )
-        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-        (br $irl)
-      )
-    )
-  )
+  ${gemmRows("f32")}
+  ${gemmByTranspose("f32", 4)}
+  ${gemmRows("f64")}
+  ${gemmByTranspose("f64", 2)}
 
   ;; ════════════════════════════════════════════════════════════════════════
   ;; 2. LINEAR ALGEBRA KERNELS (LU, LU-Solve, Cholesky, Tridiagonalization)

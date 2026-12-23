@@ -26,19 +26,28 @@ const MAX_MEMORY_BYTES = MAX_PAGES * PAGE_BYTES;
 const LOG10_2_HI = 0.301025390625;
 const LOG10_2_LO = 4.6050389811980175e-6;
 
-type GemmFn = (a: number, b: number, c: number, m: number, k: number, n: number) => void;
+type GemmFn = (
+  a: number,
+  b: number,
+  c: number,
+  m: number,
+  k: number,
+  n: number,
+  aRow: number,
+  aCol: number,
+  pack: number
+) => void;
+type GemmByTransposeFn = (a: number, b: number, c: number, m: number, k: number, n: number) => void;
 type BinFn = (a: number, b: number, out: number, n: number) => void;
 type UnFn = (a: number, out: number, n: number) => void;
 type RedFn = (a: number, n: number) => number;
 
 interface SimdExports {
   memory: WebAssembly.Memory;
-  gemm_f32_nn: GemmFn;
-  gemm_f32_nt: GemmFn;
-  gemm_f32_tn: GemmFn;
-  gemm_f64_nn: GemmFn;
-  gemm_f64_nt: GemmFn;
-  gemm_f64_tn: GemmFn;
+  gemm_f32: GemmFn;
+  gemm_f32_nt: GemmByTransposeFn;
+  gemm_f64: GemmFn;
+  gemm_f64_nt: GemmByTransposeFn;
   lu_factor_f64: (a: number, piv: number, n: number) => number;
   lu_solve_f64: (lu: number, piv: number, b: number, x: number, n: number, nrhs: number) => void;
   cholesky_f64: (a: number, l: number, n: number) => number;
@@ -172,12 +181,10 @@ function buildState(instance: WebAssembly.Instance): SimdState {
   const buffer = memory.buffer;
   const exports: SimdExports = {
     memory,
-    gemm_f32_nn: raw["gemm_f32_nn"] as GemmFn,
-    gemm_f32_nt: raw["gemm_f32_nt"] as GemmFn,
-    gemm_f32_tn: raw["gemm_f32_tn"] as GemmFn,
-    gemm_f64_nn: raw["gemm_f64_nn"] as GemmFn,
-    gemm_f64_nt: raw["gemm_f64_nt"] as GemmFn,
-    gemm_f64_tn: raw["gemm_f64_tn"] as GemmFn,
+    gemm_f32: raw["gemm_f32"] as GemmFn,
+    gemm_f32_nt: raw["gemm_f32_nt"] as GemmByTransposeFn,
+    gemm_f64: raw["gemm_f64"] as GemmFn,
+    gemm_f64_nt: raw["gemm_f64_nt"] as GemmByTransposeFn,
     lu_factor_f64: raw["lu_factor_f64"] as SimdExports["lu_factor_f64"],
     lu_solve_f64: raw["lu_solve_f64"] as SimdExports["lu_solve_f64"],
     cholesky_f64: raw["cholesky_f64"] as SimdExports["cholesky_f64"],
@@ -339,36 +346,19 @@ export function withCpuSimdDisabled<T>(fn: () => T): T {
   }
 }
 
-function copyF32In(
-  dst: Float32Array,
+/** Copy `len` elements of a float array of either type. */
+function copyIn(
+  dst: FloatArray,
   dstOff: number,
-  src: Float32Array,
+  src: FloatArray,
   srcOff: number,
   len: number
 ): void {
-  if (srcOff === 0 && src.length === len) {
-    dst.set(src, dstOff);
-  } else {
-    dst.set(src.subarray(srcOff, srcOff + len), dstOff);
-  }
-}
-
-function copyF64In(
-  dst: Float64Array,
-  dstOff: number,
-  src: Float64Array,
-  srcOff: number,
-  len: number
-): void {
-  if (srcOff === 0 && src.length === len) {
-    dst.set(src, dstOff);
-  } else {
-    dst.set(src.subarray(srcOff, srcOff + len), dstOff);
-  }
+  dst.set(srcOff === 0 && src.length === len ? src : src.subarray(srcOff, srcOff + len), dstOff);
 }
 
 /**
- * Whether a product overflowed: the result C holds a NaN or infinity although A and B are finite.
+ * Whether A and B are finite, so that a NaN or infinity in their product C comes from an overflow.
  *
  * The float32 kernels accumulate in float32 and the float64 `NT` kernel adds its terms in lane
  * order, so either can overflow where the TypeScript kernels, which accumulate in float64 in
@@ -377,16 +367,235 @@ function copyF64In(
  * and a product with NaN or infinite inputs keeps its SIMD result, because the TypeScript path
  * would be many times slower and could not make it finite.
  */
-function productOverflowed(
-  allFinite: RedFn,
-  aPtr: number,
+function inputsAreFinite(
+  s: SimdState,
+  a: FloatArray,
+  aOff: number,
+  aLen: number,
+  aBlock: number,
+  bPtr: number,
+  bLen: number
+): boolean {
+  let finite = allFinite(s, a, bPtr, bLen);
+  for (let at = 0; finite && at < aLen; at += aBlock) {
+    const len = Math.min(aBlock, aLen - at);
+    // Only the last block of a large A is still in WASM memory.
+    if (aLen > aBlock) copyIn(viewFor(s, a), 0, a, aOff + at, len);
+    finite = allFinite(s, a, 0, len);
+  }
+  return finite;
+}
+
+/** Whether `len` elements at `ptr`, of the same type as `like`, are finite. */
+function allFinite(s: SimdState, like: FloatArray, ptr: number, len: number): boolean {
+  return like instanceof Float64Array
+    ? s.exports.all_finite_f64(ptr, len) !== 0
+    : s.exports.all_finite_f32(ptr, len) !== 0;
+}
+
+/** The WASM memory as elements of the same type as `like`. */
+function viewFor(s: SimdState, like: FloatArray): FloatArray {
+  return like instanceof Float64Array ? s.f64 : s.f32;
+}
+
+/** Which operand of a product is stored transposed: none, the right one or the left one. */
+export type GemmLayout = "NN" | "NT" | "TN";
+
+type FloatArray = Float32Array | Float64Array;
+
+/** Bytes after a product that its kernel may overwrite, because it always stores whole vectors. */
+const GEMM_SLACK = 32;
+
+/** Bytes of A that a product by a transposed B copies at once, so that A stays in the caches. */
+const A_BLOCK_BYTES = 2 ** 20;
+
+/**
+ * Scratch bytes for a packed strip of B, or 0 when the product should run without packing.
+ * Packing pays off once B is larger than the caches near the core and its rows are long enough
+ * that the strips are far apart in memory.
+ */
+function packBytes(m: number, k: number, rowBytes: number): number {
+  return m >= 16 && rowBytes >= 1024 && k * rowBytes >= 2 ** 19 ? k * 32 : 0;
+}
+
+/**
+ * Whether no product can overflow: k * max|A| * max|B| is far below the float32 maximum. Reading
+ * the inputs is only worth it when they are much smaller than the result.
+ */
+function inputsAreSmall(
+  s: SimdState,
   aLen: number,
   bPtr: number,
   bLen: number,
-  cPtr: number,
-  cLen: number
+  k: number
 ): boolean {
-  return allFinite(cPtr, cLen) === 0 && allFinite(aPtr, aLen) !== 0 && allFinite(bPtr, bLen) !== 0;
+  const { max_f32, min_f32 } = s.exports;
+  const a = Math.max(max_f32(0, aLen), -min_f32(0, aLen));
+  const b = Math.max(max_f32(bPtr, bLen), -min_f32(bPtr, bLen));
+  return k * a * b < 1e38;
+}
+
+/**
+ * Compute one product, or several of the same shape, of contiguous matrices with WASM SIMD.
+ * Product `i` reads A at `aOffsets[i]` and B at `bOffsets[i]`, and the results are stored one
+ * after another from `oOff` on. All three arrays have the same type.
+ *
+ * Returns `false`, without writing to `out`, when the accelerator is unavailable, when the
+ * matrices are spread out over their arrays, or when a product overflowed that the TypeScript
+ * kernels may still compute. For a batch, any NaN or infinity in the results counts as that.
+ */
+export function simdGemm(
+  layout: GemmLayout,
+  a: FloatArray,
+  aOffsets: readonly number[],
+  b: FloatArray,
+  bOffsets: readonly number[],
+  out: FloatArray,
+  oOff: number,
+  m: number,
+  k: number,
+  n: number
+): boolean {
+  const s = getState();
+  if (s === null) return false;
+  const count = aOffsets.length;
+  const wide = a instanceof Float64Array;
+  const bytes = wide ? 8 : 4;
+  let aMin = aOffsets[0] as number;
+  let bMin = bOffsets[0] as number;
+  let aMax = aMin;
+  let bMax = bMin;
+  for (let i = 1; i < count; i++) {
+    const aOff = aOffsets[i] as number;
+    const bOff = bOffsets[i] as number;
+    if (aOff < aMin) aMin = aOff;
+    else if (aOff > aMax) aMax = aOff;
+    if (bOff < bMin) bMin = bOff;
+    else if (bOff > bMax) bMax = bOff;
+  }
+  const aLen = aMax - aMin + m * k;
+  const bLen = bMax - bMin + k * n;
+  const cLen = count * m * n;
+  if (aLen > count * m * k || bLen > count * k * n) return false;
+  // Rows of A in WASM memory at a time: whole blocks of the kernel, or all of them
+  const fitting = Math.max(4, Math.floor(A_BLOCK_BYTES / (k * bytes)) & -4);
+  const rows = layout === "NT" && count === 1 && fitting < m ? fitting : m;
+  const aBlock = rows < m ? rows * k : aLen;
+  const bPtr = align16(aBlock * bytes);
+  const cPtr = align16(bPtr + bLen * bytes);
+  const packPtr = align16(cPtr + cLen * bytes + GEMM_SLACK);
+  const packed = layout === "NT" ? 0 : packBytes(m, k, n * bytes);
+  if (!ensureBytes(s, packPtr + packed)) return false;
+  const view = viewFor(s, a);
+  copyIn(view, 0, a, aMin, aBlock);
+  copyIn(view, bPtr / bytes, b, bMin, bLen);
+  const { gemm_f32, gemm_f32_nt, gemm_f64, gemm_f64_nt } = s.exports;
+  const aRow = layout === "NN" ? k * bytes : bytes;
+  const aCol = layout === "NN" ? bytes : m * bytes;
+  const pack = packed > 0 ? packPtr : 0;
+  for (let i = 0; i < count; i++) {
+    const aAt = ((aOffsets[i] as number) - aMin) * bytes;
+    const bAt = bPtr + ((bOffsets[i] as number) - bMin) * bytes;
+    const cAt = cPtr + i * m * n * bytes;
+    // One call site for each kernel: engines only make calls with a fixed target fast.
+    if (layout === "NT") {
+      for (let row = 0; row < m; row += rows) {
+        const height = Math.min(rows, m - row);
+        if (row > 0) copyIn(view, 0, a, aMin + row * k, height * k);
+        if (wide) gemm_f64_nt(aAt, bAt, cAt + row * n * bytes, height, k, n);
+        else gemm_f32_nt(aAt, bAt, cAt + row * n * bytes, height, k, n);
+      }
+    } else if (wide) gemm_f64(aAt, bAt, cAt, m, k, n, aRow, aCol, pack);
+    else gemm_f32(aAt, bAt, cAt, m, k, n, aRow, aCol, pack);
+  }
+  // The float64 kernel for NN and TN adds its terms in the order of the TypeScript kernels.
+  const exact = wide && layout !== "NT";
+  const cheap = !wide && aBlock === aLen && 4 * (aLen + bLen) <= cLen;
+  const small = cheap && inputsAreSmall(s, aLen, bPtr, bLen, k);
+  if (!exact && !small && !allFinite(s, a, cPtr, cLen)) {
+    // One product of a batch may overflow while another has NaN inputs, so look at them singly.
+    if (count > 1 || inputsAreFinite(s, a, aMin, aLen, aBlock, bPtr, bLen)) return false;
+  }
+  out.set(view.subarray(cPtr / bytes, cPtr / bytes + cLen), oOff);
+  return true;
+}
+
+/**
+ * Copy a strided matrix to `dst`, row by row. With `keepTransposed`, a matrix that is contiguous
+ * by columns is copied as it is. Returns whether that happened.
+ */
+function copyMatrixIn(
+  dst: Float64Array,
+  at: number,
+  src: FloatArray,
+  offset: number,
+  rows: number,
+  cols: number,
+  rowStride: number,
+  colStride: number,
+  keepTransposed: boolean
+): boolean {
+  if ((cols === 1 || colStride === 1) && (rows === 1 || rowStride === cols)) {
+    copyIn(dst, at, src, offset, rows * cols);
+    return false;
+  }
+  if (keepTransposed && (rows === 1 || rowStride === 1) && (cols === 1 || colStride === rows)) {
+    copyIn(dst, at, src, offset, rows * cols);
+    return true;
+  }
+  let to = at;
+  for (let i = 0; i < rows; i++) {
+    let from = offset + i * rowStride;
+    for (let j = 0; j < cols; j++) {
+      dst[to++] = src[from] as number;
+      from += colStride;
+    }
+  }
+  return false;
+}
+
+/**
+ * Compute C[m,n] = A[m,k] @ B[k,n] in float64 with WASM SIMD for operands of any float type and
+ * any strides. Every result is summed in ascending order and rounded once to the type of `out`,
+ * exactly like the TypeScript kernels do.
+ */
+export function simdGemmStrided(
+  a: FloatArray,
+  aOff: number,
+  aRow: number,
+  aCol: number,
+  b: FloatArray,
+  bOff: number,
+  bRow: number,
+  bCol: number,
+  out: FloatArray,
+  oOff: number,
+  m: number,
+  k: number,
+  n: number
+): boolean {
+  const s = getState();
+  if (s === null) return false;
+  const bPtr = align16(m * k * 8);
+  const cPtr = align16(bPtr + k * n * 8);
+  const packPtr = align16(cPtr + m * n * 8 + GEMM_SLACK);
+  const packed = packBytes(m, k, n * 8);
+  if (!ensureBytes(s, packPtr + packed)) return false;
+  const byColumns = copyMatrixIn(s.f64, 0, a, aOff, m, k, aRow, aCol, true);
+  copyMatrixIn(s.f64, bPtr >> 3, b, bOff, k, n, bRow, bCol, false);
+  s.exports.gemm_f64(
+    0,
+    bPtr,
+    cPtr,
+    m,
+    k,
+    n,
+    byColumns ? 8 : k * 8,
+    byColumns ? m * 8 : 8,
+    packed > 0 ? packPtr : 0
+  );
+  out.set(s.f64.subarray(cPtr >> 3, (cPtr >> 3) + m * n), oOff);
+  return true;
 }
 
 /** Compute C[m,n] = A[m,k] @ B[k,n] in float32 using WASM SIMD. */
@@ -401,25 +610,10 @@ export function simdGemmF32NN(
   k: number,
   n: number
 ): boolean {
-  const s = getState();
-  if (s === null) return false;
-  const aLen = m * k;
-  const bLen = k * n;
-  const cLen = m * n;
-  const aPtr = 0;
-  const bPtr = align16(aLen * 4);
-  const cPtr = align16(bPtr + bLen * 4);
-  const total = cPtr + cLen * 4;
-  if (!ensureBytes(s, total)) return false;
-  copyF32In(s.f32, aPtr >> 2, a, aOff, aLen);
-  copyF32In(s.f32, bPtr >> 2, b, bOff, bLen);
-  s.exports.gemm_f32_nn(aPtr, bPtr, cPtr, m, k, n);
-  if (productOverflowed(s.exports.all_finite_f32, aPtr, aLen, bPtr, bLen, cPtr, cLen)) return false;
-  out.set(s.f32.subarray(cPtr >> 2, (cPtr >> 2) + cLen), oOff);
-  return true;
+  return simdGemm("NN", a, [aOff], b, [bOff], out, oOff, m, k, n);
 }
 
-/** Compute C[m,n] = A[m,k] @ B[n,k]^T in float32 using WASM SIMD (zero-transpose Linear forward). */
+/** Compute C[m,n] = A[m,k] @ B[n,k]^T in float32 using WASM SIMD. */
 export function simdGemmF32NT(
   a: Float32Array,
   aOff: number,
@@ -431,25 +625,10 @@ export function simdGemmF32NT(
   k: number,
   n: number
 ): boolean {
-  const s = getState();
-  if (s === null) return false;
-  const aLen = m * k;
-  const bLen = n * k;
-  const cLen = m * n;
-  const aPtr = 0;
-  const bPtr = align16(aLen * 4);
-  const cPtr = align16(bPtr + bLen * 4);
-  const total = cPtr + cLen * 4;
-  if (!ensureBytes(s, total)) return false;
-  copyF32In(s.f32, aPtr >> 2, a, aOff, aLen);
-  copyF32In(s.f32, bPtr >> 2, b, bOff, bLen);
-  s.exports.gemm_f32_nt(aPtr, bPtr, cPtr, m, k, n);
-  if (productOverflowed(s.exports.all_finite_f32, aPtr, aLen, bPtr, bLen, cPtr, cLen)) return false;
-  out.set(s.f32.subarray(cPtr >> 2, (cPtr >> 2) + cLen), oOff);
-  return true;
+  return simdGemm("NT", a, [aOff], b, [bOff], out, oOff, m, k, n);
 }
 
-/** Compute C[m,n] = A[k,m]^T @ B[k,n] in float32 using WASM SIMD (zero-transpose Linear backward). */
+/** Compute C[m,n] = A[k,m]^T @ B[k,n] in float32 using WASM SIMD. */
 export function simdGemmF32TN(
   a: Float32Array,
   aOff: number,
@@ -461,22 +640,7 @@ export function simdGemmF32TN(
   k: number,
   n: number
 ): boolean {
-  const s = getState();
-  if (s === null) return false;
-  const aLen = k * m;
-  const bLen = k * n;
-  const cLen = m * n;
-  const aPtr = 0;
-  const bPtr = align16(aLen * 4);
-  const cPtr = align16(bPtr + bLen * 4);
-  const total = cPtr + cLen * 4;
-  if (!ensureBytes(s, total)) return false;
-  copyF32In(s.f32, aPtr >> 2, a, aOff, aLen);
-  copyF32In(s.f32, bPtr >> 2, b, bOff, bLen);
-  s.exports.gemm_f32_tn(aPtr, bPtr, cPtr, m, k, n);
-  if (productOverflowed(s.exports.all_finite_f32, aPtr, aLen, bPtr, bLen, cPtr, cLen)) return false;
-  out.set(s.f32.subarray(cPtr >> 2, (cPtr >> 2) + cLen), oOff);
-  return true;
+  return simdGemm("TN", a, [aOff], b, [bOff], out, oOff, m, k, n);
 }
 
 /** Compute C[m,n] = A[m,k] @ B[k,n] in float64 using WASM SIMD. */
@@ -491,21 +655,7 @@ export function simdGemmF64NN(
   k: number,
   n: number
 ): boolean {
-  const s = getState();
-  if (s === null) return false;
-  const aLen = m * k;
-  const bLen = k * n;
-  const cLen = m * n;
-  const aPtr = 0;
-  const bPtr = align16(aLen * 8);
-  const cPtr = align16(bPtr + bLen * 8);
-  const total = cPtr + cLen * 8;
-  if (!ensureBytes(s, total)) return false;
-  copyF64In(s.f64, aPtr >> 3, a, aOff, aLen);
-  copyF64In(s.f64, bPtr >> 3, b, bOff, bLen);
-  s.exports.gemm_f64_nn(aPtr, bPtr, cPtr, m, k, n);
-  out.set(s.f64.subarray(cPtr >> 3, (cPtr >> 3) + cLen), oOff);
-  return true;
+  return simdGemm("NN", a, [aOff], b, [bOff], out, oOff, m, k, n);
 }
 
 /** Compute C[m,n] = A[m,k] @ B[n,k]^T in float64 using WASM SIMD. */
@@ -520,22 +670,7 @@ export function simdGemmF64NT(
   k: number,
   n: number
 ): boolean {
-  const s = getState();
-  if (s === null) return false;
-  const aLen = m * k;
-  const bLen = n * k;
-  const cLen = m * n;
-  const aPtr = 0;
-  const bPtr = align16(aLen * 8);
-  const cPtr = align16(bPtr + bLen * 8);
-  const total = cPtr + cLen * 8;
-  if (!ensureBytes(s, total)) return false;
-  copyF64In(s.f64, aPtr >> 3, a, aOff, aLen);
-  copyF64In(s.f64, bPtr >> 3, b, bOff, bLen);
-  s.exports.gemm_f64_nt(aPtr, bPtr, cPtr, m, k, n);
-  if (productOverflowed(s.exports.all_finite_f64, aPtr, aLen, bPtr, bLen, cPtr, cLen)) return false;
-  out.set(s.f64.subarray(cPtr >> 3, (cPtr >> 3) + cLen), oOff);
-  return true;
+  return simdGemm("NT", a, [aOff], b, [bOff], out, oOff, m, k, n);
 }
 
 /** Compute C[m,n] = A[k,m]^T @ B[k,n] in float64 using WASM SIMD. */
@@ -550,21 +685,7 @@ export function simdGemmF64TN(
   k: number,
   n: number
 ): boolean {
-  const s = getState();
-  if (s === null) return false;
-  const aLen = k * m;
-  const bLen = k * n;
-  const cLen = m * n;
-  const aPtr = 0;
-  const bPtr = align16(aLen * 8);
-  const cPtr = align16(bPtr + bLen * 8);
-  const total = cPtr + cLen * 8;
-  if (!ensureBytes(s, total)) return false;
-  copyF64In(s.f64, aPtr >> 3, a, aOff, aLen);
-  copyF64In(s.f64, bPtr >> 3, b, bOff, bLen);
-  s.exports.gemm_f64_tn(aPtr, bPtr, cPtr, m, k, n);
-  out.set(s.f64.subarray(cPtr >> 3, (cPtr >> 3) + cLen), oOff);
-  return true;
+  return simdGemm("TN", a, [aOff], b, [bOff], out, oOff, m, k, n);
 }
 
 /**
@@ -588,8 +709,8 @@ export function simdEuclideanF64(
   const bPtr = symmetric ? 0 : align16(aLen * 8);
   const cPtr = align16(bPtr + m * k * 8);
   if (!ensureBytes(s, cPtr + cLen * 8)) return false;
-  copyF64In(s.f64, 0, a, 0, aLen);
-  if (!symmetric) copyF64In(s.f64, bPtr >> 3, b, 0, m * k);
+  copyIn(s.f64, 0, a, 0, aLen);
+  if (!symmetric) copyIn(s.f64, bPtr >> 3, b, 0, m * k);
   s.exports.euclidean_f64(0, bPtr, cPtr, n, k, m, symmetric ? 1 : 0);
   out.set(s.f64.subarray(cPtr >> 3, (cPtr >> 3) + cLen));
   return true;
@@ -616,8 +737,8 @@ export function simdEuclideanFromProductF64(
   const xNorms = align16(cPtr + n * m * 8);
   const yNorms = align16(xNorms + n * 8);
   if (!ensureBytes(s, yNorms + m * 8)) return null;
-  copyF64In(s.f64, 0, a, 0, n * k);
-  copyF64In(s.f64, bPtr >> 3, b, 0, m * k);
+  copyIn(s.f64, 0, a, 0, n * k);
+  copyIn(s.f64, bPtr >> 3, b, 0, m * k);
   for (const [rows, count, norms] of [
     [0, n, xNorms],
     [bPtr, m, yNorms],
