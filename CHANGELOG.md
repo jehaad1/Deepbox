@@ -93,7 +93,8 @@ exports were removed or renamed.
   small operations are faster too: `add` of 100 elements uses 60% less heap memory, `slice`
   95% less.
 - **More accelerated operations.** float32 `sign` and `cbrt`, `mod`, transposed copies, and
-  logical operations on bool tensors.
+  logical operations on bool tensors. `triu` and `tril` of small matrices are up to twice as
+  fast.
 - **float32 kernels.** The `sum`, `max` and `min` reductions use four accumulators, and
   the `sin`, `cos`, `tanh`, `sinh`, `cosh`, `expm1` and logarithm kernels keep their
   constants in registers.
