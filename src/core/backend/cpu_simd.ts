@@ -44,6 +44,19 @@ type RedFn = (a: number, n: number) => number;
 type WhereFn = (cond: number, x: number, y: number, out: number, n: number) => void;
 type TrapezoidsFn = (y: number, x: number, out: number, n: number) => void;
 
+type SixIntegersFn = (a: number, b: number, c: number, d: number, e: number, f: number) => void;
+type ReflectFn = (
+  a: number,
+  stride: number,
+  n: number,
+  c0: number,
+  c1: number,
+  c2: number,
+  c3: number,
+  c4: number,
+  c5?: number
+) => void;
+
 interface SimdExports {
   memory: WebAssembly.Memory;
   gemm_f32: GemmFn;
@@ -137,6 +150,14 @@ interface SimdExports {
   atan2_f32: (y: number, x: number, out: number, n: number, yStep: number, xStep: number) => void;
   where_32: WhereFn;
   where_64: WhereFn;
+  rotate_f64: (x: number, y: number, n: number, c: number, s: number) => void;
+  combine_f64: SixIntegersFn;
+  outer_f64: SixIntegersFn;
+  dots_f64: SixIntegersFn;
+  symv4_f64: SixIntegersFn;
+  syr2_f64: (a: number, stride: number, rows: number, d: number, e: number) => void;
+  reflect3_rows_f64: ReflectFn;
+  reflect3_columns_f64: ReflectFn;
   trapezoids_f32: TrapezoidsFn;
   trapezoids_f64: TrapezoidsFn;
   arange_f32: (out: number, start: number, step: number, n: number) => void;
@@ -278,6 +299,14 @@ function buildState(instance: WebAssembly.Instance): SimdState {
     atan2_f32: raw["atan2_f32"] as SimdExports["atan2_f32"],
     where_32: raw["where_32"] as WhereFn,
     where_64: raw["where_64"] as WhereFn,
+    rotate_f64: raw["rotate_f64"] as SimdExports["rotate_f64"],
+    combine_f64: raw["combine_f64"] as SixIntegersFn,
+    outer_f64: raw["outer_f64"] as SixIntegersFn,
+    dots_f64: raw["dots_f64"] as SixIntegersFn,
+    symv4_f64: raw["symv4_f64"] as SixIntegersFn,
+    syr2_f64: raw["syr2_f64"] as SimdExports["syr2_f64"],
+    reflect3_rows_f64: raw["reflect3_rows_f64"] as ReflectFn,
+    reflect3_columns_f64: raw["reflect3_columns_f64"] as ReflectFn,
     trapezoids_f32: raw["trapezoids_f32"] as TrapezoidsFn,
     trapezoids_f64: raw["trapezoids_f64"] as TrapezoidsFn,
     arange_f32: raw["arange_f32"] as SimdExports["arange_f32"],
@@ -1467,4 +1496,29 @@ export function simdCompareF32(
 /** The same as {@link arangeF32}, for tests that pass the output array. */
 export function simdArangeF32(out: Float32Array, start: number, step: number): boolean {
   return store(out, arangeF32(out.length, start, step));
+}
+
+/** The kernels that work on float64 arrays inside the scratch memory. */
+export type MatrixKernels = Pick<
+  SimdExports,
+  | "rotate_f64"
+  | "combine_f64"
+  | "outer_f64"
+  | "dots_f64"
+  | "symv4_f64"
+  | "syr2_f64"
+  | "reflect3_rows_f64"
+  | "reflect3_columns_f64"
+>;
+
+/**
+ * The first `size` float64 elements of the scratch memory, with undefined contents, and the kernels
+ * that work on them. Any other function of this module overwrites or replaces that memory.
+ */
+export function matrixMemory(
+  size: number
+): { readonly x: Float64Array; readonly kernels: MatrixKernels } | null {
+  const s = getState();
+  if (s === null || !ensureBytes(s, size * 8)) return null;
+  return { x: s.f64.subarray(0, size), kernels: s.exports };
 }

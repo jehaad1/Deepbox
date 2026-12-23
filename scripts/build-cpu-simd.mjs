@@ -500,6 +500,267 @@ const wholeVectors = (body) => `(loop $l
       (br_if $l (i32.gt_s (local.tee $n (i32.sub (local.get $n) (i32.const 4))) (i32.const 0))))`;
 
 /**
+ * A loop over `$n` float64 elements, whose byte offset is `$j`. `body` receives functions that
+ * load from and store to `base + $j`. It runs on eight elements at a time, then on two, then on
+ * the last one, always with the same operations, so that every element gets the same bits.
+ */
+function elementLoop(body) {
+  const place = (base, offset) => `offset=${offset} ${addI(get(base), get("j"))}`;
+  const vector = (offset) =>
+    body(
+      (base) => `(v128.load ${place(base, offset)})`,
+      (base, value) => `(v128.store ${place(base, offset)} ${value})`
+    );
+  const loop = (
+    count,
+    content
+  ) => `${set("end", `(i32.shl (i32.and ${get("n")} ${int(-count)}) ${int(3)})`)}
+      (if (i32.lt_u ${get("j")} ${get("end")}) (then (loop $elements
+        ${content}
+        ${step("j", count * 8)}
+        (br_if $elements (i32.lt_u ${get("j")} ${get("end")})))))`;
+  return `${set("j", int(0))}
+      ${loop(
+        8,
+        lines(range(4), (i) => vector(16 * i))
+      )}
+      ${loop(2, vector(0))}
+      (if (i32.and ${get("n")} ${int(1)}) (then ${body(
+        (base) => `(v128.load64_zero ${place(base, 0)})`,
+        (base, value) => `(v128.store64_lane offset=0 0 ${addI(get(base), get("j"))} ${value})`
+      )}))`;
+}
+
+const splatF64 = (value) => `(f64x2.splat ${value})`;
+const [addF64, subF64, mulF64] = ["add", "sub", "mul"].map(
+  (name) => (a, b) => `(f64x2.${name} ${a} ${b})`
+);
+/** Repeat `body` while `$rows` is at least `count`. */
+const rowLoop = (label, count, body) => `(block $${label}End (loop $${label}
+      (br_if $${label}End (i32.lt_s ${get("rows")} ${int(count)}))
+      ${body}
+      ${step("rows", -count)}
+      (br $${label})))`;
+
+/** rotate_f64(x, y, n, c, s): (x, y) = (c x + s y, c y - s x). */
+function rotateF64() {
+  return `(func (export "rotate_f64") (param $x i32) (param $y i32) (param $n i32) (param $c f64) (param $s f64)
+    ${locals("i32", ["j", "end"])} ${declare(["vc", "vs", "a", "b"])}
+    ${set("vc", splatF64(get("c")))} ${set("vs", splatF64(get("s")))}
+    ${elementLoop((load, store) => {
+      const [a, b, c, s] = ["a", "b", "vc", "vs"].map(get);
+      return `${set("a", load("x"))} ${set("b", load("y"))}
+        ${store("x", addF64(mulF64(a, c), mulF64(b, s)))}
+        ${store("y", subF64(mulF64(b, c), mulF64(a, s)))}`;
+    })}
+  )`;
+}
+
+/** combine_f64(v, a, stride, rows, n, out): out += v[0] a[0] + v[1] a[1] ..., added row by row. */
+function combineF64() {
+  const block = (
+    count
+  ) => `${lines(range(count), (r) => set(`v${r}`, splatF64(`(f64.load offset=${8 * r} ${get("v")})`)))}
+      ${lines(range(count).slice(1), (r) => set(`a${r}`, addI(get(r === 1 ? "a" : `a${r - 1}`), get("stride"))))}
+      ${elementLoop((load, store) =>
+        store(
+          "out",
+          range(count).reduce(
+            (sum, r) => addF64(sum, mulF64(get(`v${r}`), load(r === 0 ? "a" : `a${r}`))),
+            load("out")
+          )
+        )
+      )}
+      ${step("v", 8 * count)}
+      ${set("a", addI(get(count === 1 ? "a" : `a${count - 1}`), get("stride")))}`;
+  return `(func (export "combine_f64") (param $v i32) (param $a i32) (param $stride i32) (param $rows i32) (param $n i32) (param $out i32)
+    ${locals("i32", ["j", "end", "a1", "a2", "a3"])} ${declare(range(4).map((r) => `v${r}`))}
+    ${rowLoop("four", 4, block(4))}
+    ${rowLoop("one", 1, block(1))}
+  )`;
+}
+
+/** outer_f64(v, w, a, stride, rows, n): row i of a += v[i] w. */
+function outerF64() {
+  return `(func (export "outer_f64") (param $v i32) (param $w i32) (param $a i32) (param $stride i32) (param $rows i32) (param $n i32)
+    ${locals("i32", ["j", "end"])} ${declare(["f"])}
+    ${rowLoop(
+      "row",
+      1,
+      `${set("f", splatF64(`(f64.load ${get("v")})`))}
+      ${elementLoop((load, store) => store("a", addF64(load("a"), mulF64(get("f"), load("w")))))}
+      ${step("v", 8)} ${step("a", "stride")}`
+    )}
+  )`;
+}
+
+/**
+ * dots_f64(v, a, stride, rows, n, out): out[i] = the dot product of v and row i of a. Every sum is
+ * taken in order; several rows at a time hide the latency of the additions.
+ */
+function dotsF64() {
+  const block = (count) => {
+    const pairs = range(count / 2);
+    const row = (r) => (r === 0 ? "a" : `a${r}`);
+    return `${lines(range(count).slice(1), (r) => set(row(r), addI(get(row(r - 1)), get("stride"))))}
+      ${lines(pairs, (p) => set(`s${p}`, "(v128.const i64x2 0 0)"))}
+      ${set("j", int(0))}
+      (if ${get("end")} (then (loop $elements
+        ${set("x", `(v128.load64_splat ${addI(get("v"), get("j"))})`)}
+        ${lines(pairs, (p) => {
+          const at = (r) => addI(get(row(r)), get("j"));
+          return set(
+            `s${p}`,
+            addF64(
+              get(`s${p}`),
+              mulF64(
+                get("x"),
+                `(v128.load64_lane 1 ${at(2 * p + 1)} (v128.load64_zero ${at(2 * p)}))`
+              )
+            )
+          );
+        })}
+        ${step("j", 8)}
+        (br_if $elements (i32.lt_u ${get("j")} ${get("end")})))))
+      ${lines(pairs, (p) => `(v128.store offset=${16 * p} ${get("out")} ${get(`s${p}`)})`)}
+      ${step("out", 8 * count)}
+      ${set("a", addI(get(row(count - 1)), get("stride")))}`;
+  };
+  return `(func (export "dots_f64") (param $v i32) (param $a i32) (param $stride i32) (param $rows i32) (param $n i32) (param $out i32)
+    ${locals("i32", [
+      "j",
+      "end",
+      ...range(8)
+        .slice(1)
+        .map((r) => `a${r}`),
+    ])}
+    ${declare(["x", ...range(4).map((p) => `s${p}`)])}
+    ${set("end", `(i32.shl ${get("n")} ${int(3)})`)}
+    ${rowLoop("eight", 8, block(8))}
+    ${rowLoop("two", 2, block(2))}
+    (if ${get("rows")} (then
+      ${set("s0", "(v128.const i64x2 0 0)")} ${set("j", int(0))}
+      (if ${get("end")} (then (loop $elements
+        ${set("s0", addF64(get("s0"), mulF64(`(v128.load64_zero ${addI(get("v"), get("j"))})`, `(v128.load64_zero ${addI(get("a"), get("j"))})`)))}
+        ${step("j", 8)}
+        (br_if $elements (i32.lt_u ${get("j")} ${get("end")})))))
+      (v128.store64_lane 0 ${get("out")} ${get("s0")})))
+  )`;
+}
+
+/**
+ * symv4_f64(a, stride, n, d, e, out): for four rows of a, whose dot products with d go to out in
+ * order of the elements, and e += d[n + r] times row r. n is a multiple of 4.
+ */
+function symv4F64() {
+  const rows = range(4);
+  const zip = (x, y, high) => {
+    const lane = (first) =>
+      range(8)
+        .map((b) => first + b)
+        .join(" ");
+    return `(i8x16.shuffle ${lane(high ? 8 : 0)} ${lane(high ? 24 : 16)} ${get(x)} ${get(y)})`;
+  };
+  const row = (r) => (r === 0 ? "a" : `a${r}`);
+  return `(func (export "symv4_f64") (param $a i32) (param $stride i32) (param $n i32) (param $d i32) (param $e i32) (param $out i32)
+    ${locals("i32", ["j", "end", "a1", "a2", "a3"])}
+    ${declare(["dd", "ee", "s0", "s1", ...rows.flatMap((r) => [`f${r}`, `z${r}`])])}
+    ${set("end", `(i32.shl ${get("n")} ${int(3)})`)}
+    ${lines(rows, (r) => set(`f${r}`, `(v128.load64_splat offset=${8 * r} ${addI(get("d"), get("end"))})`))}
+    ${lines([1, 2, 3], (r) => set(row(r), addI(get(row(r - 1)), get("stride"))))}
+    (if ${get("end")} (then (loop $elements
+      ${set("dd", `(v128.load ${addI(get("d"), get("j"))})`)}
+      ${set("ee", `(v128.load ${addI(get("e"), get("j"))})`)}
+      ${lines(
+        rows,
+        (r) => `${set(`z${r}`, `(v128.load ${addI(get(row(r)), get("j"))})`)}
+        ${set("ee", addF64(get("ee"), mulF64(get(`z${r}`), get(`f${r}`))))}
+        ${set(`z${r}`, mulF64(get(`z${r}`), get("dd")))}`
+      )}
+      (v128.store ${addI(get("e"), get("j"))} ${get("ee")})
+      ${lines([0, 1], (p) => set(`s${p}`, addF64(addF64(get(`s${p}`), zip(`z${2 * p}`, `z${2 * p + 1}`, false)), zip(`z${2 * p}`, `z${2 * p + 1}`, true))))}
+      ${step("j", 16)}
+      (br_if $elements (i32.lt_u ${get("j")} ${get("end")})))))
+    (v128.store ${get("out")} ${get("s0")})
+    (v128.store offset=16 ${get("out")} ${get("s1")})
+  )`;
+}
+
+/** syr2_f64(a, stride, rows, d, e): row i of the lower triangle of a loses d[i] e + e[i] d. */
+function syr2F64() {
+  return `(func (export "syr2_f64") (param $a i32) (param $stride i32) (param $rows i32) (param $d i32) (param $e i32)
+    ${locals("i32", ["j", "end", "n"])} ${declare(["f", "g"])}
+    ${rowLoop(
+      "row",
+      1,
+      `${set("f", `(v128.load64_splat ${addI(get("d"), `(i32.shl ${get("n")} ${int(3)})`)})`)}
+      ${set("g", `(v128.load64_splat ${addI(get("e"), `(i32.shl ${get("n")} ${int(3)})`)})`)}
+      ${step("n", 1)}
+      ${elementLoop((load, store) =>
+        store(
+          "a",
+          subF64(subF64(load("a"), mulF64(get("f"), load("e"))), mulF64(get("g"), load("d")))
+        )
+      )}
+      ${step("a", "stride")}`
+    )}
+  )`;
+}
+
+/**
+ * reflect3_rows_f64(a, stride, n, p0, p1, p2, q0, q1, q2): p = p0 row 0 + p1 row 1 + p2 row 2, and
+ * row i -= q_i p.
+ * reflect3_columns_f64(a, stride, rows, p0, p1, p2, q1, q2): the same for three neighboring
+ * columns, with q0 = 1. The number of rows is even.
+ */
+function reflect3F64() {
+  const f64s = (names) => names.map((name) => `(param $${name} f64)`).join(" ");
+  const splats = (names) => lines(names, (name) => set(`v${name}`, splatF64(get(name))));
+  const lane = (first) =>
+    range(8)
+      .map((b) => first + b)
+      .join(" ");
+  const zip = (high) =>
+    `(i8x16.shuffle ${lane(high ? 8 : 0)} ${lane(high ? 24 : 16)} ${get("u")} ${get("w")})`;
+  const byRow = ["p0", "p1", "p2", "q0", "q1", "q2"];
+  const byColumn = ["p0", "p1", "p2", "q1", "q2"];
+  const v = (name) => get(`v${name}`);
+  return `(func (export "reflect3_rows_f64") (param $a i32) (param $stride i32) (param $n i32) ${f64s(byRow)}
+    ${locals("i32", ["j", "end", "b", "c"])} ${declare([...byRow.map((name) => `v${name}`), "x", "y", "z", "p"])}
+    ${splats(byRow)}
+    ${set("b", addI(get("a"), get("stride")))} ${set("c", addI(get("b"), get("stride")))}
+    ${elementLoop((load, store) => {
+      const [x, y, z, p] = ["x", "y", "z", "p"].map(get);
+      return `${set("x", load("a"))} ${set("y", load("b"))} ${set("z", load("c"))}
+        ${set("p", addF64(addF64(mulF64(v("p0"), x), mulF64(v("p1"), y)), mulF64(v("p2"), z)))}
+        ${store("a", subF64(x, mulF64(p, v("q0"))))}
+        ${store("b", subF64(y, mulF64(p, v("q1"))))}
+        ${store("c", subF64(z, mulF64(p, v("q2"))))}`;
+    })}
+  )
+  (func (export "reflect3_columns_f64") (param $a i32) (param $stride i32) (param $rows i32) ${f64s(byColumn)}
+    (local $b i32) ${declare([...byColumn.map((name) => `v${name}`), "u", "w", "x", "y", "z", "p"])}
+    ${splats(byColumn)}
+    ${rowLoop(
+      "pair",
+      2,
+      `${set("b", addI(get("a"), get("stride")))}
+      ${set("u", `(v128.load ${get("a")})`)} ${set("w", `(v128.load ${get("b")})`)}
+      ${set("x", zip(false))} ${set("y", zip(true))}
+      ${set("z", `(v128.load64_lane offset=16 1 ${get("b")} (v128.load64_zero offset=16 ${get("a")}))`)}
+      ${set("p", addF64(addF64(mulF64(v("p0"), get("x")), mulF64(v("p1"), get("y"))), mulF64(v("p2"), get("z"))))}
+      ${set("u", subF64(get("x"), get("p")))}
+      ${set("w", subF64(get("y"), mulF64(get("p"), v("q1"))))}
+      ${set("z", subF64(get("z"), mulF64(get("p"), v("q2"))))}
+      (v128.store ${get("a")} ${zip(false)}) (v128.store ${get("b")} ${zip(true)})
+      (v128.store64_lane offset=16 0 ${get("a")} ${get("z")})
+      (v128.store64_lane offset=16 1 ${get("b")} ${get("z")})
+      ${set("a", addI(get("b"), get("stride")))}`
+    )}
+  )`;
+}
+
+/**
  * logical_u8(a, b, out, n, either, both, flip): with x and y set where a and b are zero, stores
  * ((x | y) & either) ^ ((x & y) & both) ^ flip. That is AND for (1, 0, 1), OR for (0, 1, 1) and
  * XOR for (1, 1, 0). Works on 16 bytes at a time.
@@ -2294,6 +2555,13 @@ ${cbrtF32()}
 ${atan2F32()}
 ${where(4)}
 ${where(8)}
+${rotateF64()}
+${combineF64()}
+${outerF64()}
+${dotsF64()}
+${symv4F64()}
+${syr2F64()}
+${reflect3F64()}
 ${trapezoids("f32")}
 ${trapezoids("f64")}
 

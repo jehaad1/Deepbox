@@ -1,6 +1,7 @@
 import { InvalidParameterError, ShapeError } from "../../core";
 import type { Tensor } from "../../ndarray";
 import { fromDenseMatrix2D, getDim, toDenseMatrix2D } from "../_internal";
+import { Workspace } from "../_workspace";
 import { extremeScaleFactor, normalizeScaled, scaledNorm } from "./hessenberg";
 
 /**
@@ -73,18 +74,34 @@ export function qr(a: Tensor, mode: "reduced" | "complete" = "reduced"): [Tensor
     for (let i = 0; i < R.length; i++) R[i] = (R[i] as number) / factor;
   }
 
-  // Householder vectors (unit norm, H = I - 2 v vᵀ), stored column k at V[i * minDim + k] for
-  // rows i >= k. A column that needed no reflection keeps an all-zero vector.
-  const V = new Float64Array(m * minDim);
+  // Householder vectors (unit norm, H = I - 2 v vᵀ): vector k is row k of V, from element k on. A
+  // column that needed no reflection has no vector.
+  const qCols = mode === "complete" ? m : minDim;
+  const sizeR = R.length;
+  const work = new Workspace(sizeR + m * qCols + m * minDim + m + Math.max(n, m));
+  const x = work.x;
+  const q = sizeR;
+  const V = q + m * qCols;
+  const factors = V + m * minDim;
+  const w = factors + m;
+  x.set(R, 0);
   const v = new Float64Array(m);
-  const w = new Float64Array(Math.max(n, m));
   const reflected = new Uint8Array(minDim);
+
+  /** A[k.., from..] -= 2 v (vᵀ A[k.., from..]) for the matrix at `a` and Householder vector k. */
+  const reflect = (k: number, a: number, cols: number, from: number): void => {
+    const row = V + k * m + k;
+    for (let i = 0; i < m - k; i++) x[factors + i] = -2 * (x[row + i] as number);
+    x.fill(0, w, w + cols - from);
+    work.combine(row, a + k * cols + from, cols, m - k, cols - from, w);
+    work.outer(factors, w, a + k * cols + from, cols, m - k, cols - from);
+  };
 
   for (let k = 0; k < minDim; k++) {
     const len = m - k;
     let tailMax = 0;
     for (let i = 0; i < len; i++) {
-      const val = R[(k + i) * n + k] as number;
+      const val = x[(k + i) * n + k] as number;
       v[i] = val;
       if (i > 0 && Math.abs(val) > tailMax) tailMax = Math.abs(val);
     }
@@ -97,50 +114,25 @@ export function qr(a: Tensor, mode: "reduced" | "complete" = "reduced"): [Tensor
     const alpha = x0 >= 0 ? -normX : normX;
     v[0] = x0 - alpha;
     normalizeScaled(v, len);
-    for (let i = 0; i < len; i++) V[(k + i) * minDim + k] = v[i] as number;
+    for (let i = 0; i < len; i++) x[V + k * m + k + i] = v[i] as number;
     reflected[k] = 1;
-
-    // R[k:, k+1:] -= 2 v (vᵀ R[k:, k+1:])
-    for (let j = k + 1; j < n; j++) w[j] = 0;
-    for (let i = 0; i < len; i++) {
-      const vi = v[i] as number;
-      const row = (k + i) * n;
-      for (let j = k + 1; j < n; j++) w[j] = (w[j] as number) + vi * (R[row + j] as number);
-    }
-    for (let i = 0; i < len; i++) {
-      const tvi = 2 * (v[i] as number);
-      const row = (k + i) * n;
-      for (let j = k + 1; j < n; j++) R[row + j] = (R[row + j] as number) - tvi * (w[j] as number);
-    }
+    reflect(k, 0, n, k + 1);
 
     // Column k is (alpha, 0, ..., 0) after the reflection.
-    R[k * n + k] = alpha;
-    for (let i = k + 1; i < m; i++) R[i * n + k] = 0;
+    x[k * n + k] = alpha;
+    for (let i = k + 1; i < m; i++) x[i * n + k] = 0;
   }
 
   // Q = H_0 H_1 ... H_{K-1} applied to the first qCols columns of the identity.
   // Accumulating backwards touches only columns k.. at step k, so reduced mode
   // never forms the full M x M matrix.
-  const qCols = mode === "complete" ? m : minDim;
-  const Q = new Float64Array(m * qCols);
-  for (let i = 0; i < qCols; i++) Q[i * qCols + i] = 1;
-
+  x.fill(0, q, V);
+  for (let i = 0; i < qCols; i++) x[q + i * qCols + i] = 1;
   for (let k = minDim - 1; k >= 0; k--) {
-    if (reflected[k] === 0) continue;
-    for (let j = k; j < qCols; j++) w[j] = 0;
-    for (let i = k; i < m; i++) {
-      const vi = V[i * minDim + k] as number;
-      if (vi === 0) continue;
-      const row = i * qCols;
-      for (let j = k; j < qCols; j++) w[j] = (w[j] as number) + vi * (Q[row + j] as number);
-    }
-    for (let i = k; i < m; i++) {
-      const tvi = 2 * (V[i * minDim + k] as number);
-      if (tvi === 0) continue;
-      const row = i * qCols;
-      for (let j = k; j < qCols; j++) Q[row + j] = (Q[row + j] as number) - tvi * (w[j] as number);
-    }
+    if (reflected[k] !== 0) reflect(k, q, qCols, k);
   }
+  R.set(x.subarray(0, sizeR));
+  const Q = work.copy(q, m * qCols);
 
   if (factor !== 1) {
     for (let i = 0; i < R.length; i++) R[i] = (R[i] as number) * factor;

@@ -1,6 +1,7 @@
 import { ConvergenceError, ShapeError } from "../../core";
 import type { Tensor } from "../../ndarray";
 import { fromDenseMatrix2D, fromDenseVector1D, getDim, toDenseMatrix2D } from "../_internal";
+import { transposeInto, Workspace } from "../_workspace";
 
 /** Maximum implicit-shift QR sweeps spent on one singular value. */
 const MAX_SVD_SWEEPS = 75;
@@ -103,16 +104,6 @@ function completeOrthonormalColumns(
   }
 }
 
-/** Apply a plane rotation to the columns `x[p .. p + len)` and `x[q .. q + len)`. */
-function rotate(x: Float64Array, p: number, q: number, len: number, c: number, s: number): void {
-  for (let i = 0; i < len; i++) {
-    const y = x[p + i] as number;
-    const z = x[q + i] as number;
-    x[p + i] = y * c + z * s;
-    x[q + i] = z * c - y * s;
-  }
-}
-
 /**
  * Golub-Reinsch core: Householder bidiagonalization followed by implicit-shift
  * QR on the bidiagonal. Requires `m >= n`.
@@ -130,13 +121,17 @@ function golubReinschCore(
   n: number,
   wantVectors: boolean
 ): { readonly a: Float64Array; readonly w: Float64Array; readonly vmat: Float64Array | null } {
-  // Column j of the matrix is a[j * m .. (j + 1) * m), so every loop below reads memory in order.
-  const a = transposeDense(Ain, m, n);
+  // Column j of the matrix is x[j * m .. (j + 1) * m), and vectors follow, so that every loop reads
+  // memory in order.
+  const work = new Workspace(n * m + (wantVectors ? n * n : 0) + 2 * n + Math.max(m, n));
+  const x = work.x;
+  const v = n * m;
+  const row = v + (wantVectors ? n * n : 0);
+  const rv = row + n;
+  const sums = rv + n;
+  transposeInto(Ain, m, n, x);
   const w = new Float64Array(n);
   const rv1 = new Float64Array(n);
-  const vmat = wantVectors ? new Float64Array(n * n) : null;
-  const row = new Float64Array(n);
-  const sums = new Float64Array(m);
 
   let g = 0;
   let scale = 0;
@@ -152,25 +147,23 @@ function golubReinschCore(
     scale = 0;
     const ci = i * m;
     if (i < m) {
-      for (let k = i; k < m; k++) scale += Math.abs(a[ci + k] as number);
+      for (let k = i; k < m; k++) scale += Math.abs(x[ci + k] as number);
       if (scale !== 0) {
         for (let k = i; k < m; k++) {
-          const val = (a[ci + k] as number) / scale;
-          a[ci + k] = val;
+          const val = (x[ci + k] as number) / scale;
+          x[ci + k] = val;
           s += val * val;
         }
-        let f = a[ci + i] as number;
+        const f = x[ci + i] as number;
         g = -sign(Math.sqrt(s), f);
         const h = f * g - s;
-        a[ci + i] = f - g;
-        for (let j = l; j < n; j++) {
-          const cj = j * m;
-          let sum = 0;
-          for (let k = i; k < m; k++) sum += (a[ci + k] as number) * (a[cj + k] as number);
-          f = sum / h;
-          for (let k = i; k < m; k++) a[cj + k] = (a[cj + k] as number) + f * (a[ci + k] as number);
+        x[ci + i] = f - g;
+        if (l < n) {
+          work.dots(ci + i, l * m + i, m, n - l, m - i, sums);
+          for (let j = 0; j < n - l; j++) x[sums + j] = (x[sums + j] as number) / h;
+          work.outer(sums, ci + i, l * m + i, m, n - l, m - i);
         }
-        for (let k = i; k < m; k++) a[ci + k] = (a[ci + k] as number) * scale;
+        for (let k = i; k < m; k++) x[ci + k] = (x[ci + k] as number) * scale;
       }
     }
     w[i] = scale * g;
@@ -179,61 +172,53 @@ function golubReinschCore(
     scale = 0;
     if (i < m && i !== n - 1) {
       for (let k = l; k < n; k++) {
-        const val = a[k * m + i] as number;
-        row[k] = val;
+        const val = x[k * m + i] as number;
+        x[row + k] = val;
         scale += Math.abs(val);
       }
       if (scale !== 0) {
         for (let k = l; k < n; k++) {
-          const val = (row[k] as number) / scale;
-          row[k] = val;
+          const val = (x[row + k] as number) / scale;
+          x[row + k] = val;
           s += val * val;
         }
-        const f = row[l] as number;
+        const f = x[row + l] as number;
         g = -sign(Math.sqrt(s), f);
         const h = f * g - s;
-        row[l] = f - g;
-        for (let k = l; k < n; k++) rv1[k] = (row[k] as number) / h;
-        // sums[j] is the product of row j with the Householder vector.
-        sums.fill(0, l);
+        x[row + l] = f - g;
         for (let k = l; k < n; k++) {
-          const ck = k * m;
-          const rk = row[k] as number;
-          for (let j = l; j < m; j++) sums[j] = (sums[j] as number) + (a[ck + j] as number) * rk;
+          const val = (x[row + k] as number) / h;
+          rv1[k] = val;
+          x[rv + k] = val;
         }
-        for (let k = l; k < n; k++) {
-          const ck = k * m;
-          const rk = rv1[k] as number;
-          for (let j = l; j < m; j++) a[ck + j] = (a[ck + j] as number) + (sums[j] as number) * rk;
-        }
-        for (let k = l; k < n; k++) a[k * m + i] = (row[k] as number) * scale;
+        // The products of the rows with the Householder vector.
+        x.fill(0, sums, sums + m - l);
+        work.combine(row + l, l * m + l, m, n - l, m - l, sums);
+        work.outer(rv + l, sums, l * m + l, m, n - l, m - l);
+        for (let k = l; k < n; k++) x[k * m + i] = (x[row + k] as number) * scale;
       }
     }
     anorm = Math.max(anorm, Math.abs(w[i] as number) + Math.abs(rv1[i] as number));
   }
 
-  if (vmat !== null) {
+  if (wantVectors) {
     // Accumulation of right-hand transformations (V).
     for (let i = n - 1; i >= 0; i--) {
-      const vi = i * n;
+      const vi = v + i * n;
       if (i < n - 1) {
         if (g !== 0) {
-          for (let k = l; k < n; k++) row[k] = a[k * m + i] as number;
-          for (let j = l; j < n; j++) vmat[vi + j] = (row[j] as number) / (row[l] as number) / g;
-          for (let j = l; j < n; j++) {
-            const vj = j * n;
-            let sum = 0;
-            for (let k = l; k < n; k++) sum += (row[k] as number) * (vmat[vj + k] as number);
-            for (let k = l; k < n; k++)
-              vmat[vj + k] = (vmat[vj + k] as number) + sum * (vmat[vi + k] as number);
-          }
+          for (let k = l; k < n; k++) x[row + k] = x[k * m + i] as number;
+          for (let j = l; j < n; j++)
+            x[vi + j] = (x[row + j] as number) / (x[row + l] as number) / g;
+          work.dots(row + l, v + l * n + l, n, n - l, n - l, sums);
+          work.outer(sums, vi + l, v + l * n + l, n, n - l, n - l);
         }
         for (let j = l; j < n; j++) {
-          vmat[j * n + i] = 0;
-          vmat[vi + j] = 0;
+          x[v + j * n + i] = 0;
+          x[vi + j] = 0;
         }
       }
-      vmat[vi + i] = 1;
+      x[vi + i] = 1;
       g = rv1[i] as number;
       l = i;
     }
@@ -243,21 +228,20 @@ function golubReinschCore(
       const ci = i * m;
       l = i + 1;
       g = w[i] as number;
-      for (let j = l; j < n; j++) a[j * m + i] = 0;
+      for (let j = l; j < n; j++) x[j * m + i] = 0;
       if (g !== 0) {
         g = 1 / g;
-        for (let j = l; j < n; j++) {
-          const cj = j * m;
-          let sum = 0;
-          for (let k = l; k < m; k++) sum += (a[ci + k] as number) * (a[cj + k] as number);
-          const f = (sum / (a[ci + i] as number)) * g;
-          for (let k = i; k < m; k++) a[cj + k] = (a[cj + k] as number) + f * (a[ci + k] as number);
+        if (l < n) {
+          work.dots(ci + l, l * m + l, m, n - l, m - l, sums);
+          const pivot = x[ci + i] as number;
+          for (let j = 0; j < n - l; j++) x[sums + j] = ((x[sums + j] as number) / pivot) * g;
+          work.outer(sums, ci + i, l * m + i, m, n - l, m - i);
         }
-        for (let j = i; j < m; j++) a[ci + j] = (a[ci + j] as number) * g;
+        for (let j = i; j < m; j++) x[ci + j] = (x[ci + j] as number) * g;
       } else {
-        for (let j = i; j < m; j++) a[ci + j] = 0;
+        for (let j = i; j < m; j++) x[ci + j] = 0;
       }
-      a[ci + i] = (a[ci + i] as number) + 1;
+      x[ci + i] = (x[ci + i] as number) + 1;
     }
   }
 
@@ -289,7 +273,7 @@ function golubReinschCore(
           h = 1 / h;
           c = g * h;
           s = -f * h;
-          if (wantVectors) rotate(a, nm * m, i * m, m, c, s);
+          if (wantVectors) work.rotate(nm * m, i * m, m, c, s);
         }
       }
       const z0 = w[k] as number;
@@ -297,8 +281,9 @@ function golubReinschCore(
         // Convergence: make the singular value non-negative.
         if (z0 < 0) {
           w[k] = -z0;
-          if (vmat !== null) {
-            for (let j = k * n; j < (k + 1) * n; j++) vmat[j] = -(vmat[j] as number);
+          if (wantVectors) {
+            const vk = v + k * n;
+            for (let j = vk; j < vk + n; j++) x[j] = -(x[j] as number);
           }
         }
         break;
@@ -309,14 +294,14 @@ function golubReinschCore(
           { iterations: MAX_SVD_SWEEPS, tolerance: Number.EPSILON }
         );
       }
-      let x = w[l] as number;
+      let top = w[l] as number;
       nm = k - 1;
       let y = w[nm] as number;
       g = rv1[nm] as number;
       let h = rv1[k] as number;
       let f = ((y - z0) * (y + z0) + (g - h) * (g + h)) / (2 * h * y);
       g = pythag(f, 1);
-      f = ((x - z0) * (x + z0) + h * (y / (f + sign(g, f)) - h)) / x;
+      f = ((top - z0) * (top + z0) + h * (y / (f + sign(g, f)) - h)) / top;
       let c = 1;
       let s = 1;
       for (let j = l; j <= nm; j++) {
@@ -329,11 +314,11 @@ function golubReinschCore(
         rv1[j] = z;
         c = f / z;
         s = h / z;
-        f = x * c + g * s;
-        g = g * c - x * s;
+        f = top * c + g * s;
+        g = g * c - top * s;
         h = y * s;
         y *= c;
-        if (vmat !== null) rotate(vmat, j * n, i * n, n, c, s);
+        if (wantVectors) work.rotate(v + j * n, v + i * n, n, c, s);
         z = pythag(f, h);
         w[j] = z;
         if (z !== 0) {
@@ -342,16 +327,20 @@ function golubReinschCore(
           s = h * z;
         }
         f = c * g + s * y;
-        x = c * y - s * g;
-        if (wantVectors) rotate(a, j * m, i * m, m, c, s);
+        top = c * y - s * g;
+        if (wantVectors) work.rotate(j * m, i * m, m, c, s);
       }
       rv1[l] = 0;
       rv1[k] = f;
-      w[k] = x;
+      w[k] = top;
     }
   }
 
-  return { a, w, vmat };
+  return {
+    a: work.copy(0, n * m),
+    w,
+    vmat: wantVectors ? work.copy(v, n * n) : null,
+  };
 }
 
 /**
@@ -428,9 +417,7 @@ function prescale(A0: Float64Array): { readonly A: Float64Array; readonly scale:
 
 function transposeDense(A: Float64Array, rows: number, cols: number): Float64Array {
   const At = new Float64Array(cols * rows);
-  for (let i = 0; i < rows; i++) {
-    for (let j = 0; j < cols; j++) At[j * rows + i] = A[i * cols + j] as number;
-  }
+  transposeInto(A, rows, cols, At);
   return At;
 }
 

@@ -6,6 +6,7 @@ import {
 } from "../../core";
 import type { Tensor } from "../../ndarray";
 import { atArr, fromDenseMatrix2D, fromDenseVector1D, toDenseMatrix2D } from "../_internal";
+import { transposeInto, Workspace } from "../_workspace";
 import { extremeScaleFactor, hessenbergReduceInPlace, scaledNorm } from "./hessenberg";
 import { realSchurIteration } from "./schur";
 
@@ -81,6 +82,29 @@ function scaleToSafeRange(A: Float64Array): number {
   return factor;
 }
 
+/** Working memory for a symmetric matrix: `z`, `d` and `e` are parts of `work.x`, in this order. */
+interface SymmetricMemory {
+  readonly work: Workspace;
+  readonly z: Float64Array;
+  readonly d: Float64Array;
+  readonly e: Float64Array;
+}
+
+/** Memory that holds a copy of `A`, with room for eigenvectors if they are wanted. */
+function symmetricMemory(A: Float64Array, n: number, wantVectors: boolean): SymmetricMemory {
+  const nn = n * n;
+  const work = new Workspace(nn + 3 * n + (wantVectors ? nn : 0));
+  const x = work.x;
+  x.set(A, 0);
+  x.fill(0, nn, nn + 3 * n);
+  return {
+    work,
+    z: x.subarray(0, nn),
+    d: x.subarray(nn, nn + n),
+    e: x.subarray(nn + n, nn + 2 * n),
+  };
+}
+
 /**
  * Householder tridiagonalization of a symmetric matrix (row-major EISPACK tred2).
  *
@@ -89,13 +113,12 @@ function scaleToSafeRange(A: Float64Array): number {
  * with unit-stride row-major access. When `accumulate` is false (eigenvalues
  * only), the O(n^3) orthogonal transform accumulation is skipped completely.
  */
-function tred2(
-  n: number,
-  z: Float64Array,
-  d: Float64Array,
-  e: Float64Array,
-  accumulate = true
-): void {
+function tred2(n: number, memory: SymmetricMemory, accumulate: boolean): void {
+  const { work, z, d, e } = memory;
+  const x = work.x;
+  const dAt = n * n;
+  const eAt = dAt + n;
+  const gAt = eAt + n;
   const lastRow = (n - 1) * n;
   for (let i = 0; i < n; i++) {
     d[i] = z[lastRow + i] as number;
@@ -128,19 +151,7 @@ function tred2(
         h -= f0 * g0;
         d[l] = f0 - g0;
 
-        // Compute e[0..l] = A_sub @ d using unit-stride row-major reads of lower triangle
-        for (let j = 0; j <= l; j++) e[j] = 0;
-        for (let k = 0; k <= l; k++) {
-          const dk = d[k] as number;
-          const kRow = k * n;
-          let sum = 0;
-          for (let j = 0; j < k; j++) {
-            const zkj = z[kRow + j] as number;
-            sum += zkj * (d[j] as number);
-            e[j] = (e[j] as number) + zkj * dk;
-          }
-          e[k] = sum + (z[kRow + k] as number) * dk;
-        }
+        work.symmetricProduct(0, n, i, dAt, eAt);
 
         let f = 0;
         const invH = 1 / h;
@@ -154,15 +165,7 @@ function tred2(
           e[j] = (e[j] as number) - hh * (d[j] as number);
         }
 
-        // Symmetric rank-2 update of lower triangle in unit-stride row-major order
-        for (let k = 0; k <= l; k++) {
-          const fk = d[k] as number;
-          const gk = e[k] as number;
-          const kRow = k * n;
-          for (let j = 0; j <= k; j++) {
-            z[kRow + j] = (z[kRow + j] as number) - fk * (e[j] as number) - gk * (d[j] as number);
-          }
-        }
+        work.symmetricUpdate(0, n, i, dAt, eAt);
         if (accumulate) {
           // Store Householder vector in row i for unit-stride Q accumulation below
           for (let j = 0; j <= l; j++) z[iRow + j] = d[j] as number;
@@ -193,7 +196,6 @@ function tred2(
     diag[j] = z[j * n + j] as number;
     hBuf[j] = d[j] as number;
   }
-  const gBuf = new Float64Array(n);
   z[0] = 1;
 
   // Accumulate orthogonal Q in unit-stride row-major order.
@@ -202,22 +204,11 @@ function tred2(
     const iRow = i * n;
     const h = hBuf[i] as number;
     if (h !== 0) {
-      gBuf.fill(0, 0, i);
-      for (let k = 0; k <= l; k++) {
-        const uk = z[iRow + k] as number;
-        const kRow = k * n;
-        for (let j = 0; j <= l; j++) {
-          gBuf[j] = (gBuf[j] as number) + uk * (z[kRow + j] as number);
-        }
-      }
+      x.fill(0, gAt, gAt + i);
+      work.combine(iRow, 0, n, i, i, gAt);
       const invH = 1 / h;
-      for (let k = 0; k <= l; k++) {
-        const dk = (z[iRow + k] as number) * invH;
-        const kRow = k * n;
-        for (let j = 0; j <= l; j++) {
-          z[kRow + j] = (z[kRow + j] as number) - dk * (gBuf[j] as number);
-        }
-      }
+      for (let k = 0; k <= l; k++) x[dAt + k] = -((z[iRow + k] as number) * invH);
+      work.outer(dAt, gAt, 0, n, i, i);
     }
     for (let j = 0; j <= l; j++) {
       z[iRow + j] = 0;
@@ -233,14 +224,14 @@ function tred2(
 /**
  * QL algorithm with implicit shifts for a symmetric tridiagonal matrix
  * (EISPACK tql2). Consumes `d`/`e` from {@link tred2}. The eigenvalues are left
- * in `d` in no particular order; callers sort. When `z` is given, the
- * eigenvectors are accumulated into it, otherwise only eigenvalues are computed.
+ * in `d` in no particular order; callers sort. With `vectors`,
+ * the position in memory of the transpose of Q, the rows there become the eigenvectors;
+ * otherwise only eigenvalues are computed.
  */
 function tql2(
   n: number,
-  d: Float64Array,
-  e: Float64Array,
-  z: Float64Array | null,
+  { work, d, e }: SymmetricMemory,
+  vectors: number | null,
   context: string
 ): void {
   for (let i = 1; i < n; i++) e[i - 1] = e[i] as number;
@@ -297,14 +288,7 @@ function tql2(
           c = p / r;
           p = c * (d[i] as number) - s * g;
           d[i + 1] = h + s * (c * g + s * (d[i] as number));
-          if (z !== null) {
-            for (let k = 0; k < n; k++) {
-              h = z[k * n + i + 1] as number;
-              const zki = z[k * n + i] as number;
-              z[k * n + i + 1] = s * zki + c * h;
-              z[k * n + i] = c * zki - s * h;
-            }
-          }
+          if (vectors !== null) work.rotate(vectors + (i + 1) * n, vectors + i * n, n, c, s);
         }
         p = (-s * s2 * c3 * el1 * (e[l] as number)) / dl1;
         e[l] = s * p;
@@ -326,17 +310,16 @@ function symmetricEigen(
   n: number,
   context: string
 ): { readonly values: Float64Array; readonly vectors: Float64Array } {
-  const z = symmetrizedCopy(a, n);
-  const d = new Float64Array(n);
-  const e = new Float64Array(n);
-  if (n === 1) {
-    d[0] = z[0] as number;
-    z[0] = 1;
-    return { values: d, vectors: z };
-  }
-  const factor = scaleToSafeRange(z);
-  tred2(n, z, d, e);
-  tql2(n, d, e, z, context);
+  const A = symmetrizedCopy(a, n);
+  if (n === 1) return { values: A, vectors: new Float64Array([1]) };
+  const factor = scaleToSafeRange(A);
+  const memory = symmetricMemory(A, n, true);
+  const { d, z } = memory;
+  tred2(n, memory, true);
+  const at = n * n + 3 * n;
+  const rows = memory.work.x;
+  transposeInto(z, n, n, rows, at);
+  tql2(n, memory, at, context);
   if (factor !== 1) for (let i = 0; i < n; i++) d[i] = (d[i] as number) * factor;
 
   // Sort ascending (stable for equal eigenvalues) and permute the columns.
@@ -350,7 +333,7 @@ function symmetricEigen(
     const src = atArr(idx, col);
     values[col] = d[src] as number;
     for (let row = 0; row < n; row++) {
-      vectors[row * n + col] = z[row * n + src] as number;
+      vectors[row * n + col] = rows[at + src * n + row] as number;
     }
   }
   return { values, vectors };
@@ -362,16 +345,13 @@ function symmetricEigen(
  * Returns the eigenvalues in ascending order.
  */
 function symmetricEigenvalues(a: Float64Array, n: number, context: string): Float64Array {
-  const d = new Float64Array(n);
-  const e = new Float64Array(n);
   const A = symmetrizedCopy(a, n);
-  if (n === 1) {
-    d[0] = A[0] as number;
-    return d;
-  }
+  if (n === 1) return A;
   const factor = scaleToSafeRange(A);
-  tred2(n, A, d, e, false);
-  tql2(n, d, e, null, context);
+  const memory = symmetricMemory(A, n, false);
+  tred2(n, memory, false);
+  tql2(n, memory, null, context);
+  const d = memory.d.slice();
   if (factor !== 1) for (let i = 0; i < n; i++) d[i] = (d[i] as number) * factor;
   d.sort();
   return d;

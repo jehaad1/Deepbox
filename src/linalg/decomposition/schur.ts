@@ -1,6 +1,7 @@
 import { ConvergenceError, ShapeError } from "../../core";
 import type { Tensor } from "../../ndarray";
 import { fromDenseMatrix2D, getDim, toDenseMatrix2D } from "../_internal";
+import { transposeInto, Workspace } from "../_workspace";
 import { extremeScaleFactor, hessenbergReduceInPlace } from "./hessenberg";
 
 /** Fortran SIGN(a, b): |a| with the sign of b. */
@@ -128,10 +129,10 @@ function standardizeBlock(a0: number, b0: number, c0: number, d0: number): Block
  * Francis double-shift QR iteration on an upper Hessenberg matrix (EISPACK
  * hqr2 without the eigenvector phase).
  *
- * `H` (row-major n x n, upper Hessenberg on entry) is overwritten with the real
+ * `T` (row-major n x n, upper Hessenberg on entry) is overwritten with the real
  * Schur form T: upper triangular except for 2x2 blocks on the diagonal that
  * hold complex conjugate pairs. 2x2 blocks with real eigenvalues are split,
- * and complex blocks are standardized (equal diagonal entries). When `Z` is
+ * and complex blocks are standardized (equal diagonal entries). When `Q` is
  * given (n x n) the orthogonal transformations are accumulated into it.
  *
  * @param eps - Relative threshold for treating a sub-diagonal entry as zero
@@ -142,8 +143,8 @@ function standardizeBlock(a0: number, b0: number, c0: number, d0: number): Block
  * @internal
  */
 export function realSchurIteration(
-  H: Float64Array,
-  Z: Float64Array | null,
+  T: Float64Array,
+  Q: Float64Array | null,
   n: number,
   maxIter: number,
   eps: number,
@@ -154,9 +155,15 @@ export function realSchurIteration(
 
   let norm = 0;
   for (let i = 0; i < n; i++) {
-    for (let j = Math.max(i - 1, 0); j < n; j++) norm += Math.abs(H[i * n + j] as number);
+    for (let j = Math.max(i - 1, 0); j < n; j++) norm += Math.abs(T[i * n + j] as number);
   }
   if (norm === 0) return { wr, wi };
+  const nn = n * n;
+  const work = new Workspace(Q === null ? nn : 2 * nn);
+  const H = work.x;
+  H.set(T, 0);
+  // The transpose of Q, so that its update works on whole rows.
+  if (Q !== null) transposeInto(Q, n, n, H, nn);
   // Sub-diagonal entries below this are treated as zero (LAPACK's smlnum).
   const smallNumber = 2.2250738585072014e-308 * (n / Number.EPSILON);
 
@@ -215,12 +222,7 @@ export function realSchurIteration(
       const { cs, sn } = blk;
       if (cs !== 1 || sn !== 0) {
         // Rows i0, i1 to the right of the block.
-        for (let j = i1 + 1; j < n; j++) {
-          const t0 = H[i0 * n + j] as number;
-          const t1 = H[i1 * n + j] as number;
-          H[i0 * n + j] = cs * t0 + sn * t1;
-          H[i1 * n + j] = cs * t1 - sn * t0;
-        }
+        work.rotate(i0 * n + hi + 1, i1 * n + hi + 1, n - hi - 1, cs, sn);
         // Columns i0, i1 above the block.
         for (let i = 0; i < i0; i++) {
           const t0 = H[i * n + i0] as number;
@@ -228,14 +230,7 @@ export function realSchurIteration(
           H[i * n + i0] = cs * t0 + sn * t1;
           H[i * n + i1] = cs * t1 - sn * t0;
         }
-        if (Z !== null) {
-          for (let i = 0; i < n; i++) {
-            const t0 = Z[i * n + i0] as number;
-            const t1 = Z[i * n + i1] as number;
-            Z[i * n + i0] = cs * t0 + sn * t1;
-            Z[i * n + i1] = cs * t1 - sn * t0;
-          }
-        }
+        if (Q !== null) work.rotate(nn + i0 * n, nn + i1 * n, n, cs, sn);
       }
       if (i0 > 0) H[i0 * n + (i0 - 1)] = 0;
       hi -= 2;
@@ -369,39 +364,30 @@ export function realSchurIteration(
           q /= p;
           r /= p;
 
-          // Row modification.
+          const rows = Math.min(hi, k + 3) + 1;
+          if (notLast) {
+            work.reflectRows(k * n + k, n, n - k, 1, q, r, x, y, z);
+            work.reflectColumns(k, n, rows, x, y, z, q, r);
+            if (Q !== null) work.reflectRows(nn + k * n, n, n, x, y, z, 1, q, r);
+            continue;
+          }
+
+          // The last step has two rows and columns.
           for (let j = k; j < n; j++) {
             p = (H[k * n + j] as number) + q * (H[(k + 1) * n + j] as number);
-            if (notLast) {
-              p += r * (H[(k + 2) * n + j] as number);
-              H[(k + 2) * n + j] = (H[(k + 2) * n + j] as number) - p * z;
-            }
             H[k * n + j] = (H[k * n + j] as number) - p * x;
             H[(k + 1) * n + j] = (H[(k + 1) * n + j] as number) - p * y;
           }
-
-          // Column modification.
-          const iMax = Math.min(hi, k + 3);
-          for (let i = 0; i <= iMax; i++) {
+          for (let i = 0; i < rows; i++) {
             p = x * (H[i * n + k] as number) + y * (H[i * n + (k + 1)] as number);
-            if (notLast) {
-              p += z * (H[i * n + (k + 2)] as number);
-              H[i * n + (k + 2)] = (H[i * n + (k + 2)] as number) - p * r;
-            }
             H[i * n + k] = (H[i * n + k] as number) - p;
             H[i * n + (k + 1)] = (H[i * n + (k + 1)] as number) - p * q;
           }
-
-          // Accumulate transformations.
-          if (Z !== null) {
-            for (let i = 0; i < n; i++) {
-              p = x * (Z[i * n + k] as number) + y * (Z[i * n + (k + 1)] as number);
-              if (notLast) {
-                p += z * (Z[i * n + (k + 2)] as number);
-                Z[i * n + (k + 2)] = (Z[i * n + (k + 2)] as number) - p * r;
-              }
-              Z[i * n + k] = (Z[i * n + k] as number) - p;
-              Z[i * n + (k + 1)] = (Z[i * n + (k + 1)] as number) - p * q;
+          if (Q !== null) {
+            for (let at = nn + k * n; at < nn + (k + 1) * n; at++) {
+              p = x * (H[at] as number) + y * (H[at + n] as number);
+              H[at] = (H[at] as number) - p;
+              H[at + n] = (H[at + n] as number) - p * q;
             }
           }
         }
@@ -413,6 +399,8 @@ export function realSchurIteration(
   for (let i = 2; i < n; i++) {
     for (let j = 0; j < i - 1; j++) H[i * n + j] = 0;
   }
+  T.set(H.subarray(0, nn));
+  if (Q !== null) transposeInto(H.subarray(nn, 2 * nn), n, n, Q);
 
   return { wr, wi };
 }

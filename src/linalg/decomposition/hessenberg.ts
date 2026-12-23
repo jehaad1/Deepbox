@@ -5,6 +5,7 @@
 import { ShapeError } from "../../core";
 import type { Tensor } from "../../ndarray";
 import { fromDenseMatrix2D, getDim, toDenseMatrix2D } from "../_internal";
+import { transposeInto, Workspace } from "../_workspace";
 
 /**
  * Euclidean norm of `v[0..len)` computed with scaling, so it neither overflows
@@ -86,14 +87,25 @@ export function extremeScaleFactor(A: Float64Array): number {
  * @internal
  */
 export function hessenbergReduceInPlace(H: Float64Array, Q: Float64Array | null, n: number): void {
+  if (n < 3) return;
   const v = new Float64Array(n);
-  const w = new Float64Array(n);
+  const nn = n * n;
+  const work = new Workspace(2 * nn + 3 * n);
+  const x = work.x;
+  // The transpose of Q, so that its update also works on whole rows.
+  const q = nn;
+  const vec = 2 * nn;
+  const w = vec + n;
+  const factors = w + n;
+  x.set(H, 0);
+  if (Q !== null) transposeInto(Q, n, n, x, q);
 
   for (let k = 0; k < n - 2; k++) {
-    const len = n - k - 1;
+    const c0 = k + 1;
+    const len = n - c0;
     let tailMax = 0;
     for (let i = 0; i < len; i++) {
-      const val = H[(k + 1 + i) * n + k] as number;
+      const val = x[(c0 + i) * n + k] as number;
       v[i] = val;
       if (i > 0 && Math.abs(val) > tailMax) tailMax = Math.abs(val);
     }
@@ -105,50 +117,31 @@ export function hessenbergReduceInPlace(H: Float64Array, Q: Float64Array | null,
     const beta = alpha >= 0 ? -norm : norm;
     v[0] = alpha - beta;
     normalizeScaled(v, len);
+    for (let i = 0; i < len; i++) x[vec + i] = v[i] as number;
 
     // Left update H[k+1:, k+1:] -= 2 v (v^T H[k+1:, k+1:]); column k is set below.
-    const c0 = k + 1;
-    for (let j = c0; j < n; j++) w[j] = 0;
-    for (let i = 0; i < len; i++) {
-      const vi = v[i] as number;
-      const row = (k + 1 + i) * n;
-      for (let j = c0; j < n; j++) w[j] = (w[j] as number) + vi * (H[row + j] as number);
-    }
-    for (let i = 0; i < len; i++) {
-      const tvi = 2 * (v[i] as number);
-      const row = (k + 1 + i) * n;
-      for (let j = c0; j < n; j++) {
-        H[row + j] = (H[row + j] as number) - tvi * (w[j] as number);
-      }
+    for (let i = 0; i < len; i++) x[factors + i] = -2 * (v[i] as number);
+    x.fill(0, w, w + len);
+    work.combine(vec, c0 * n + c0, n, len, len, w);
+    work.outer(factors, w, c0 * n + c0, n, len, len);
+    if (Q !== null) {
+      // Qᵀ[k+1:, :] -= 2 v (v^T Qᵀ[k+1:, :]).
+      x.fill(0, w, w + n);
+      work.combine(vec, q + c0 * n, n, len, n, w);
+      work.outer(factors, w, q + c0 * n, n, len, n);
     }
 
     // Right update H[:, k+1:] -= 2 (H[:, k+1:] v) v^T.
-    for (let i = 0; i < n; i++) {
-      const row = i * n;
-      let dot = 0;
-      for (let j = 0; j < len; j++) dot += (H[row + c0 + j] as number) * (v[j] as number);
-      dot *= 2;
-      for (let j = 0; j < len; j++) {
-        H[row + c0 + j] = (H[row + c0 + j] as number) - dot * (v[j] as number);
-      }
-    }
+    work.dots(vec, c0, n, n, len, w);
+    for (let i = 0; i < n; i++) x[w + i] = -2 * (x[w + i] as number);
+    work.outer(w, vec, c0, n, n, len);
 
     // Column k after the reflection is (beta, 0, ..., 0) below the diagonal.
-    H[(k + 1) * n + k] = beta;
-    for (let i = k + 2; i < n; i++) H[i * n + k] = 0;
-
-    if (Q !== null) {
-      for (let i = 0; i < n; i++) {
-        const row = i * n;
-        let dot = 0;
-        for (let j = 0; j < len; j++) dot += (Q[row + c0 + j] as number) * (v[j] as number);
-        dot *= 2;
-        for (let j = 0; j < len; j++) {
-          Q[row + c0 + j] = (Q[row + c0 + j] as number) - dot * (v[j] as number);
-        }
-      }
-    }
+    x[c0 * n + k] = beta;
+    for (let i = k + 2; i < n; i++) x[i * n + k] = 0;
   }
+  H.set(x.subarray(0, nn));
+  if (Q !== null) transposeInto(x.subarray(q, q + nn), n, n, Q);
 }
 
 /**
