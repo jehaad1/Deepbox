@@ -265,20 +265,48 @@ export class __SeededRandom {
   }
 
   /**
-   * Fill `target[0..count)` with standard-normal samples (Ziggurat).
+   * Fill `target[0..count)` with standard-normal samples (Ziggurat), the same values as `count`
+   * calls of {@link nextNormal}.
    *
-   * State transition lives in this module so the hot accept path inlines,
-   * matching the free-function {@link __fillNormal} throughput.
+   * The state lives in locals. It is stored only for the 1% of samples that need more draws.
    */
   fillNormal(target: Float64Array | Float32Array, count: number): void {
     const kn = zigKn ?? zigInit();
     const wn = zigWn;
+    const s = this.s;
+    let a = s[0] as number;
+    let b = s[1] as number;
+    let c = s[2] as number;
+    let d = s[3] as number;
     for (let i = 0; i < count; i++) {
-      const hz = this.nextUint32() | 0;
+      const sum = (a + d) | 0;
+      const hz = (((sum << 7) | (sum >>> 25)) + a) | 0;
+      const t = (b << 9) | 0;
+      c = (c ^ a) | 0;
+      d = (d ^ b) | 0;
+      b = (b ^ c) | 0;
+      a = (a ^ d) | 0;
+      c = (c ^ t) | 0;
+      d = (d << 11) | (d >>> 21) | 0;
       const iz = hz & 127;
-      target[i] =
-        Math.abs(hz) < (kn[iz] as number) ? hz * (wn[iz] as number) : this.normalTail(hz, iz);
+      if (Math.abs(hz) < (kn[iz] as number)) {
+        target[i] = hz * (wn[iz] as number);
+        continue;
+      }
+      s[0] = a;
+      s[1] = b;
+      s[2] = c;
+      s[3] = d;
+      target[i] = this.normalTail(hz, iz);
+      a = s[0] as number;
+      b = s[1] as number;
+      c = s[2] as number;
+      d = s[3] as number;
     }
+    s[0] = a;
+    s[1] = b;
+    s[2] = c;
+    s[3] = d;
   }
 }
 
@@ -609,17 +637,12 @@ export function __normalRandom(): number {
  * same module as the RNG state so the common accept path inlines.
  */
 export function __fillNormal(target: Float64Array | Float32Array, count: number): void {
-  const kn = zigKn ?? zigInit();
-  const wn = zigWn;
   if (__rng) {
-    const rng = __rng;
-    for (let i = 0; i < count; i++) {
-      const hz = rng.nextUint32() | 0;
-      const iz = hz & 127;
-      target[i] = Math.abs(hz) < (kn[iz] as number) ? hz * (wn[iz] as number) : zigFix(hz, iz);
-    }
+    __rng.fillNormal(target, count);
     return;
   }
+  const kn = zigKn ?? zigInit();
+  const wn = zigWn;
   for (let i = 0; i < count; i++) {
     const hz = randomUint32FromCrypto() | 0;
     const iz = hz & 127;

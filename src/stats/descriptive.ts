@@ -1885,23 +1885,22 @@ export function bootstrap(
 
   // Seeded runs use a small private LCG so results are reproducible per seed;
   // unseeded runs draw from the shared generator (which honors `setSeed`).
-  let nextRng: () => number;
-  if (options.seed === undefined) {
-    nextRng = __random;
-  } else {
-    let rngState = Math.trunc(options.seed) >>> 0;
-    nextRng = () => {
-      rngState = (rngState * 1664525 + 1013904223) & 0x7fffffff;
-      // Divide by 2^31 (not 2^31 - 1) so the result stays strictly below 1.
-      return rngState / 0x80000000;
-    };
-  }
+  const seeded = options.seed !== undefined;
+  let rngState = Math.trunc(options.seed ?? 0) >>> 0;
+  // Divide by 2^31 (not 2^31 - 1) so a draw stays strictly below 1.
+  const scale = n / 0x80000000;
 
   const samples = new Float64Array(nResamples);
   for (let r = 0; r < nResamples; r++) {
-    const resample: number[] = new Array<number>(n);
-    for (let i = 0; i < n; i++) {
-      resample[i] = data[Math.floor(nextRng() * n)] as number;
+    // A copy, so that the statistic gets an array of plain numbers of the right size.
+    const resample = data.slice();
+    if (seeded) {
+      for (let i = 0; i < n; i++) {
+        rngState = (Math.imul(rngState, 1664525) + 1013904223) & 0x7fffffff;
+        resample[i] = data[Math.floor(rngState * scale)] as number;
+      }
+    } else {
+      for (let i = 0; i < n; i++) resample[i] = data[Math.floor(__random() * n)] as number;
     }
     samples[r] = statFn(resample);
   }

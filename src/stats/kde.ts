@@ -9,6 +9,7 @@
  */
 
 import { InvalidParameterError } from "../core";
+import { expNonPositive } from "../core/utils/exp";
 import { normalCdf, normalSf } from "./_internal";
 
 /**
@@ -129,13 +130,13 @@ export class GaussianKDE {
       if (w === undefined) {
         for (let j = 0; j < n; j++) {
           const diff = x - (data[j] as number);
-          sum += Math.exp(expFactor * diff * diff);
+          sum += expNonPositive(expFactor * diff * diff);
         }
         sum /= n;
       } else {
         for (let j = 0; j < n; j++) {
           const diff = x - (data[j] as number);
-          sum += (w[j] as number) * Math.exp(expFactor * diff * diff);
+          sum += (w[j] as number) * expNonPositive(expFactor * diff * diff);
         }
       }
       result[i] = norm * sum;
@@ -191,7 +192,7 @@ export class GaussianKDE {
       }
       let sumExp = 0;
       for (let j = 0; j < n; j++) {
-        sumExp += Math.exp((exps[j] as number) - maxVal);
+        sumExp += expNonPositive((exps[j] as number) - maxVal);
       }
       result[i] = logNorm + maxVal + Math.log(sumExp) - (logW === undefined ? logN : 0);
     }

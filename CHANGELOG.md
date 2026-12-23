@@ -17,7 +17,8 @@ exports were removed or renamed.
   `cosh`, `expm1`, `log1p`, `log2` and `log10`, and `pairwiseEuclidean`, are more
   accurate, so stored outputs can differ in their last digits.
   float32 `exp2`, `atan` and `atan2` are within 2 ULP and also differ in their last
-  digits. So can `stats.mean` of float32 data, and `trapz` of values that nearly cancel.
+  digits. So can `stats.mean` of float32 data, `gaussian_kde` densities, and `trapz` of
+  values that nearly cancel.
 - **Damaged archives throw.** The dataset loaders raise `DataValidationError` for
   a truncated tar archive or an unreadable size, instead of returning part of the
   data.
@@ -74,6 +75,8 @@ exports were removed or renamed.
 - **float32 kernels.** The `sum`, `max` and `min` reductions use four accumulators, and
   the `sin`, `cos`, `tanh`, `sinh`, `cosh`, `expm1` and logarithm kernels keep their
   constants in registers.
+- **Random and statistics.** Normal samples, `bootstrap` and `gaussian_kde` are faster.
+  Seeded sequences do not change.
 
 ## [1.7.0] - 2026-12-11
 
