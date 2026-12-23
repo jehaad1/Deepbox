@@ -804,7 +804,8 @@ export function klDivLoss(
     const p = prob ? (prob[i] ?? 0) : (t[i] ?? 0);
     grads[i] = p === 0 ? 0 : -p;
   }
-  const shape = [...inp.shape];
+  // `inp` may be a reshaped view, but the gradient has the shape of the caller's input.
+  const shape = [...input.shape];
   const elementwise = customOp(loss, [
     [
       input as GradTensor,
