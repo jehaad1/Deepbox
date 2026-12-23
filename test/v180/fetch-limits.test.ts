@@ -1,9 +1,15 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { DataValidationError, DeepboxError, InvalidParameterError } from "../../src/core";
 import { DataFrame } from "../../src/dataframe";
 import { fetchIMDB } from "../../src/datasets";
 
 // Every fetch is mocked: no test here touches the network.
+
+// Node.js 22 and 24 load their fetch code on first use, and that code reads `process.versions`,
+// which `inBrowser` hides. Load it before that.
+beforeAll(async () => {
+  await new Response("a").text();
+});
 
 afterEach(() => {
   vi.unstubAllGlobals();
