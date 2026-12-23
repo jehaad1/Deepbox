@@ -124,6 +124,8 @@ function formatRegisteredDevices(): string {
  * @internal
  */
 export function ensureBackendAvailable(device: Device, subject = "device"): Device {
+  // Always registered and available; tensors are created on it all the time.
+  if (device === "cpu") return device;
   const backend = backends.get(device);
   if (!backend) {
     throw new DeviceError(
