@@ -63,8 +63,7 @@ export function lu(a: Tensor): [Tensor, Tensor, Tensor] {
 
   // Ufull holds the multipliers below the diagonal while eliminating; they are
   // copied into L at the end, and row swaps move both parts together.
-  const { data: A0 } = toDenseMatrix2D(a, "lu()");
-  const Ufull = new Float64Array(A0);
+  const { data: Ufull } = toDenseMatrix2D(a, "lu()");
 
   const piv = new Int32Array(m);
   let factored = false;
@@ -74,7 +73,7 @@ export function lu(a: Tensor): [Tensor, Tensor, Tensor] {
       factored = true;
     } else if (sign === 0) {
       // Rank-deficient matrix: restore and use the zero-pivot-tolerant JS path.
-      Ufull.set(A0);
+      Ufull.set(toDenseMatrix2D(a, "lu()").data);
     }
   }
   if (!factored) {

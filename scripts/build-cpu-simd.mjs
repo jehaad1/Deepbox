@@ -676,15 +676,25 @@ function luFactorF64() {
   const search = `${set("value", `(f64.abs (f64.load ${get("p")}))`)}
           (if (f64.gt ${get("value")} ${get("max")}) (then ${set("max", get("value"))} ${set("best", get("i"))}))
           ${step("p", "stride")}`;
-  const swapRows = `${set("value", `(f64.load ${cell(get("p"), get("j"))})`)}
+  // Exchange rows p and q, two elements at a time. An odd last element goes alone.
+  const swapRows = `${set("j", int(0))}
+          (block $exchangeEnd (loop $exchange
+            (br_if $exchangeEnd (i32.ge_u ${addI(get("j"), int(1))} ${get("n")}))
+            ${set("pair", `(v128.load ${cell(get("p"), get("j"))})`)}
+            (v128.store ${cell(get("p"), get("j"))} (v128.load ${cell(get("q"), get("j"))}))
+            (v128.store ${cell(get("q"), get("j"))} ${get("pair")})
+            ${step("j", 2)}
+            (br $exchange)))
+          (if (i32.lt_u ${get("j")} ${get("n")}) (then
+            ${set("value", `(f64.load ${cell(get("p"), get("j"))})`)}
             (f64.store ${cell(get("p"), get("j"))} (f64.load ${cell(get("q"), get("j"))}))
-            (f64.store ${cell(get("q"), get("j"))} ${get("value")})`;
+            (f64.store ${cell(get("q"), get("j"))} ${get("value")})))`;
   const inPanel = `(f64.store ${cell(get("p"), get("j"))} (f64.sub (f64.load ${cell(get("p"), get("j"))})
             (f64.mul ${get("value")} (f64.load ${cell(get("q"), get("j"))}))))`;
   const next = addI(get("k"), int(1));
   return `(func (export "lu_factor_f64") (param $a i32) (param $piv i32) (param $n i32) (param $t i32) (result i32)
     ${locals("i32", ["i", "j", "k", "p", "q", "at", "stride", "best", "sign", "first", "last"])}
-    ${locals("f64", ["value", "max", "pivot"])}
+    ${locals("f64", ["value", "max", "pivot"])} ${declare(["pair"])}
     ${set("sign", int(1))}
     ${set("stride", `(i32.shl ${get("n")} ${int(3)})`)}
     ${each("identity", "i", int(0), get("n"), `(i32.store ${pivotIndex("i")} ${get("i")})`)}
@@ -703,7 +713,7 @@ function luFactorF64() {
         (if (i32.ne ${get("best")} ${get("k")}) (then
           ${set("sign", `(i32.sub ${int(0)} ${get("sign")})`)}
           ${set("p", row(get("best")))}
-          ${each("exchange", "j", int(0), get("n"), swapRows)}
+          ${swapRows}
           ${exchange(pivotIndex("k"), pivotIndex("best"))}))
         ${set("pivot", `(f64.load ${cell(get("q"), get("k"))})`)}
         ${set("p", addI(get("q"), get("stride")))}
