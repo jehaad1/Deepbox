@@ -327,7 +327,7 @@
     "@vitest/coverage-v8": "^5.1.2",
     "esbuild": "0.27.2",
     "terser": "5.51.4",
-    "tsup": "^8.5.1",
+    "tsup": "^9.0.0",
     "tsx": "^4.22.4",
     "typescript": "^7.1.2",
     "vitest": "^5.1.2",
